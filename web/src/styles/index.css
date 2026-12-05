@@ -1,0 +1,156 @@
+/* Copyright 2026 GPUVortex Authors */
+/* SPDX-License-Identifier: Apache-2.0 */
+
+@import "tailwindcss";
+
+@variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --color-accent: var(--brand-accent);
+  --color-accent-ink: var(--on-accent);
+  --color-accent-tint: var(--brand-accent-bg);
+  --color-control-line: var(--control-outline);
+  --color-focus-ring: var(--focus-color);
+  --color-ready: var(--status-ready);
+  --color-ready-bg: var(--status-ready-bg);
+  --color-progress: var(--status-progress);
+  --color-progress-bg: var(--status-progress-bg);
+  --color-warning: var(--status-warning);
+  --color-warning-bg: var(--status-warning-bg);
+  --color-danger: var(--status-danger);
+  --color-danger-bg: var(--status-danger-bg);
+  --color-theme-bg: var(--bg-primary);
+  --color-theme-card: var(--bg-card);
+  --color-theme-border: var(--border-color);
+  --color-theme-text: var(--text-primary);
+  --color-theme-muted: var(--text-muted);
+}
+
+@layer base {
+  :root {
+    --bg-primary: #F7F7F2;
+    --bg-card: #FFFFFF;
+    --text-primary: #202022;
+    --text-muted: #5E5F64;
+    --brand-accent: #593582;
+    --on-accent: #FFFFFF;
+    --brand-accent-bg: #EDE4F8;
+    --border-color: #D7D6D1;
+    --control-outline: #85838A;
+    --focus-color: #66438D;
+    --status-ready: #176448;
+    --status-ready-bg: #E3F2EA;
+    --status-progress: #245A85;
+    --status-progress-bg: #E3EEF8;
+    --status-warning: #855100;
+    --status-warning-bg: #FBEDD5;
+    --status-danger: #A12F3F;
+    --status-danger-bg: #F9E4E5;
+    --chart-series-1: #593582;
+    --chart-series-2: #26727C;
+    --chart-series-3: #806221;
+    --chart-series-4: #3D5D9C;
+    --chart-series-5: #A24B75;
+    --chart-grid: #CEBFD9;
+    --chart-label: #655073;
+    --chart-fill: #D8C5E8;
+    --brand-accent-hover: color-mix(in srgb, var(--brand-accent) 88%, var(--text-primary));
+    --bg-hover: color-mix(in srgb, var(--brand-accent-bg) 35%, var(--bg-card));
+    --scrollbar-track: var(--bg-primary);
+    --scrollbar-thumb: var(--border-color);
+    --scrollbar-thumb-hover: var(--control-outline);
+  }
+
+  .dark {
+    --bg-primary: #16151A;
+    --bg-card: #201F25;
+    --text-primary: #F5F2F7;
+    --text-muted: #B2AFBA;
+    --brand-accent: #C8A8F1;
+    --on-accent: #241430;
+    --brand-accent-bg: #392A48;
+    --border-color: #45424D;
+    --control-outline: #827D8B;
+    --focus-color: #D4B5F3;
+    --status-ready: #92D8B7;
+    --status-ready-bg: #1C382E;
+    --status-progress: #A3CCF1;
+    --status-progress-bg: #233748;
+    --status-warning: #E8C17F;
+    --status-warning-bg: #403320;
+    --status-danger: #FFABAE;
+    --status-danger-bg: #46282F;
+    --chart-series-1: #C8A8F1;
+    --chart-series-2: #7CCDD4;
+    --chart-series-3: #DFC28E;
+    --chart-series-4: #9DBBF4;
+    --chart-series-5: #EDA3C5;
+    --chart-grid: #574960;
+    --chart-label: #D3C4DC;
+    --chart-fill: #4C395C;
+    --brand-accent-hover: color-mix(in srgb, var(--brand-accent) 88%, var(--text-primary));
+    --bg-hover: color-mix(in srgb, var(--brand-accent-bg) 35%, var(--bg-card));
+    --scrollbar-track: var(--bg-primary);
+    --scrollbar-thumb: var(--border-color);
+    --scrollbar-thumb-hover: var(--control-outline);
+  }
+
+  body {
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  a,
+  select,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-color);
+    outline-offset: 2px;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

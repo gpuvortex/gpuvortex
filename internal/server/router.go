@@ -1,0 +1,112 @@
+// Copyright 2026 GPUVortex Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gpuvortex/gpuvortex/internal/auth"
+	"github.com/gpuvortex/gpuvortex/internal/cluster"
+	"github.com/gpuvortex/gpuvortex/internal/config"
+	"github.com/gpuvortex/gpuvortex/internal/deployment"
+	"github.com/gpuvortex/gpuvortex/internal/httpx"
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/storage"
+	"github.com/gpuvortex/gpuvortex/internal/store"
+	"github.com/gpuvortex/gpuvortex/internal/telemetry"
+)
+
+// NewRouter constructs the HTTP handler tree for GPUVortex.
+func NewRouter(
+	cfg config.Config,
+	authSvc *auth.Service,
+	st *store.MemoryStore,
+	k8sClient k8s.ClusterClient,
+	logger *slog.Logger,
+) http.Handler {
+	clusters := cluster.NewHandler(st, k8sClient)
+	deployments := deployment.NewHandler(st, k8sClient, cfg.NamespacePrefix)
+	storageHandler := storage.NewHandler(st, cfg.StorageNamespace)
+	telemetryHandler := telemetry.NewHandler(st)
+
+	protected := http.NewServeMux()
+	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
+
+	protected.HandleFunc("GET /api/v1/clusters", clusters.List)
+	protected.HandleFunc("POST /api/v1/clusters", clusters.Create)
+	protected.HandleFunc("GET /api/v1/clusters/{id}", clusters.Get)
+	protected.HandleFunc("DELETE /api/v1/clusters/{id}", clusters.Delete)
+	protected.HandleFunc("GET /api/v1/clusters/{id}/dynamo", clusters.DynamoStatus)
+
+	protected.HandleFunc("GET /api/v1/deployments", deployments.List)
+	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)
+	protected.HandleFunc("POST /api/v1/deployments/preview", deployments.Preview)
+	protected.HandleFunc("DELETE /api/v1/deployments/{id}", deployments.Delete)
+
+	protected.HandleFunc("GET /api/v1/storage/volumes", storageHandler.ListVolumes)
+	protected.HandleFunc("POST /api/v1/storage/volumes", storageHandler.CreateVolume)
+	protected.HandleFunc("DELETE /api/v1/storage/volumes/{id}", storageHandler.DeleteVolume)
+	protected.HandleFunc("GET /api/v1/storage/models", storageHandler.ListModels)
+	protected.HandleFunc("POST /api/v1/storage/models", storageHandler.CreateModel)
+
+	protected.HandleFunc("GET /api/v1/telemetry/overview", telemetryHandler.Overview)
+
+	root := http.NewServeMux()
+	root.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{
+			"status":  "ok",
+			"product": "gpuvortex",
+		})
+	})
+	root.HandleFunc("POST /api/v1/auth/login", authSvc.HandleLogin)
+	root.Handle("/api/v1/", authSvc.RequireAdmin(protected))
+
+	if cfg.StaticDir != "" {
+		root.Handle("/", spaHandler(cfg.StaticDir))
+	}
+
+	return logRequests(logger, withCORS(root))
+}
+
+func spaHandler(staticDir string) http.Handler {
+	fsHandler := http.FileServer(http.Dir(staticDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint not found")
+			return
+		}
+		target := filepath.Join(staticDir, filepath.Clean(r.URL.Path))
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			fsHandler.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(staticDir, "index.html"))
+	})
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if logger != nil && !strings.HasPrefix(r.URL.Path, "/assets/") {
+			logger.Info("http_request", "method", r.Method, "path", r.URL.Path)
+		}
+		next.ServeHTTP(w, r)
+	})
+}

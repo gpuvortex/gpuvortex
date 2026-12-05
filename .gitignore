@@ -1,0 +1,23 @@
+# Go build & test artifacts
+bin/
+*.exe
+*.out
+coverage.txt
+
+# Node / Vite frontend
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
+npm-debug.log*
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+*.kubeconfig
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,28 @@
+services:
+  gpuvortex:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      GPUVORTEX_ADDR: ":8080"
+      GPUVORTEX_ADMIN_USERNAME: "${GPUVORTEX_ADMIN_USERNAME:-admin}"
+      GPUVORTEX_ADMIN_PASSWORD: "${GPUVORTEX_ADMIN_PASSWORD:-changeme}"
+      GPUVORTEX_SESSION_SECRET: "${GPUVORTEX_SESSION_SECRET:-}"
+      GPUVORTEX_NAMESPACE_PREFIX: "gpuvortex-run-"
+      GPUVORTEX_STORAGE_NAMESPACE: "gpuvortex-storage"
+    depends_on:
+      - postgres
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gpuvortex
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-gpuvortex}"
+      POSTGRES_DB: gpuvortex
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
