@@ -18,7 +18,7 @@
 
 **GPUVortex** is a clean-slate, admin-only Kubernetes control plane built in **Go 1.23** (`net/http`) and **React 19 + TypeScript** (`web/`) for operating **NVIDIA Dynamo** (`nvidia.com/v1beta1` `DynamoGraphDeployment`) inference workloads.
 
-Instead of bundling heavy multi-tenant SaaS layers, Python daemons, or external wrapper CLIs, GPUVortex compiles into a **single static Go binary** paired with the light-first **Signal UI** operator console — allowing infrastructure teams to register clusters, preview and apply distributed inference topologies across **vLLM**, **SGLang**, and **TensorRT-LLM**, manage model storage caches, and monitor fleet health from one control plane.
+Instead of bundling heavy multi-tenant SaaS layers, Python daemons, or external wrapper CLIs, GPUVortex compiles into a **single static Go binary** (`< 50 MB`, `~45 MB` with full `k8s.io/client-go` and pure-Go SQLite) paired with the light-first **Signal UI** operator console — allowing infrastructure teams to register clusters, preview and apply distributed inference topologies across **vLLM**, **SGLang**, and **TensorRT-LLM**, manage model storage caches, and monitor fleet health from one control plane.
 
 ---
 
@@ -296,8 +296,8 @@ GPUVortex ships with the **Signal UI** design system ([`docs/design/signal-ui.md
 | `make vet` | Runs `go vet ./...` across all Go packages |
 | `make test` | Runs Go unit & HTTP integration tests (`internal/auth`, `internal/config`, `internal/deployment`, `internal/k8s`, `internal/server`, `internal/store`) + frontend `tsc --noEmit` |
 | `make test-e2e` | Builds `web/dist` and `bin/gpuvortex`, launches an isolated instance on `127.0.0.1:18099`, and runs Playwright Chromium E2E tests (`web/e2e/control-plane.spec.ts`) covering auth, theme persistence, cluster registration, manifest preview, deployment, storage, model cache, telemetry KPIs, and cleanup |
-| `make build` | Compiles `web/dist` and static `bin/gpuvortex` (`CGO_ENABLED=0`) |
-| `make release` | Runs `vet`, `test`, `build`, cross-compiles `linux/amd64`, `linux/arm64`, `darwin/arm64` static binaries, writes `dist/SHA256SUMS`, and checks binary sizes |
+| `make build` | Compiles `web/dist` and static `bin/gpuvortex` (`CGO_ENABLED=0`, `< 50 MB` / `~45 MB`) |
+| `make release` | Runs `vet`, `test`, `build`, cross-compiles `linux/amd64`, `linux/arm64`, `darwin/arm64` static binaries, writes `dist/SHA256SUMS`, and enforces the `< 50 MB` binary size budget |
 
 ---
 

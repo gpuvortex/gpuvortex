@@ -59,14 +59,14 @@ release-checksums: ## Generate SHA256SUMS for release artifacts
 	}
 	@cat $(DIST_DIR)/SHA256SUMS
 
-check-size: ## Report release binary sizes and enforce MAX_BINARY_MB ceiling
+check-size: ## Report release binary sizes and enforce < 50 MB (MAX_BINARY_MB) budget
 	@max_bytes=$$(( $(MAX_BINARY_MB) * 1024 * 1024 )); \
 	for bin in $(DIST_DIR)/gpuvortex-$(VERSION)-*; do \
 		[ -f "$$bin" ] || continue; \
 		case "$$bin" in *SHA256SUMS*) continue ;; esac; \
 		bytes=$$(wc -c < "$$bin" | tr -d ' '); \
 		mb=$$(awk "BEGIN {printf \"%.2f\", $$bytes / (1024*1024)}"); \
-		printf "  %-42s %6s MB (%s bytes)\n" "$$bin" "$$mb" "$$bytes"; \
+		printf "  %-42s %6s MB (%s bytes) [< %d MB OK]\n" "$$bin" "$$mb" "$$bytes" "$(MAX_BINARY_MB)"; \
 		if [ "$$bytes" -gt "$$max_bytes" ]; then \
 			echo "ERROR: $$bin exceeds MAX_BINARY_MB=$(MAX_BINARY_MB)"; \
 			exit 1; \

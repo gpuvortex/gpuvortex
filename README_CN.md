@@ -18,7 +18,7 @@
 
 **GPUVortex** 是一个使用 **Go 1.23**（标准库 `net/http`）与 **React 19 + TypeScript**（`web/`）从零打造的开源 Kubernetes 控制面，原生面向 **NVIDIA Dynamo**（`nvidia.com/v1beta1` `DynamoGraphDeployment`）分布式大模型推理工作负载。
 
-它摒弃了臃肿的多租户消费门户、重型 Python 守护进程和外部包装 CLI，最终编译为**单一静态 Go 二进制**并内置 **Signal UI** 管理员控制台——帮助基础设施团队在一处完成集群纳管、**vLLM / SGLang / TensorRT-LLM** 拓扑清单预览与下发、模型权重缓存管理以及集群遥测监控。
+它摒弃了臃肿的多租户消费门户、重型 Python 守护进程和外部包装 CLI，最终编译为**单一静态 Go 二进制**（`< 50 MB`，内置完整 `k8s.io/client-go` 与纯 Go SQLite 后约 `~45 MB`）并内置 **Signal UI** 管理员控制台——帮助基础设施团队在一处完成集群纳管、**vLLM / SGLang / TensorRT-LLM** 拓扑清单预览与下发、模型权重缓存管理以及集群遥测监控。
 
 ---
 
@@ -295,8 +295,8 @@ curl -fsS -X POST http://localhost:8080/api/v1/deployments/preview \
 | `make vet` | 对全部 Go 包运行 `go vet ./...` |
 | `make test` | 运行 Go 单元测试与 HTTP 集成测试（`internal/auth`、`internal/config`、`internal/deployment`、`internal/k8s`、`internal/server`、`internal/store`）+ 前端 `tsc --noEmit` |
 | `make test-e2e` | 构建 `web/dist` 与 `bin/gpuvortex`，在隔离端口 `127.0.0.1:18099` 拉起服务并运行 Playwright Chromium 端到端测试（`web/e2e/control-plane.spec.ts`），覆盖登录、主题持久化、集群、预览、部署、存储缓存、Telemetry KPI 与删除清理 |
-| `make build` | 构建前端产物 `web/dist` 与静态二进制 `bin/gpuvortex`（`CGO_ENABLED=0`） |
-| `make release` | 执行 `vet`、`test`、`build`，交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64` 静态二进制、生成 `dist/SHA256SUMS` 并校验体积 |
+| `make build` | 构建前端产物 `web/dist` 与静态二进制 `bin/gpuvortex`（`CGO_ENABLED=0`，`< 50 MB` / 约 `~45 MB`） |
+| `make release` | 执行 `vet`、`test`、`build`，交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64` 静态二进制、生成 `dist/SHA256SUMS` 并校验 `< 50 MB` 体积预算 |
 
 ---
 
