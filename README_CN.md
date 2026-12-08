@@ -59,12 +59,13 @@ flowchart LR
     API --> DEP["internal/deployment\nDynamoGraphDeployment 渲染"]
     API --> STG["internal/storage\ngpuvortex-storage 与模型缓存"]
     API --> TEL["internal/telemetry\n集群概览与监控栈"]
-    CLS --> STORE["internal/store\n线程安全仓储层"]
+    CLS --> STORE["internal/store\nStore 接口\n(MemoryStore / SQLiteStore)"]
     DEP --> STORE
     STG --> STORE
     TEL --> STORE
-    CLS --> K8S["internal/k8s\nClusterClient 接口\n(StubClient / K8s SDK)"]
+    CLS --> K8S["internal/k8s\nClusterClient 接口\n(StubClient / KubeClient)"]
     DEP --> K8S
+    STG --> K8S
     K8S -->|gpuvortex-run-* & gpuvortex-storage| CLUSTER["Kubernetes + NVIDIA Dynamo"]
 ```
 
@@ -73,14 +74,14 @@ flowchart LR
 | 包路径 | 核心职责 |
 | --- | --- |
 | `cmd/gpuvortex` | 进程入口、`slog` 结构化日志以及优雅退出 |
-| `internal/config` | 读取 `GPUVORTEX_*` 环境变量与安全默认值 |
+| `internal/config` | 读取 `GPUVORTEX_*` 环境变量与 CLI 参数，提供安全默认值 |
 | `internal/auth` | 管理员凭据校验与 HMAC Bearer Token 签发/鉴权中间件 |
 | `internal/cluster` | 集群注册、GPU 分组发现与 Dynamo 平台就绪度查询 |
-| `internal/deployment` | `DynamoGraphDeployment` 参数校验、清单渲染预览与命名空间生命周期 |
-| `internal/storage` | `gpuvortex-storage` 存储卷管理及 HuggingFace 模型预热追踪 |
+| `internal/deployment` | `DynamoGraphDeployment` 参数校验、清单渲染预览、状态查询与命名空间生命周期 |
+| `internal/storage` | `gpuvortex-storage` 存储卷/PVC 管理及 HuggingFace 模型预热追踪 |
 | `internal/telemetry` | 汇总集群、GPU、部署、存储卷数量及监控组件健康状态 |
-| `internal/k8s` | `ClusterClient` 接口隔离 K8s/Helm 操作，并内置本地 `StubClient` |
-| `internal/store` | 线程安全内存仓储实现（已预留切换 PostgreSQL 的接口边界） |
+| `internal/k8s` | `ClusterClient` 接口隔离 K8s 操作，支持 `StubClient` 与真实 `client-go` `KubeClient` |
+| `internal/store` | `Store` 持久化接口，支持默认 `MemoryStore` 与纯 Go `SQLiteStore`（`modernc.org/sqlite`） |
 | `internal/httpx` | 统一 JSON 响应与结构化错误返回工具 |
 | `internal/server` | `http.NewServeMux()` 路由根、CORS 中间件与静态前端托管 |
 
@@ -187,32 +188,37 @@ export GPUVORTEX_ADMIN_PASSWORD="strong-operator-password"
 docker compose up -d --build
 ```
 
-### 4. Kubernetes 原生部署（`deploy/k8s/deployment.yaml`）
+### 4. Kubernetes 原生部署（`deploy/k8s/`）
 
-将控制面本身部署到集群的 `gpuvortex-system` 命名空间，并自动探测 `/api/v1/health`：
+将控制面部署到集群的 `gpuvortex-system` 命名空间，包含最小权限 RBAC（`ServiceAccount`、`ClusterRole`、`ClusterRoleBinding`）、SQLite 状态 PVC（`gpuvortex-state`）、`GPUVORTEX_K8S_MODE=kube` 以及 `/api/v1/health` 探针：
 
 ```bash
-kubectl create namespace gpuvortex-system
+kubectl apply -f deploy/k8s/00-namespace.yaml
 kubectl -n gpuvortex-system create secret generic gpuvortex-admin \
-  --from-literal=password='replace-with-strong-password'
-kubectl apply -f deploy/k8s/deployment.yaml
+  --from-literal=password='replace-with-strong-password' \
+  --from-literal=session-secret="$(openssl rand -hex 32)"
+kubectl apply -f deploy/k8s/
 ```
 
 ---
 
-## 环境变量配置参考（`GPUVORTEX_*`）
+## 配置参考（`GPUVORTEX_*` 与命令行参数）
 
-定义位于 [`internal/config/config.go`](internal/config/config.go)：
+定义位于 [`internal/config/config.go`](internal/config/config.go)，命令行参数优先级高于环境变量：
 
-| 变量名 | 默认值 | 说明 |
-| --- | --- | --- |
-| `GPUVORTEX_ADDR` | `:8080` | HTTP 监听地址与端口 |
-| `GPUVORTEX_ADMIN_USERNAME` | `admin` | `POST /api/v1/auth/login` 管理员用户名 |
-| `GPUVORTEX_ADMIN_PASSWORD` | `admin` | 管理员密码（使用开发默认值时启动日志会输出警告） |
-| `GPUVORTEX_SESSION_SECRET` | 随机 32 字节 hex | Bearer Token HMAC 签名密钥（生产环境建议固定设置以免重启失效） |
-| `GPUVORTEX_NAMESPACE_PREFIX` | `gpuvortex-run-` | 推理工作负载隔离命名空间前缀 |
-| `GPUVORTEX_STORAGE_NAMESPACE` | `gpuvortex-storage` | 存储卷与模型权重缓存所在命名空间 |
-| `GPUVORTEX_STATIC_DIR` | *(空)* | 托管 Signal UI 构建产物的路径（如 `web/dist` 或 `/srv/web`） |
+| 环境变量 | CLI 参数 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `GPUVORTEX_ADDR` | `--addr` | `:8080` | HTTP 监听地址与端口 |
+| `GPUVORTEX_ADMIN_USERNAME` | `--admin-username` | `admin` | `POST /api/v1/auth/login` 管理员用户名 |
+| `GPUVORTEX_ADMIN_PASSWORD` | `--admin-password` | `admin` | 管理员密码（使用开发默认值时启动日志会输出警告） |
+| `GPUVORTEX_SESSION_SECRET` | *(仅环境变量)* | 随机 32 字节 hex | Bearer Token HMAC 签名密钥（生产环境建议固定设置以免重启失效） |
+| `GPUVORTEX_K8S_MODE` | `--k8s-mode` | `stub` | Kubernetes 客户端模式：`stub`（本地演示）或 `kube`（真实 `client-go` typed + dynamic 客户端） |
+| `GPUVORTEX_KUBECONFIG` / `KUBECONFIG` | `--kubeconfig` | *(空)* | `kube` 模式默认 kubeconfig 路径（留空时回退至 `~/.kube/config` 或 In-Cluster 配置） |
+| `GPUVORTEX_STORE_MODE` | `--store-mode` | `memory` | 持久化后端：`memory` 或 `sqlite`（设置 `GPUVORTEX_SQLITE_PATH` 时自动启用 `sqlite`） |
+| `GPUVORTEX_SQLITE_PATH` | `--sqlite-path` | `gpuvortex.db` *(sqlite 时)* | 纯 Go SQLite 数据库文件路径（兼容 `CGO_ENABLED=0`） |
+| `GPUVORTEX_NAMESPACE_PREFIX` | `--namespace-prefix` | `gpuvortex-run-` | 推理工作负载隔离命名空间前缀 |
+| `GPUVORTEX_STORAGE_NAMESPACE` | `--storage-namespace` | `gpuvortex-storage` | 存储卷、PVC 与模型权重缓存所在命名空间 |
+| `GPUVORTEX_STATIC_DIR` | `--static-dir` | *(空)* | 托管 Signal UI 构建产物的路径（如 `web/dist` 或 `/srv/web`） |
 
 ---
 
@@ -233,6 +239,7 @@ kubectl apply -f deploy/k8s/deployment.yaml
 | `GET` | `/api/v1/deployments` | Admin Bearer | 列出受管 `DynamoGraphDeployment` 实例 |
 | `POST` | `/api/v1/deployments/preview` | Admin Bearer | 预览生成的 `DynamoGraphDeployment` JSON 清单（不下发） |
 | `POST` | `/api/v1/deployments` | Admin Bearer | 渲染并在 `gpuvortex-run-*` 中部署推理图 |
+| `GET` | `/api/v1/deployments/{id}/status` | Admin Bearer | 读取 `DynamoGraphDeployment` CR 实时阶段与就绪状态 |
 | `DELETE` | `/api/v1/deployments/{id}` | Admin Bearer | 删除部署实例并安全回收对应 `gpuvortex-run-*` 命名空间 |
 | `GET` | `/api/v1/storage/volumes` | Admin Bearer | 列出存储卷 |
 | `POST` | `/api/v1/storage/volumes` | Admin Bearer | 在 `gpuvortex-storage` 注册 `local-disk` / `nfs` / `pvc` 卷 |
@@ -286,9 +293,10 @@ curl -fsS -X POST http://localhost:8080/api/v1/deployments/preview \
 | 命令 | 验证范围 |
 | --- | --- |
 | `make vet` | 对全部 Go 包运行 `go vet ./...` |
-| `make test` | 运行 Go 单元测试与 HTTP 集成测试（`internal/auth`、`internal/deployment`、`internal/server`）+ 前端 `tsc --noEmit` |
+| `make test` | 运行 Go 单元测试与 HTTP 集成测试（`internal/auth`、`internal/config`、`internal/deployment`、`internal/k8s`、`internal/server`、`internal/store`）+ 前端 `tsc --noEmit` |
 | `make test-e2e` | 构建 `web/dist` 与 `bin/gpuvortex`，在隔离端口 `127.0.0.1:18099` 拉起服务并运行 Playwright Chromium 端到端测试（`web/e2e/control-plane.spec.ts`），覆盖登录、主题持久化、集群、预览、部署、存储缓存、Telemetry KPI 与删除清理 |
 | `make build` | 构建前端产物 `web/dist` 与静态二进制 `bin/gpuvortex`（`CGO_ENABLED=0`） |
+| `make release` | 执行 `vet`、`test`、`build`，交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64` 静态二进制、生成 `dist/SHA256SUMS` 并校验体积 |
 
 ---
 
@@ -304,10 +312,10 @@ gpuvortex/
 │   ├── config/                  # GPUVORTEX_* 环境变量配置
 │   ├── deployment/              # DynamoGraphDeployment 渲染器与生命周期接口
 │   ├── httpx/                   # HTTP JSON 响应与错误封装
-│   ├── k8s/                     # ClusterClient 接口与 StubClient
+│   ├── k8s/                     # ClusterClient 接口、StubClient 与真实 client-go KubeClient
 │   ├── server/                  # HTTP ServeMux 组合根、CORS 与 SPA 静态托管
-│   ├── storage/                 # gpuvortex-storage 存储卷与模型缓存接口
-│   ├── store/                   # 线程安全内存仓储层
+│   ├── storage/                 # gpuvortex-storage 存储卷、PVC 与模型缓存接口
+│   ├── store/                   # Store 接口、MemoryStore 与纯 Go SQLiteStore
 │   └── telemetry/               # 遥测概览与监控组件接口
 ├── web/
 │   ├── src/
@@ -319,7 +327,7 @@ gpuvortex/
 │   ├── e2e/control-plane.spec.ts# Playwright 全栈浏览器 E2E 测试
 │   ├── playwright.config.ts     # 隔离端口 E2E 配置
 │   └── package.json             # React 19、Vite 6、Tailwind v4、TypeScript
-├── deploy/k8s/deployment.yaml   # Kubernetes Namespace、Deployment 与 Service 清单
+├── deploy/k8s/                  # Kubernetes Namespace、RBAC、PVC、Deployment 与 Service 清单
 ├── docs/
 │   ├── architecture.md          # 核心架构说明
 │   └── design/signal-ui.md      # Signal UI 视觉规范
@@ -334,8 +342,9 @@ gpuvortex/
 ## 路线图、企业支持与开源协议
 
 ### 路线图
-- 为 `k8s.ClusterClient` 提供基于真实 `client-go` / Helm 的生产实现（与 `StubClient` 并存）
-- 为 `internal/store` 增加 PostgreSQL 持久化驱动
+- ~~为 `k8s.ClusterClient` 提供基于真实 `client-go` 的生产实现（与 `StubClient` 并存）~~（已在 `v0.1.0` 实现）
+- ~~基于纯 Go SQLite（`modernc.org/sqlite`）的单二进制零依赖持久化~~（已在 `v0.1.0` 实现）
+- 为 `internal/store` 增加可选 PostgreSQL 持久化驱动（`pgx`）
 - 在 Telemetry 与 Deployments 页面接入实时 Prometheus / DCGM 时序图表与日志流
 
 ### 官网、文档与企业支持

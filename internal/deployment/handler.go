@@ -18,18 +18,22 @@ import (
 
 // Handler serves Dynamo deployment endpoints.
 type Handler struct {
-	store           *store.MemoryStore
+	store           store.Store
 	k8s             k8s.ClusterClient
 	namespacePrefix string
 }
 
 // NewHandler creates a deployment Handler.
-func NewHandler(st *store.MemoryStore, client k8s.ClusterClient, namespacePrefix string) *Handler {
+func NewHandler(st store.Store, client k8s.ClusterClient, namespacePrefix string) *Handler {
 	return &Handler{store: st, k8s: client, namespacePrefix: namespacePrefix}
 }
 
-func (h *Handler) List(w http.ResponseWriter, _ *http.Request) {
-	items := h.store.ListDeployments()
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListDeployments(r.Context())
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -52,7 +56,12 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	if !httpx.DecodeJSON(w, r, &req) {
 		return
 	}
-	if _, ok := h.store.GetCluster(req.ClusterID); !ok {
+	cls, ok, err := h.store.GetCluster(r.Context(), req.ClusterID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
 		return
 	}
@@ -61,9 +70,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
 		return
 	}
-	if err := h.k8s.ApplyManifest(r.Context(), req.ClusterID, rendered.Namespace, rendered.Manifest); err != nil {
+	target := k8s.ClusterTarget{ID: cls.ID, Kubeconfig: cls.Kubeconfig}
+	if err := h.k8s.ApplyManifest(r.Context(), target, rendered.Namespace, rendered.Manifest); err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, "apply_failed", err.Error())
 		return
+	}
+
+	status := "ready"
+	if crStatus, err := h.k8s.GetDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo"); err == nil && crStatus.Phase != "" {
+		status = crStatus.Phase
 	}
 
 	preset := req.Preset
@@ -97,27 +112,73 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		Engine:      engine,
 		Replicas:    replicas,
 		TensorPar:   tp,
-		Status:      "ready",
+		Status:      status,
 		EndpointURL: rendered.EndpointURL,
 		Manifest:    rendered.Manifest,
 		CreatedAt:   time.Now().UTC(),
 	}
-	h.store.SaveDeployment(record)
+	if err := h.store.SaveDeployment(r.Context(), record); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, record)
 }
 
-func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	rec, ok := h.store.GetDeployment(id)
+	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
 		return
 	}
-	if err := h.k8s.DeleteNamespace(r.Context(), rec.ClusterID, rec.Namespace); err != nil {
+	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	target := k8s.ClusterTarget{ID: rec.ClusterID, Kubeconfig: cls.Kubeconfig}
+	crStatus, err := h.k8s.GetDynamoDeployment(r.Context(), target, rec.Namespace, "dynamo")
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, "status_failed", err.Error())
+		return
+	}
+	if crStatus.Phase != "" && crStatus.Phase != rec.Status {
+		rec.Status = crStatus.Phase
+		_ = h.store.SaveDeployment(r.Context(), rec)
+	}
+	httpx.WriteJSON(w, http.StatusOK, crStatus)
+}
+
+func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
+		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
+		return
+	}
+	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	target := k8s.ClusterTarget{ID: rec.ClusterID, Kubeconfig: cls.Kubeconfig}
+	_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rec.Namespace, "dynamo")
+	if err := h.k8s.DeleteNamespace(r.Context(), target, rec.Namespace); err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, "cleanup_failed", err.Error())
 		return
 	}
-	h.store.DeleteDeployment(id)
+	if _, err := h.store.DeleteDeployment(r.Context(), id); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 

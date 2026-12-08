@@ -1,8 +1,12 @@
 # Go build & test artifacts
 bin/
+dist/
 *.exe
 *.out
 coverage.txt
+*.db
+*.db-wal
+*.db-shm
 
 # Node / Vite frontend
 web/node_modules/

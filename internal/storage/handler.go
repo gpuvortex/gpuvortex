@@ -12,25 +12,31 @@ import (
 	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
 // Handler serves storage volume and model cache endpoints.
 type Handler struct {
-	store            *store.MemoryStore
+	store            store.Store
+	k8s              k8s.ClusterClient
 	defaultNamespace string
 }
 
 // NewHandler creates a storage Handler.
-func NewHandler(st *store.MemoryStore, defaultNamespace string) *Handler {
+func NewHandler(st store.Store, client k8s.ClusterClient, defaultNamespace string) *Handler {
 	if defaultNamespace == "" {
 		defaultNamespace = "gpuvortex-storage"
 	}
-	return &Handler{store: st, defaultNamespace: defaultNamespace}
+	return &Handler{store: st, k8s: client, defaultNamespace: defaultNamespace}
 }
 
-func (h *Handler) ListVolumes(w http.ResponseWriter, _ *http.Request) {
-	items := h.store.ListVolumes()
+func (h *Handler) ListVolumes(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListVolumes(r.Context())
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -45,7 +51,12 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_volume", "volume name is required")
 		return
 	}
-	if _, ok := h.store.GetCluster(req.ClusterID); !ok {
+	cls, ok, err := h.store.GetCluster(r.Context(), req.ClusterID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
 		return
 	}
@@ -66,6 +77,25 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 		capacity = "100Gi"
 	}
 
+	target := k8s.ClusterTarget{ID: cls.ID, Kubeconfig: cls.Kubeconfig}
+	if err := h.k8s.EnsureNamespace(r.Context(), target, ns, map[string]string{
+		"gpuvortex.ai/domain": "storage",
+	}); err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, "storage_namespace_failed", err.Error())
+		return
+	}
+	if kind == "pvc" || kind == "nfs" {
+		if err := h.k8s.EnsurePVC(r.Context(), target, k8s.PVCRequest{
+			Name:      name,
+			Namespace: ns,
+			Capacity:  capacity,
+			Kind:      kind,
+		}); err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, "pvc_provision_failed", err.Error())
+			return
+		}
+	}
+
 	record := store.VolumeRecord{
 		ID:        newID("vol"),
 		ClusterID: req.ClusterID,
@@ -76,21 +106,49 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 		Path:      strings.TrimSpace(req.Path),
 		CreatedAt: time.Now().UTC(),
 	}
-	h.store.SaveVolume(record)
+	if err := h.store.SaveVolume(r.Context(), record); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, record)
 }
 
 func (h *Handler) DeleteVolume(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !h.store.DeleteVolume(id) {
+	vol, ok, err := h.store.GetVolume(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "volume_not_found", "storage volume not found")
+		return
+	}
+	if vol.Kind == "pvc" || vol.Kind == "nfs" {
+		cls, _, err := h.store.GetCluster(r.Context(), vol.ClusterID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+			return
+		}
+		target := k8s.ClusterTarget{ID: vol.ClusterID, Kubeconfig: cls.Kubeconfig}
+		if err := h.k8s.DeletePVC(r.Context(), target, vol.Namespace, vol.Name); err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, "pvc_cleanup_failed", err.Error())
+			return
+		}
+	}
+	if _, err := h.store.DeleteVolume(r.Context(), id); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
-func (h *Handler) ListModels(w http.ResponseWriter, _ *http.Request) {
-	items := h.store.ListModelCache()
+func (h *Handler) ListModels(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListModelCache(r.Context())
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -105,7 +163,10 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_repo", "repoId is required")
 		return
 	}
-	if _, ok := h.store.GetCluster(req.ClusterID); !ok {
+	if _, ok, err := h.store.GetCluster(r.Context(), req.ClusterID); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	} else if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
 		return
 	}
@@ -123,7 +184,10 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 		Status:    "ready",
 		CreatedAt: time.Now().UTC(),
 	}
-	h.store.SaveModelCache(record)
+	if err := h.store.SaveModelCache(r.Context(), record); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, record)
 }
 

@@ -1,0 +1,585 @@
+// Copyright 2026 GPUVortex Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	_ "modernc.org/sqlite"
+)
+
+// SQLiteStore implements Store using pure-Go modernc.org/sqlite (CGO_ENABLED=0).
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+type migration struct {
+	version int
+	stmts   []string
+}
+
+var sqliteMigrations = []migration{
+	{
+		version: 1,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS clusters (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				description TEXT NOT NULL DEFAULT '',
+				kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+				kubeconfig TEXT NOT NULL DEFAULT '',
+				ready INTEGER NOT NULL DEFAULT 0,
+				k8s_version TEXT NOT NULL DEFAULT '',
+				gpus_json TEXT NOT NULL DEFAULT '[]',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS deployments (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				cluster_id TEXT NOT NULL,
+				namespace TEXT NOT NULL,
+				model TEXT NOT NULL,
+				preset TEXT NOT NULL,
+				engine TEXT NOT NULL,
+				replicas INTEGER NOT NULL,
+				tensor_parallel_size INTEGER NOT NULL,
+				status TEXT NOT NULL,
+				endpoint_url TEXT NOT NULL,
+				manifest TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_deployments_cluster ON deployments(cluster_id);`,
+			`CREATE TABLE IF NOT EXISTS volumes (
+				id TEXT PRIMARY KEY,
+				cluster_id TEXT NOT NULL,
+				name TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				namespace TEXT NOT NULL,
+				capacity TEXT NOT NULL,
+				path TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_volumes_cluster ON volumes(cluster_id);`,
+			`CREATE TABLE IF NOT EXISTS model_cache (
+				id TEXT PRIMARY KEY,
+				cluster_id TEXT NOT NULL,
+				volume_id TEXT NOT NULL DEFAULT '',
+				repo_id TEXT NOT NULL,
+				revision TEXT NOT NULL,
+				status TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_model_cache_cluster ON model_cache(cluster_id);`,
+		},
+	},
+}
+
+// NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
+func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
+	if dbPath == "" {
+		return nil, errors.New("sqlite db path is required")
+	}
+	if dbPath != ":memory:" {
+		dir := filepath.Dir(dbPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return nil, fmt.Errorf("create sqlite dir: %w", err)
+			}
+		}
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single open connection avoids SQLITE_BUSY contention on concurrent writes.
+	db.SetMaxOpenConns(1)
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	pragmas := []string{
+		`PRAGMA journal_mode=WAL;`,
+		`PRAGMA busy_timeout=5000;`,
+		`PRAGMA foreign_keys=ON;`,
+	}
+	for _, p := range pragmas {
+		if _, err := db.ExecContext(ctx, p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply sqlite pragma %q: %w", p, err)
+		}
+	}
+
+	if dbPath != ":memory:" {
+		_ = os.Chmod(dbPath, 0o600)
+	}
+
+	s := &SQLiteStore{db: db}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *SQLiteStore) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("init schema_migrations: %w", err)
+	}
+
+	for _, m := range sqliteMigrations {
+		var exists int
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
+		if err != nil {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		for _, stmt := range m.stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("execute migration %d: %w", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			m.version, time.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}
+
+// SchemaVersion returns the highest applied migration version.
+func (s *SQLiteStore) SchemaVersion(ctx context.Context) (int, error) {
+	var v sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
+		return 0, err
+	}
+	if !v.Valid {
+		return 0, nil
+	}
+	return int(v.Int64), nil
+}
+
+func (s *SQLiteStore) ListClusters(ctx context.Context) ([]ClusterRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at
+		FROM clusters
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ClusterRecord, 0)
+	for rows.Next() {
+		c, err := scanCluster(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetCluster(ctx context.Context, id string) (ClusterRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at
+		FROM clusters
+		WHERE id = ?
+	`, id)
+	c, err := scanCluster(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ClusterRecord{}, false, nil
+	}
+	if err != nil {
+		return ClusterRecord{}, false, err
+	}
+	return c, true, nil
+}
+
+func (s *SQLiteStore) SaveCluster(ctx context.Context, c ClusterRecord) error {
+	gpus := c.GPUs
+	if gpus == nil {
+		gpus = []k8s.GPUGroup{}
+	}
+	gpusJSON, err := json.Marshal(gpus)
+	if err != nil {
+		return fmt.Errorf("marshal gpus: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO clusters (id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			description = excluded.description,
+			kubeconfig_set = excluded.kubeconfig_set,
+			kubeconfig = excluded.kubeconfig,
+			ready = excluded.ready,
+			k8s_version = excluded.k8s_version,
+			gpus_json = excluded.gpus_json,
+			created_at = excluded.created_at
+	`,
+		c.ID,
+		c.Name,
+		c.Description,
+		boolToInt(c.KubeconfigSet),
+		c.Kubeconfig,
+		boolToInt(c.Ready),
+		c.K8sVersion,
+		string(gpusJSON),
+		c.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) DeleteCluster(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM clusters WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) ListDeployments(ctx context.Context) ([]DeploymentRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at
+		FROM deployments
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]DeploymentRecord, 0)
+	for rows.Next() {
+		d, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetDeployment(ctx context.Context, id string) (DeploymentRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at
+		FROM deployments
+		WHERE id = ?
+	`, id)
+	d, err := scanDeployment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploymentRecord{}, false, nil
+	}
+	if err != nil {
+		return DeploymentRecord{}, false, err
+	}
+	return d, true, nil
+}
+
+func (s *SQLiteStore) SaveDeployment(ctx context.Context, d DeploymentRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			cluster_id = excluded.cluster_id,
+			namespace = excluded.namespace,
+			model = excluded.model,
+			preset = excluded.preset,
+			engine = excluded.engine,
+			replicas = excluded.replicas,
+			tensor_parallel_size = excluded.tensor_parallel_size,
+			status = excluded.status,
+			endpoint_url = excluded.endpoint_url,
+			manifest = excluded.manifest,
+			created_at = excluded.created_at
+	`,
+		d.ID,
+		d.Name,
+		d.ClusterID,
+		d.Namespace,
+		d.Model,
+		d.Preset,
+		d.Engine,
+		d.Replicas,
+		d.TensorPar,
+		d.Status,
+		d.EndpointURL,
+		d.Manifest,
+		d.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) DeleteDeployment(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM deployments WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, cluster_id, name, kind, namespace, capacity, path, created_at
+		FROM volumes
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]VolumeRecord, 0)
+	for rows.Next() {
+		v, err := scanVolume(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, cluster_id, name, kind, namespace, capacity, path, created_at
+		FROM volumes
+		WHERE id = ?
+	`, id)
+	v, err := scanVolume(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VolumeRecord{}, false, nil
+	}
+	if err != nil {
+		return VolumeRecord{}, false, err
+	}
+	return v, true, nil
+}
+
+func (s *SQLiteStore) SaveVolume(ctx context.Context, v VolumeRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO volumes (id, cluster_id, name, kind, namespace, capacity, path, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			cluster_id = excluded.cluster_id,
+			name = excluded.name,
+			kind = excluded.kind,
+			namespace = excluded.namespace,
+			capacity = excluded.capacity,
+			path = excluded.path,
+			created_at = excluded.created_at
+	`,
+		v.ID,
+		v.ClusterID,
+		v.Name,
+		v.Kind,
+		v.Namespace,
+		v.Capacity,
+		v.Path,
+		v.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) DeleteVolume(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM volumes WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) ListModelCache(ctx context.Context) ([]ModelCacheRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, cluster_id, volume_id, repo_id, revision, status, created_at
+		FROM model_cache
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ModelCacheRecord, 0)
+	for rows.Next() {
+		var m ModelCacheRecord
+		var createdRaw string
+		if err := rows.Scan(&m.ID, &m.ClusterID, &m.VolumeID, &m.RepoID, &m.Revision, &m.Status, &createdRaw); err != nil {
+			return nil, err
+		}
+		t, err := time.Parse(time.RFC3339Nano, createdRaw)
+		if err != nil {
+			return nil, fmt.Errorf("parse model_cache created_at: %w", err)
+		}
+		m.CreatedAt = t
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) SaveModelCache(ctx context.Context, m ModelCacheRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO model_cache (id, cluster_id, volume_id, repo_id, revision, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			cluster_id = excluded.cluster_id,
+			volume_id = excluded.volume_id,
+			repo_id = excluded.repo_id,
+			revision = excluded.revision,
+			status = excluded.status,
+			created_at = excluded.created_at
+	`,
+		m.ID,
+		m.ClusterID,
+		m.VolumeID,
+		m.RepoID,
+		m.Revision,
+		m.Status,
+		m.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) DeleteModelCache(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM model_cache WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanCluster(row rowScanner) (ClusterRecord, error) {
+	var c ClusterRecord
+	var kubeconfigSetInt, readyInt int
+	var gpusJSON, createdRaw string
+	if err := row.Scan(
+		&c.ID,
+		&c.Name,
+		&c.Description,
+		&kubeconfigSetInt,
+		&c.Kubeconfig,
+		&readyInt,
+		&c.K8sVersion,
+		&gpusJSON,
+		&createdRaw,
+	); err != nil {
+		return ClusterRecord{}, err
+	}
+	c.KubeconfigSet = kubeconfigSetInt != 0
+	c.Ready = readyInt != 0
+	if err := json.Unmarshal([]byte(gpusJSON), &c.GPUs); err != nil {
+		return ClusterRecord{}, fmt.Errorf("unmarshal gpus_json: %w", err)
+	}
+	if c.GPUs == nil {
+		c.GPUs = []k8s.GPUGroup{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return ClusterRecord{}, fmt.Errorf("parse cluster created_at: %w", err)
+	}
+	c.CreatedAt = t
+	return c, nil
+}
+
+func scanDeployment(row rowScanner) (DeploymentRecord, error) {
+	var d DeploymentRecord
+	var createdRaw string
+	if err := row.Scan(
+		&d.ID,
+		&d.Name,
+		&d.ClusterID,
+		&d.Namespace,
+		&d.Model,
+		&d.Preset,
+		&d.Engine,
+		&d.Replicas,
+		&d.TensorPar,
+		&d.Status,
+		&d.EndpointURL,
+		&d.Manifest,
+		&createdRaw,
+	); err != nil {
+		return DeploymentRecord{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return DeploymentRecord{}, fmt.Errorf("parse deployment created_at: %w", err)
+	}
+	d.CreatedAt = t
+	return d, nil
+}
+
+func scanVolume(row rowScanner) (VolumeRecord, error) {
+	var v VolumeRecord
+	var createdRaw string
+	if err := row.Scan(
+		&v.ID,
+		&v.ClusterID,
+		&v.Name,
+		&v.Kind,
+		&v.Namespace,
+		&v.Capacity,
+		&v.Path,
+		&createdRaw,
+	); err != nil {
+		return VolumeRecord{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return VolumeRecord{}, fmt.Errorf("parse volume created_at: %w", err)
+	}
+	v.CreatedAt = t
+	return v, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

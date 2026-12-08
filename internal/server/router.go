@@ -25,13 +25,13 @@ import (
 func NewRouter(
 	cfg config.Config,
 	authSvc *auth.Service,
-	st *store.MemoryStore,
+	st store.Store,
 	k8sClient k8s.ClusterClient,
 	logger *slog.Logger,
 ) http.Handler {
 	clusters := cluster.NewHandler(st, k8sClient)
 	deployments := deployment.NewHandler(st, k8sClient, cfg.NamespacePrefix)
-	storageHandler := storage.NewHandler(st, cfg.StorageNamespace)
+	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
 	telemetryHandler := telemetry.NewHandler(st)
 
 	protected := http.NewServeMux()
@@ -46,6 +46,7 @@ func NewRouter(
 	protected.HandleFunc("GET /api/v1/deployments", deployments.List)
 	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)
 	protected.HandleFunc("POST /api/v1/deployments/preview", deployments.Preview)
+	protected.HandleFunc("GET /api/v1/deployments/{id}/status", deployments.Status)
 	protected.HandleFunc("DELETE /api/v1/deployments/{id}", deployments.Delete)
 
 	protected.HandleFunc("GET /api/v1/storage/volumes", storageHandler.ListVolumes)

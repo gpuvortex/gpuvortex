@@ -59,12 +59,13 @@ flowchart LR
     API --> DEP["internal/deployment\nDynamoGraphDeployment Renderer"]
     API --> STG["internal/storage\ngpuvortex-storage & HF Cache"]
     API --> TEL["internal/telemetry\nFleet Overview & Stack Health"]
-    CLS --> STORE["internal/store\nThread-Safe Repository"]
+    CLS --> STORE["internal/store\nStore Interface\n(MemoryStore / SQLiteStore)"]
     DEP --> STORE
     STG --> STORE
     TEL --> STORE
-    CLS --> K8S["internal/k8s\nClusterClient Interface\n(StubClient / K8s SDK)"]
+    CLS --> K8S["internal/k8s\nClusterClient Interface\n(StubClient / KubeClient)"]
     DEP --> K8S
+    STG --> K8S
     K8S -->|gpuvortex-run-* & gpuvortex-storage| CLUSTER["Kubernetes + NVIDIA Dynamo"]
 ```
 
@@ -73,14 +74,14 @@ flowchart LR
 | Package | Responsibility |
 | --- | --- |
 | `cmd/gpuvortex` | Server entrypoint, structured logging (`slog`), graceful `SIGINT`/`SIGTERM` shutdown |
-| `internal/config` | Loads `GPUVORTEX_*` environment variables with safe development defaults |
+| `internal/config` | Loads `GPUVORTEX_*` environment variables and CLI flags with safe development defaults |
 | `internal/auth` | Admin credential verification and HMAC bearer token issuance/middleware |
 | `internal/cluster` | Cluster registration, accelerator group discovery, and Dynamo platform status checks |
-| `internal/deployment` | `DynamoGraphDeployment` manifest validation, preview, and namespace lifecycle |
-| `internal/storage` | Storage volume registration (`gpuvortex-storage`) and HuggingFace weight caching |
+| `internal/deployment` | `DynamoGraphDeployment` manifest validation, preview, status read, and namespace lifecycle |
+| `internal/storage` | Storage volume/PVC registration (`gpuvortex-storage`) and HuggingFace weight caching |
 | `internal/telemetry` | Fleet-wide KPI counts and monitoring stack readiness (`dcgm-exporter`, etc.) |
-| `internal/k8s` | `ClusterClient` interface isolating Kubernetes API & Helm operations + deterministic `StubClient` |
-| `internal/store` | Thread-safe in-memory state repository (interface-ready for PostgreSQL) |
+| `internal/k8s` | `ClusterClient` interface isolating Kubernetes API operations (`StubClient` & live `client-go` `KubeClient`) |
+| `internal/store` | `Store` persistence interface with `MemoryStore` (default) and pure-Go `SQLiteStore` (`modernc.org/sqlite`) |
 | `internal/httpx` | Minimal JSON response and error-envelope helpers |
 | `internal/server` | `http.NewServeMux()` composition root, CORS middleware, and optional SPA static hosting |
 
@@ -187,32 +188,37 @@ export GPUVORTEX_ADMIN_PASSWORD="strong-operator-password"
 docker compose up -d --build
 ```
 
-### 4. Kubernetes (`deploy/k8s/deployment.yaml`)
+### 4. Kubernetes (`deploy/k8s/`)
 
-Deploys GPUVortex into the `gpuvortex-system` namespace with a readiness probe on `/api/v1/health`:
+Deploys GPUVortex into `gpuvortex-system` with scoped RBAC (`ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`), persistent SQLite state (`gpuvortex-state` PVC), `GPUVORTEX_K8S_MODE=kube`, and readiness/liveness probes on `/api/v1/health`:
 
 ```bash
-kubectl create namespace gpuvortex-system
+kubectl apply -f deploy/k8s/00-namespace.yaml
 kubectl -n gpuvortex-system create secret generic gpuvortex-admin \
-  --from-literal=password='replace-with-strong-password'
-kubectl apply -f deploy/k8s/deployment.yaml
+  --from-literal=password='replace-with-strong-password' \
+  --from-literal=session-secret="$(openssl rand -hex 32)"
+kubectl apply -f deploy/k8s/
 ```
 
 ---
 
-## Configuration Reference (`GPUVORTEX_*`)
+## Configuration Reference (`GPUVORTEX_*` & CLI Flags)
 
-Defined in [`internal/config/config.go`](internal/config/config.go):
+Defined in [`internal/config/config.go`](internal/config/config.go). CLI flags override environment variables:
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `GPUVORTEX_ADDR` | `:8080` | HTTP listen address and port |
-| `GPUVORTEX_ADMIN_USERNAME` | `admin` | Administrator username for `POST /api/v1/auth/login` |
-| `GPUVORTEX_ADMIN_PASSWORD` | `admin` | Administrator password (logs a warning if using the dev default) |
-| `GPUVORTEX_SESSION_SECRET` | Random 32-byte hex | HMAC key for bearer tokens (set a fixed secret in production so sessions survive restarts) |
-| `GPUVORTEX_NAMESPACE_PREFIX` | `gpuvortex-run-` | Prefix for isolated workload namespaces |
-| `GPUVORTEX_STORAGE_NAMESPACE` | `gpuvortex-storage` | Namespace used for persistent storage volumes and cached model artifacts |
-| `GPUVORTEX_STATIC_DIR` | *(empty)* | Optional directory containing built Signal UI assets (e.g., `web/dist` or `/srv/web`) |
+| Environment Variable | CLI Flag | Default | Description |
+| --- | --- | --- | --- |
+| `GPUVORTEX_ADDR` | `--addr` | `:8080` | HTTP listen address and port |
+| `GPUVORTEX_ADMIN_USERNAME` | `--admin-username` | `admin` | Administrator username for `POST /api/v1/auth/login` |
+| `GPUVORTEX_ADMIN_PASSWORD` | `--admin-password` | `admin` | Administrator password (logs a warning if using the dev default) |
+| `GPUVORTEX_SESSION_SECRET` | *(env only)* | Random 32-byte hex | HMAC key for bearer tokens (set a fixed secret in production so sessions survive restarts) |
+| `GPUVORTEX_K8S_MODE` | `--k8s-mode` | `stub` | Kubernetes backend mode: `stub` (local demo) or `kube` (live `client-go` typed + dynamic client) |
+| `GPUVORTEX_KUBECONFIG` / `KUBECONFIG` | `--kubeconfig` | *(empty)* | Default kubeconfig path for `kube` mode (falls back to `~/.kube/config` or in-cluster config) |
+| `GPUVORTEX_STORE_MODE` | `--store-mode` | `memory` | Persistence backend: `memory` or `sqlite` (auto-enabled if `GPUVORTEX_SQLITE_PATH` is set) |
+| `GPUVORTEX_SQLITE_PATH` | `--sqlite-path` | `gpuvortex.db` *(when sqlite)* | Pure-Go SQLite database file path (`CGO_ENABLED=0`) |
+| `GPUVORTEX_NAMESPACE_PREFIX` | `--namespace-prefix` | `gpuvortex-run-` | Prefix for isolated workload namespaces |
+| `GPUVORTEX_STORAGE_NAMESPACE` | `--storage-namespace` | `gpuvortex-storage` | Namespace used for persistent storage volumes, PVCs, and cached model artifacts |
+| `GPUVORTEX_STATIC_DIR` | `--static-dir` | *(empty)* | Optional directory containing built Signal UI assets (e.g., `web/dist` or `/srv/web`) |
 
 ---
 
@@ -233,6 +239,7 @@ Routes registered in [`internal/server/router.go`](internal/server/router.go):
 | `GET` | `/api/v1/deployments` | Admin Bearer | List active `DynamoGraphDeployment` records |
 | `POST` | `/api/v1/deployments/preview` | Admin Bearer | Render `DynamoGraphDeployment` JSON manifest without applying |
 | `POST` | `/api/v1/deployments` | Admin Bearer | Render and deploy a `DynamoGraphDeployment` into `gpuvortex-run-*` |
+| `GET` | `/api/v1/deployments/{id}/status` | Admin Bearer | Read live `DynamoGraphDeployment` CR phase and readiness status |
 | `DELETE` | `/api/v1/deployments/{id}` | Admin Bearer | Delete deployment record and reclaim `gpuvortex-run-*` namespace |
 | `GET` | `/api/v1/storage/volumes` | Admin Bearer | List registered storage volumes |
 | `POST` | `/api/v1/storage/volumes` | Admin Bearer | Create a `local-disk`, `nfs`, or `pvc` volume in `gpuvortex-storage` |
@@ -287,9 +294,10 @@ GPUVortex ships with the **Signal UI** design system ([`docs/design/signal-ui.md
 | Command | What It Verifies |
 | --- | --- |
 | `make vet` | Runs `go vet ./...` across all Go packages |
-| `make test` | Runs Go unit & HTTP integration tests (`internal/auth`, `internal/deployment`, `internal/server`) + frontend `tsc --noEmit` |
+| `make test` | Runs Go unit & HTTP integration tests (`internal/auth`, `internal/config`, `internal/deployment`, `internal/k8s`, `internal/server`, `internal/store`) + frontend `tsc --noEmit` |
 | `make test-e2e` | Builds `web/dist` and `bin/gpuvortex`, launches an isolated instance on `127.0.0.1:18099`, and runs Playwright Chromium E2E tests (`web/e2e/control-plane.spec.ts`) covering auth, theme persistence, cluster registration, manifest preview, deployment, storage, model cache, telemetry KPIs, and cleanup |
 | `make build` | Compiles `web/dist` and static `bin/gpuvortex` (`CGO_ENABLED=0`) |
+| `make release` | Runs `vet`, `test`, `build`, cross-compiles `linux/amd64`, `linux/arm64`, `darwin/arm64` static binaries, writes `dist/SHA256SUMS`, and checks binary sizes |
 
 ---
 
@@ -305,10 +313,10 @@ gpuvortex/
 │   ├── config/                  # GPUVORTEX_* environment configuration loader
 │   ├── deployment/              # DynamoGraphDeployment renderer, validation & lifecycle API
 │   ├── httpx/                   # HTTP JSON & structured error helpers
-│   ├── k8s/                     # ClusterClient abstraction & deterministic StubClient
+│   ├── k8s/                     # ClusterClient abstraction, StubClient, and live client-go KubeClient
 │   ├── server/                  # HTTP ServeMux router, CORS, SPA static handler & integration tests
-│   ├── storage/                 # Storage volumes (gpuvortex-storage) & HuggingFace cache API
-│   ├── store/                   # Thread-safe repository storage layer
+│   ├── storage/                 # gpuvortex-storage PVCs, volumes & HuggingFace cache API
+│   ├── store/                   # Store interface, MemoryStore & pure-Go SQLiteStore
 │   └── telemetry/               # Telemetry overview KPI & monitoring stack API
 ├── web/
 │   ├── src/
@@ -320,7 +328,7 @@ gpuvortex/
 │   ├── e2e/control-plane.spec.ts# Full-stack Playwright Chromium E2E suite
 │   ├── playwright.config.ts     # Isolated E2E server & browser configuration
 │   └── package.json             # React 19, Vite 6, Tailwind v4, TypeScript
-├── deploy/k8s/deployment.yaml   # Kubernetes Namespace, Deployment & Service manifest
+├── deploy/k8s/                  # Kubernetes Namespace, RBAC, PVC, Deployment & Service manifests
 ├── docs/
 │   ├── architecture.md          # Core architecture principles
 │   └── design/signal-ui.md      # Signal UI color, typography & motion specification
@@ -335,8 +343,9 @@ gpuvortex/
 ## Roadmap, Enterprise & License
 
 ### Roadmap
-- Live `client-go` / Helm implementation of `k8s.ClusterClient` alongside `StubClient`
-- PostgreSQL persistence driver implementing the `store` repository interfaces
+- ~~Live `client-go` implementation of `k8s.ClusterClient` alongside `StubClient`~~ (shipped in `v0.1.0`)
+- ~~Zero-dependency durable SQLite persistence (`modernc.org/sqlite`)~~ (shipped in `v0.1.0`)
+- Optional PostgreSQL persistence driver (`pgx`) alongside SQLite
 - Real-time Prometheus / DCGM time-series charts and log streaming in Telemetry & Deployments
 
 ### Website, Docs & Enterprise Support

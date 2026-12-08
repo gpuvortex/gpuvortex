@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -16,7 +17,9 @@ type ClusterRecord struct {
 	Name          string         `json:"name"`
 	Description   string         `json:"description"`
 	KubeconfigSet bool           `json:"kubeconfigSet"`
+	Kubeconfig    string         `json:"-"`
 	Ready         bool           `json:"ready"`
+	K8sVersion    string         `json:"k8sVersion,omitempty"`
 	GPUs          []k8s.GPUGroup `json:"gpus"`
 	CreatedAt     time.Time      `json:"createdAt"`
 }
@@ -61,6 +64,30 @@ type ModelCacheRecord struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// Store defines the persistence contract for GPUVortex control-plane state.
+type Store interface {
+	ListClusters(ctx context.Context) ([]ClusterRecord, error)
+	GetCluster(ctx context.Context, id string) (ClusterRecord, bool, error)
+	SaveCluster(ctx context.Context, c ClusterRecord) error
+	DeleteCluster(ctx context.Context, id string) (bool, error)
+
+	ListDeployments(ctx context.Context) ([]DeploymentRecord, error)
+	GetDeployment(ctx context.Context, id string) (DeploymentRecord, bool, error)
+	SaveDeployment(ctx context.Context, d DeploymentRecord) error
+	DeleteDeployment(ctx context.Context, id string) (bool, error)
+
+	ListVolumes(ctx context.Context) ([]VolumeRecord, error)
+	GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error)
+	SaveVolume(ctx context.Context, v VolumeRecord) error
+	DeleteVolume(ctx context.Context, id string) (bool, error)
+
+	ListModelCache(ctx context.Context) ([]ModelCacheRecord, error)
+	SaveModelCache(ctx context.Context, m ModelCacheRecord) error
+	DeleteModelCache(ctx context.Context, id string) (bool, error)
+
+	Close() error
+}
+
 // MemoryStore is a thread-safe in-memory repository for local control-plane state.
 type MemoryStore struct {
 	mu          sync.RWMutex
@@ -80,110 +107,149 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (s *MemoryStore) ListClusters() []ClusterRecord {
+func (s *MemoryStore) ListClusters(_ context.Context) ([]ClusterRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]ClusterRecord, 0, len(s.clusters))
 	for _, c := range s.clusters {
-		out = append(out, c)
+		out = append(out, cloneCluster(c))
 	}
-	return out
+	return out, nil
 }
 
-func (s *MemoryStore) GetCluster(id string) (ClusterRecord, bool) {
+func (s *MemoryStore) GetCluster(_ context.Context, id string) (ClusterRecord, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.clusters[id]
-	return c, ok
+	if !ok {
+		return ClusterRecord{}, false, nil
+	}
+	return cloneCluster(c), true, nil
 }
 
-func (s *MemoryStore) SaveCluster(c ClusterRecord) {
+func (s *MemoryStore) SaveCluster(_ context.Context, c ClusterRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clusters[c.ID] = c
+	s.clusters[c.ID] = cloneCluster(c)
+	return nil
 }
 
-func (s *MemoryStore) DeleteCluster(id string) bool {
+func (s *MemoryStore) DeleteCluster(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.clusters[id]
 	if ok {
 		delete(s.clusters, id)
 	}
-	return ok
+	return ok, nil
 }
 
-func (s *MemoryStore) ListDeployments() []DeploymentRecord {
+func (s *MemoryStore) ListDeployments(_ context.Context) ([]DeploymentRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]DeploymentRecord, 0, len(s.deployments))
 	for _, d := range s.deployments {
 		out = append(out, d)
 	}
-	return out
+	return out, nil
 }
 
-func (s *MemoryStore) GetDeployment(id string) (DeploymentRecord, bool) {
+func (s *MemoryStore) GetDeployment(_ context.Context, id string) (DeploymentRecord, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.deployments[id]
-	return d, ok
+	return d, ok, nil
 }
 
-func (s *MemoryStore) SaveDeployment(d DeploymentRecord) {
+func (s *MemoryStore) SaveDeployment(_ context.Context, d DeploymentRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deployments[d.ID] = d
+	return nil
 }
 
-func (s *MemoryStore) DeleteDeployment(id string) bool {
+func (s *MemoryStore) DeleteDeployment(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.deployments[id]
 	if ok {
 		delete(s.deployments, id)
 	}
-	return ok
+	return ok, nil
 }
 
-func (s *MemoryStore) ListVolumes() []VolumeRecord {
+func (s *MemoryStore) ListVolumes(_ context.Context) ([]VolumeRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]VolumeRecord, 0, len(s.volumes))
 	for _, v := range s.volumes {
 		out = append(out, v)
 	}
-	return out
+	return out, nil
 }
 
-func (s *MemoryStore) SaveVolume(v VolumeRecord) {
+func (s *MemoryStore) GetVolume(_ context.Context, id string) (VolumeRecord, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.volumes[id]
+	return v, ok, nil
+}
+
+func (s *MemoryStore) SaveVolume(_ context.Context, v VolumeRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.volumes[v.ID] = v
+	return nil
 }
 
-func (s *MemoryStore) DeleteVolume(id string) bool {
+func (s *MemoryStore) DeleteVolume(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.volumes[id]
 	if ok {
 		delete(s.volumes, id)
 	}
-	return ok
+	return ok, nil
 }
 
-func (s *MemoryStore) ListModelCache() []ModelCacheRecord {
+func (s *MemoryStore) ListModelCache(_ context.Context) ([]ModelCacheRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]ModelCacheRecord, 0, len(s.models))
 	for _, m := range s.models {
 		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
-func (s *MemoryStore) SaveModelCache(m ModelCacheRecord) {
+func (s *MemoryStore) SaveModelCache(_ context.Context, m ModelCacheRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.models[m.ID] = m
+	return nil
+}
+
+func (s *MemoryStore) DeleteModelCache(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.models[id]
+	if ok {
+		delete(s.models, id)
+	}
+	return ok, nil
+}
+
+func (s *MemoryStore) Close() error {
+	return nil
+}
+
+func cloneCluster(c ClusterRecord) ClusterRecord {
+	if c.GPUs != nil {
+		gpus := make([]k8s.GPUGroup, len(c.GPUs))
+		copy(gpus, c.GPUs)
+		c.GPUs = gpus
+	} else {
+		c.GPUs = []k8s.GPUGroup{}
+	}
+	return c
 }

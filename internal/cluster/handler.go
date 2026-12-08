@@ -18,17 +18,21 @@ import (
 
 // Handler serves cluster management endpoints.
 type Handler struct {
-	store *store.MemoryStore
+	store store.Store
 	k8s   k8s.ClusterClient
 }
 
 // NewHandler creates a cluster Handler.
-func NewHandler(st *store.MemoryStore, client k8s.ClusterClient) *Handler {
+func NewHandler(st store.Store, client k8s.ClusterClient) *Handler {
 	return &Handler{store: st, k8s: client}
 }
 
-func (h *Handler) List(w http.ResponseWriter, _ *http.Request) {
-	items := h.store.ListClusters()
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.ListClusters(r.Context())
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -43,12 +47,14 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_name", "cluster name is required")
 		return
 	}
-	if err := h.k8s.CheckConnectivity(r.Context(), req.Kubeconfig); err != nil {
+	health, err := h.k8s.CheckConnectivity(r.Context(), req.Kubeconfig)
+	if err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, "cluster_unreachable", err.Error())
 		return
 	}
 	id := newID("cls")
-	gpus, err := h.k8s.DiscoverGPUs(r.Context(), id)
+	target := k8s.ClusterTarget{ID: id, Kubeconfig: req.Kubeconfig}
+	gpus, err := h.k8s.DiscoverGPUs(r.Context(), target)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, "gpu_discovery_failed", err.Error())
 		return
@@ -58,17 +64,26 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		Name:          name,
 		Description:   strings.TrimSpace(req.Description),
 		KubeconfigSet: strings.TrimSpace(req.Kubeconfig) != "",
-		Ready:         true,
+		Kubeconfig:    req.Kubeconfig,
+		Ready:         health.Healthy,
+		K8sVersion:    health.Version,
 		GPUs:          gpus,
 		CreatedAt:     time.Now().UTC(),
 	}
-	h.store.SaveCluster(record)
+	if err := h.store.SaveCluster(r.Context(), record); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, record)
 }
 
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	c, ok := h.store.GetCluster(id)
+	c, ok, err := h.store.GetCluster(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
 	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
 		return
@@ -78,7 +93,12 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !h.store.DeleteCluster(id) {
+	deleted, err := h.store.DeleteCluster(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !deleted {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
 		return
 	}
@@ -87,11 +107,19 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) DynamoStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, ok := h.store.GetCluster(id); !ok {
+	cls, ok, err := h.store.GetCluster(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
 		return
 	}
-	status, err := h.k8s.GetDynamoPlatformStatus(r.Context(), id)
+	status, err := h.k8s.GetDynamoPlatformStatus(r.Context(), k8s.ClusterTarget{
+		ID:         cls.ID,
+		Kubeconfig: cls.Kubeconfig,
+	})
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, "dynamo_status_failed", err.Error())
 		return
