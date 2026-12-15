@@ -20,6 +20,10 @@
 
 它摒弃了臃肿的多租户消费门户、重型 Python 守护进程和外部包装 CLI，最终编译为**单一静态 Go 二进制**（`< 50 MB`，内置完整 `k8s.io/client-go` 与纯 Go SQLite 后约 `~45 MB`）并内置 **Signal UI** 管理员控制台——帮助基础设施团队在一处完成集群纳管、**vLLM / SGLang / TensorRT-LLM** 拓扑清单预览与下发、模型权重缓存管理以及集群遥测监控。
 
+| Signal UI — 浅色模式（`#F7F7F2`）· Dynamo 推理部署 | Signal UI — 暗黑模式（`#16151A`）· 集群与 GPU 资产 |
+| :---: | :---: |
+| ![GPUVortex Signal UI 浅色模式 — NVIDIA Dynamo 推理部署](docs/assets/console-light.png) | ![GPUVortex Signal UI 暗黑模式 — Kubernetes 集群与 GPU 资产](docs/assets/console-dark.png) |
+
 ---
 
 ## 目录
@@ -120,24 +124,45 @@ flowchart LR
 
 ## 60 秒快速上手
 
-### 前置依赖
+### 方式一：下载 `v0.1.0` 预编译静态二进制（`< 50 MB`）
 
-- **Go** `1.23+`
-- **Node.js** `20+` 与 **npm**（构建前端静态产物）
+[`v0.1.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.1.0) 提供了 `linux/amd64`、`linux/arm64` 与 `darwin/arm64` 的 `CGO_ENABLED=0` 单静态二进制（约 `44–45 MiB`，`< 50 MB`，附 `SHA256SUMS`）：
 
-### 编译并启动
+```bash
+# 以 linux/amd64 为例（可按需替换为 linux-arm64 或 darwin-arm64）
+curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.1.0/gpuvortex-v0.1.0-linux-amd64
+chmod +x gpuvortex-v0.1.0-linux-amd64
+
+# 以默认 StubClient 本地演示模式启动（--k8s-mode=stub）
+GPUVORTEX_ADMIN_PASSWORD=admin ./gpuvortex-v0.1.0-linux-amd64 --k8s-mode=stub
+```
+
+> **关于独立二进制的 `GPUVORTEX_STATIC_DIR` 说明**：独立 Go 二进制默认**不内嵌**前端静态资源。不设置 `GPUVORTEX_STATIC_DIR`（或 `--static-dir`）时，二进制仅提供无头 REST API（`/api/v1/*`）。若需通过独立二进制直接托管 Signal UI 控制台，请先构建前端产物 `web/dist`（见方式三）并传入 `GPUVORTEX_STATIC_DIR=web/dist`，或直接使用已内置 `/srv/web` 的 Docker 镜像（见方式二）。
+
+### 方式二：使用多阶段 `Dockerfile` 运行（内置 Signal UI）
+
+多阶段 [`Dockerfile`](Dockerfile) 已自动编译前端产物至 `/srv/web` 并预置 `ENV GPUVORTEX_STATIC_DIR=/srv/web`，启动后访问 `http://localhost:8080/` 即可直接使用 Signal UI 控制台，无需手动指定 `GPUVORTEX_STATIC_DIR`：
+
+```bash
+docker build -t gpuvortex:v0.1.0 .
+docker run --rm -p 8080:8080 \
+  -e GPUVORTEX_ADMIN_PASSWORD=admin \
+  gpuvortex:v0.1.0
+```
+
+### 方式三：从源码编译（`Go 1.23+` & `Node.js 20+`）
 
 ```bash
 # 1. 克隆仓库
 git clone https://github.com/gpuvortex/gpuvortex.git
 cd gpuvortex
 
-# 2. 安装前端依赖并编译前后端产物（web/dist + bin/gpuvortex）
-cd web && npm install && cd ..
+# 2. 安装前端依赖并编译前后端产物（web/dist + < 50 MB 的 bin/gpuvortex）
+npm --prefix web ci
 make build
 
-# 3. 启动单二进制控制面并托管 Signal UI 控制台（:8080）
-GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex
+# 3. 启动单二进制控制面并托管 Signal UI 控制台（:8080，默认 StubClient）
+GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex --k8s-mode=stub
 ```
 
 浏览器打开 **`http://localhost:8080/`**，使用管理员账号登录：
@@ -329,6 +354,9 @@ gpuvortex/
 │   └── package.json             # React 19、Vite 6、Tailwind v4、TypeScript
 ├── deploy/k8s/                  # Kubernetes Namespace、RBAC、PVC、Deployment 与 Service 清单
 ├── docs/
+│   ├── assets/
+│   │   ├── console-light.png    # Signal UI 浅色模式截图
+│   │   └── console-dark.png     # Signal UI 暗黑模式截图
 │   ├── architecture.md          # 核心架构说明
 │   └── design/signal-ui.md      # Signal UI 视觉规范
 ├── Dockerfile                   # 多阶段 Alpine 镜像构建文件

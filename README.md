@@ -20,6 +20,10 @@
 
 Instead of bundling heavy multi-tenant SaaS layers, Python daemons, or external wrapper CLIs, GPUVortex compiles into a **single static Go binary** (`< 50 MB`, `~45 MB` with full `k8s.io/client-go` and pure-Go SQLite) paired with the light-first **Signal UI** operator console — allowing infrastructure teams to register clusters, preview and apply distributed inference topologies across **vLLM**, **SGLang**, and **TensorRT-LLM**, manage model storage caches, and monitor fleet health from one control plane.
 
+| Signal UI — Light Mode (`#F7F7F2`) · Dynamo Deployments | Signal UI — Dark Mode (`#16151A`) · Cluster & GPU Inventory |
+| :---: | :---: |
+| ![GPUVortex Signal UI Light Mode — NVIDIA Dynamo Deployments](docs/assets/console-light.png) | ![GPUVortex Signal UI Dark Mode — Kubernetes Cluster & GPU Inventory](docs/assets/console-dark.png) |
+
 ---
 
 ## Table of Contents
@@ -27,7 +31,7 @@ Instead of bundling heavy multi-tenant SaaS layers, Python daemons, or external 
 - [Key Capabilities](#key-capabilities)
 - [Architecture & Domain Boundaries](#architecture--domain-boundaries)
 - [Supported Topologies & Runtime Images](#supported-topologies--runtime-images)
-- [Quickstart (Local Binary)](#quickstart-local-binary)
+- [Quickstart](#quickstart)
 - [Deployment Options (Dev / Docker / Kubernetes)](#deployment-options-dev--docker--kubernetes)
 - [Configuration Reference (`GPUVORTEX_*`)](#configuration-reference-gpuvortex_)
 - [REST API Reference](#rest-api-reference)
@@ -118,26 +122,47 @@ flowchart LR
 
 ---
 
-## Quickstart (Local Binary)
+## Quickstart
 
-### Prerequisites
+### Option A: Download Prebuilt `v0.1.0` Static Binary (`< 50 MB`)
 
-- **Go** `1.23+`
-- **Node.js** `20+` & **npm** (to build the React + Vite frontend bundle)
+Prebuilt `CGO_ENABLED=0` static binaries (`~44–45 MiB`, `< 50 MB`) for `linux/amd64`, `linux/arm64`, and `darwin/arm64` (with `SHA256SUMS`) are published on the [`v0.1.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.1.0):
 
-### Build & Run in 60 Seconds
+```bash
+# Example for linux/amd64 (replace with linux-arm64 or darwin-arm64 as needed)
+curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.1.0/gpuvortex-v0.1.0-linux-amd64
+chmod +x gpuvortex-v0.1.0-linux-amd64
+
+# Start in default StubClient mode (--k8s-mode=stub)
+GPUVORTEX_ADMIN_PASSWORD=admin ./gpuvortex-v0.1.0-linux-amd64 --k8s-mode=stub
+```
+
+> **Note on `GPUVORTEX_STATIC_DIR` for standalone binaries:** The standalone Go binary does **not** embed frontend assets. Running it without `GPUVORTEX_STATIC_DIR` (or `--static-dir`) exposes the headless REST API (`/api/v1/*`) only. To serve the Signal UI console from a standalone binary, build `web/dist` (Option C) and pass `GPUVORTEX_STATIC_DIR=web/dist`, or run the multi-stage Docker image (Option B) which pre-bundles `/srv/web`.
+
+### Option B: Run with Multi-Stage Docker (`Dockerfile`) — Signal UI Included
+
+The multi-stage [`Dockerfile`](Dockerfile) builds `web/dist` into `/srv/web` and pre-sets `ENV GPUVORTEX_STATIC_DIR=/srv/web`, so the Signal UI console is served out of the box at `http://localhost:8080/`:
+
+```bash
+docker build -t gpuvortex:v0.1.0 .
+docker run --rm -p 8080:8080 \
+  -e GPUVORTEX_ADMIN_PASSWORD=admin \
+  gpuvortex:v0.1.0
+```
+
+### Option C: Build from Source (`Go 1.23+` & `Node.js 20+`)
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/gpuvortex/gpuvortex.git
 cd gpuvortex
 
-# 2. Install frontend dependencies and build both web/dist and bin/gpuvortex
-cd web && npm install && cd ..
+# 2. Install frontend dependencies and build both web/dist and bin/gpuvortex (< 50 MB)
+npm --prefix web ci
 make build
 
-# 3. Start the static Go binary serving the Signal UI console on :8080
-GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex
+# 3. Start the static Go binary serving the Signal UI console on :8080 (StubClient default)
+GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex --k8s-mode=stub
 ```
 
 Open **`http://localhost:8080/`** in your browser and sign in with:
@@ -330,6 +355,9 @@ gpuvortex/
 │   └── package.json             # React 19, Vite 6, Tailwind v4, TypeScript
 ├── deploy/k8s/                  # Kubernetes Namespace, RBAC, PVC, Deployment & Service manifests
 ├── docs/
+│   ├── assets/
+│   │   ├── console-light.png    # Signal UI Light mode screenshot
+│   │   └── console-dark.png     # Signal UI Dark mode screenshot
 │   ├── architecture.md          # Core architecture principles
 │   └── design/signal-ui.md      # Signal UI color, typography & motion specification
 ├── Dockerfile                   # Multi-stage Alpine container image
