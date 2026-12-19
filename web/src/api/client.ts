@@ -730,6 +730,324 @@ export interface EstimateDeployPrefill {
   summary?: string;
 }
 
+export type SimulationStatus = 'pending' | 'starting' | 'running' | 'succeeded' | 'failed' | 'stopped' | string;
+
+export interface TraceDataset {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  inputTokensMean: number;
+  inputTokensStdDev: number;
+  inputTokensMin: number;
+  inputTokensMax: number;
+  outputTokensMean: number;
+  outputTokensStdDev: number;
+  outputTokensMin: number;
+  outputTokensMax: number;
+  defaultConcurrency: number;
+  defaultRequestCount: number;
+  prefixShareRatio: number;
+  streamingRecommended: boolean;
+}
+
+export interface SimulationConfig {
+  deploymentId: string;
+  traceId: string;
+  concurrency: number;
+  requestCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  streaming: boolean;
+  targetUrl?: string;
+  startupTimeoutSeconds?: number;
+}
+
+export interface ClientMetrics {
+  ttftAvgMs: number;
+  ttftP95Ms: number;
+  ttftP99Ms: number;
+  tpotAvgMs: number;
+  tpotP95Ms: number;
+  tpotP99Ms: number;
+  e2eAvgMs: number;
+  e2eP95Ms: number;
+  e2eP99Ms: number;
+  outputThroughputTokSec: number;
+  requestRateRps: number;
+  completedRequests: number;
+  failedRequests: number;
+  errorRate: number;
+}
+
+export interface SimulationRun {
+  id: string;
+  deploymentId: string;
+  clusterId: string;
+  namespace: string;
+  status: SimulationStatus;
+  config: SimulationConfig;
+  clientMetrics?: ClientMetrics;
+  artifacts: string[];
+  failureDetail?: string;
+  runnerPodName?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  createdAt: string;
+}
+
+export interface CreateSimulationRequest {
+  deploymentId: string;
+  traceId: string;
+  concurrency?: number;
+  requestCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  streaming?: boolean;
+  targetUrl?: string;
+  startupTimeoutSeconds?: number;
+}
+
+export interface MetricPoint {
+  timestamp: string;
+  value: number;
+}
+
+export interface ServingMetrics {
+  queueDepth: number;
+  runningRequests: number;
+  waitingRequests: number;
+  kvCacheUsageRatio: number;
+  prefixCacheHitRatio: number;
+  throughputTokSec: number;
+}
+
+export interface HardwareMetrics {
+  gpuUtilizationPct: number;
+  gpuMemoryUsedMiB: number;
+  gpuMemoryTotalMiB: number;
+  gpuPowerWatts: number;
+  gpuTemperatureC: number;
+}
+
+export interface RoleTelemetry {
+  role: string;
+  serving: ServingMetrics;
+  hardware: HardwareMetrics;
+  series: Record<string, MetricPoint[]>;
+}
+
+export interface GraphOverviewTelemetry {
+  scope: string;
+  clientMetrics?: ClientMetrics;
+  totalGpus: number;
+  aggregateThroughputTokSec: number;
+  nonAdditiveNote: string;
+}
+
+export interface NodeGPUAllocation {
+  nodeName: string;
+  gpuSku?: string;
+  exactAccelerators: number | null;
+  acceleratorDisplay: string;
+  draClaims?: string[];
+  podNames: string[];
+}
+
+export interface RoleHardwareAllocation {
+  role: string;
+  podCount: number;
+  exactAccelerators: number | null;
+  acceleratorDisplay: string;
+  draStatus: 'verified' | 'unverified' | 'none' | string;
+  nodes: NodeGPUAllocation[];
+  warnings?: string[];
+}
+
+export interface SimulationTelemetryResponse {
+  simulationId: string;
+  deploymentId: string;
+  status: SimulationStatus;
+  windowStart: string;
+  windowEnd: string;
+  clockSkewSeconds: number;
+  clockSkewWarning?: string;
+  graphScope: GraphOverviewTelemetry;
+  roles: Record<string, RoleTelemetry>;
+  hardwareAllocation: RoleHardwareAllocation[];
+  warnings?: string[];
+}
+
+export interface LatencyBreakdown {
+  queueMs: number | null;
+  prefillMs: number | null;
+  decodeMs: number | null;
+  kvTransferMs: number | null;
+  totalMs: number | null;
+  queueShare: number;
+  prefillShare: number;
+  decodeShare: number;
+  kvTransferShare: number;
+  estimated: boolean;
+  note?: string;
+}
+
+export type BottleneckCategory =
+  | 'kv_transfer_saturation'
+  | 'queue_contention'
+  | 'prefill_bound'
+  | 'decode_bound'
+  | 'pod_skew'
+  | 'memory_pressure'
+  | 'thermal_throttle'
+  | 'clock_skew'
+  | string;
+
+export interface BottleneckFinding {
+  rank: number;
+  category: BottleneckCategory;
+  severity: 'critical' | 'warning' | 'info' | string;
+  scope: string;
+  summary: string;
+  evidence: string[];
+  recommendation: string;
+}
+
+export interface ForensicsReport {
+  simulationId: string;
+  deploymentId: string;
+  generatedAt: string;
+  scope: string;
+  latencyBreakdown: LatencyBreakdown;
+  podSkewRatio: number | null;
+  kvTransferSaturated: boolean;
+  primaryBottleneck?: BottleneckFinding;
+  findings: BottleneckFinding[];
+  warnings?: string[];
+}
+
+export interface SLOTargets {
+  avgTtftMs?: number;
+  p95TtftMs?: number;
+  p99TtftMs?: number;
+  avgTpotMs?: number;
+  p95TpotMs?: number;
+  p99TpotMs?: number;
+  avgE2eMs?: number;
+  p95E2eMs?: number;
+  p99E2eMs?: number;
+}
+
+export interface SLOCheckResult {
+  metric: string;
+  thresholdMs: number;
+  actualMs: number | null;
+  met: boolean | null;
+  utilization: number | null;
+  marginMs: number | null;
+}
+
+export interface RunSLOEvaluation {
+  simulationId: string;
+  sloConfigured: boolean;
+  allMet: boolean | null;
+  checks: SLOCheckResult[];
+  missingMetrics?: string[];
+}
+
+export interface SimulationSummary {
+  simulationId: string;
+  deploymentId: string;
+  deploymentName?: string;
+  clusterId: string;
+  model?: string;
+  preset?: string;
+  engine?: string;
+  traceId?: string;
+  status: SimulationStatus;
+  load: number;
+  concurrency: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalGpus: number;
+  clientMetrics?: ClientMetrics;
+}
+
+export interface ViolationPoint {
+  simulationId: string;
+  load: number;
+  violatedMetrics: string[];
+}
+
+export interface OperatingPoints {
+  sloConfigured: boolean;
+  sloMetLoad?: number;
+  sloBoundaryLocated: boolean;
+  sloUtilization?: number;
+  sloGoodputRps?: number;
+  sloViolationPoint?: ViolationPoint;
+  sloNeverMet: boolean;
+  recommendedDynamoPreset: string;
+  recommendationReason: string;
+}
+
+export interface MetricDelta {
+  absolute: number;
+  percent: number | null;
+}
+
+export interface RunDeltaVsBaseline {
+  baselineId: string;
+  isBaseline: boolean;
+  ttftAvgMs?: MetricDelta;
+  ttftP95Ms?: MetricDelta;
+  ttftP99Ms?: MetricDelta;
+  tpotAvgMs?: MetricDelta;
+  tpotP95Ms?: MetricDelta;
+  tpotP99Ms?: MetricDelta;
+  e2eAvgMs?: MetricDelta;
+  e2eP95Ms?: MetricDelta;
+  e2eP99Ms?: MetricDelta;
+  outputThroughputTokSec?: MetricDelta;
+  requestRateRps?: MetricDelta;
+  goodputRps?: MetricDelta;
+}
+
+export interface GraphScopeMetadata {
+  scope: string;
+  nonAdditiveNote: string;
+  totalGpus: number;
+}
+
+export interface ComparedRun {
+  summary: SimulationSummary;
+  clientMetrics?: ClientMetrics;
+  goodputRps?: number;
+  graphScope: GraphScopeMetadata;
+  slo: RunSLOEvaluation;
+  deltaVsBaseline?: RunDeltaVsBaseline;
+}
+
+export interface CompareRequest {
+  simulationIds: string[];
+  baselineId?: string;
+  sloTargets?: SLOTargets;
+}
+
+export interface CompareResponse {
+  scope: string;
+  baselineId: string;
+  runs: ComparedRun[];
+  operatingPoints: OperatingPoints;
+  warnings?: string[];
+}
+
+export interface SimulationReportDownload {
+  blob: Blob;
+  filename: string;
+  contentType: string;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -765,14 +1083,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     let code: string | undefined;
     try {
       const data = (await res.json()) as { code?: string; message?: string };
-      if (data.code) code = data.code;
       if (data.message) message = data.message;
+      if (data.code) code = data.code;
     } catch {
       // keep status fallback
     }
     throw new ApiError(message, res.status, code);
   }
   return (await res.json()) as T;
+}
+
+const SLO_TARGET_KEYS: Array<keyof SLOTargets> = [
+  'avgTtftMs',
+  'p95TtftMs',
+  'p99TtftMs',
+  'avgTpotMs',
+  'p95TpotMs',
+  'p99TpotMs',
+  'avgE2eMs',
+  'p95E2eMs',
+  'p99E2eMs',
+];
+
+function extractContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const quoted = /filename="([^"]+)"/i.exec(header);
+  if (quoted && quoted[1]) return quoted[1];
+  const bare = /filename=([^;\s]+)/i.exec(header);
+  if (bare && bare[1]) return bare[1];
+  return fallback;
 }
 
 export const api = {
@@ -904,4 +1243,85 @@ export const api = {
   deleteModelCache: (id: string) =>
     request<DeleteModelCacheResponse>(`/api/v1/storage/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   telemetryOverview: () => request<TelemetryOverview>('/api/v1/telemetry/overview'),
+  listTraces: () => request<{ items: TraceDataset[] }>('/api/v1/traces'),
+  listSimulations: (deploymentId?: string) => {
+    const qs = deploymentId ? `?deploymentId=${encodeURIComponent(deploymentId)}` : '';
+    return request<{ items: SimulationRun[] }>(`/api/v1/simulations${qs}`);
+  },
+  createSimulation: (payload: CreateSimulationRequest) =>
+    request<SimulationRun>('/api/v1/simulations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getSimulation: (id: string) =>
+    request<SimulationRun>(`/api/v1/simulations/${encodeURIComponent(id)}`),
+  stopSimulation: (id: string) =>
+    request<SimulationRun>(`/api/v1/simulations/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+  deleteSimulation: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/simulations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getSimulationTelemetryLive: (id: string, params: { windowSeconds?: number; stepSeconds?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (params.windowSeconds) query.set('windowSeconds', String(params.windowSeconds));
+    if (params.stepSeconds) query.set('stepSeconds', String(params.stepSeconds));
+    const qs = query.toString();
+    return request<SimulationTelemetryResponse>(
+      `/api/v1/simulations/${encodeURIComponent(id)}/telemetry/live${qs ? `?${qs}` : ''}`,
+    );
+  },
+  getSimulationTelemetryPost: (id: string, params: { stepSeconds?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (params.stepSeconds) query.set('stepSeconds', String(params.stepSeconds));
+    const qs = query.toString();
+    return request<SimulationTelemetryResponse>(
+      `/api/v1/simulations/${encodeURIComponent(id)}/telemetry/post${qs ? `?${qs}` : ''}`,
+    );
+  },
+  getSimulationForensics: (id: string) =>
+    request<ForensicsReport>(`/api/v1/simulations/${encodeURIComponent(id)}/forensics`),
+  downloadSimulationReportHtml: async (id: string, sloTargets?: SLOTargets): Promise<SimulationReportDownload> => {
+    const query = new URLSearchParams();
+    query.set('download', '1');
+    if (sloTargets) {
+      for (const key of SLO_TARGET_KEYS) {
+        const val = sloTargets[key];
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          query.set(key, String(val));
+        }
+      }
+    }
+    const token = getToken();
+    const headers = new Headers({ Accept: 'text/html' });
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+
+    const res = await fetch(`/api/v1/simulations/${encodeURIComponent(id)}/report.html?${query.toString()}`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) {
+      let message = `Request failed (${res.status})`;
+      let code: string | undefined;
+      try {
+        const data = (await res.json()) as { code?: string; message?: string };
+        if (data.message) message = data.message;
+        if (data.code) code = data.code;
+      } catch {
+        // keep status fallback
+      }
+      throw new ApiError(message, res.status, code);
+    }
+    const fallback = `gpuvortex-simulation-${id}.html`;
+    const filename = extractContentDispositionFilename(res.headers.get('Content-Disposition'), fallback);
+    const contentType = res.headers.get('Content-Type') || 'text/html';
+    const blob = await res.blob();
+    return { blob, filename, contentType };
+  },
+  compareEvaluations: (payload: CompareRequest) =>
+    request<CompareResponse>('/api/v1/evaluations/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

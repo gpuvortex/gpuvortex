@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, VortexMark, cx } from '../ui';
 
-export type AdminView = 'telemetry' | 'clusters' | 'estimate' | 'deployments' | 'storage';
+export type AdminView = 'telemetry' | 'clusters' | 'estimate' | 'deployments' | 'simulations' | 'storage';
 export type ThemeMode = 'light' | 'dark';
 
 interface AdminShellProps {
@@ -67,6 +67,13 @@ const NAV_ITEMS: Array<{
     title: 'NVIDIA Dynamo Deployments',
     subtitle: 'Render and deploy DynamoGraphDeployment workloads in gpuvortex-run-*',
     icon: Rocket,
+  },
+  {
+    id: 'simulations',
+    label: 'Evaluations',
+    title: 'Evaluations & Simulations',
+    subtitle: 'Launch AIPerf workloads, inspect Dynamo & DCGM telemetry, and compare SLO knees',
+    icon: Gauge,
   },
   {
     id: 'storage',
