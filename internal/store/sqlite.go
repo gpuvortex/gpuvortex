@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -105,6 +106,45 @@ var sqliteMigrations = []migration{
 				column: "warnings_json",
 				stmt:   `ALTER TABLE clusters ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]';`,
 			},
+		},
+	},
+	{
+		version: 3,
+		columns: []columnAddition{
+			{
+				table:  "deployments",
+				column: "roles_json",
+				stmt:   `ALTER TABLE deployments ADD COLUMN roles_json TEXT NOT NULL DEFAULT '{}';`,
+			},
+			{
+				table:  "deployments",
+				column: "autoscaling_json",
+				stmt:   `ALTER TABLE deployments ADD COLUMN autoscaling_json TEXT NOT NULL DEFAULT '{}';`,
+			},
+			{
+				table:  "deployments",
+				column: "plan_id",
+				stmt:   `ALTER TABLE deployments ADD COLUMN plan_id TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "deployments",
+				column: "volume_id",
+				stmt:   `ALTER TABLE deployments ADD COLUMN volume_id TEXT NOT NULL DEFAULT '';`,
+			},
+		},
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS deployment_plans (
+				id TEXT PRIMARY KEY,
+				cluster_id TEXT NOT NULL,
+				digest TEXT NOT NULL,
+				request_json TEXT NOT NULL,
+				manifest TEXT NOT NULL,
+				preflight_json TEXT NOT NULL,
+				capacity_json TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				expires_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_deployment_plans_cluster ON deployment_plans(cluster_id);`,
 		},
 	},
 }
@@ -324,7 +364,7 @@ func (s *SQLiteStore) DeleteCluster(ctx context.Context, id string) (bool, error
 
 func (s *SQLiteStore) ListDeployments(ctx context.Context) ([]DeploymentRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at
+		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, roles_json, autoscaling_json, plan_id, volume_id, status, endpoint_url, manifest, created_at
 		FROM deployments
 		ORDER BY created_at DESC
 	`)
@@ -346,7 +386,7 @@ func (s *SQLiteStore) ListDeployments(ctx context.Context) ([]DeploymentRecord, 
 
 func (s *SQLiteStore) GetDeployment(ctx context.Context, id string) (DeploymentRecord, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at
+		SELECT id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, roles_json, autoscaling_json, plan_id, volume_id, status, endpoint_url, manifest, created_at
 		FROM deployments
 		WHERE id = ?
 	`, id)
@@ -361,9 +401,25 @@ func (s *SQLiteStore) GetDeployment(ctx context.Context, id string) (DeploymentR
 }
 
 func (s *SQLiteStore) SaveDeployment(ctx context.Context, d DeploymentRecord) error {
+	rolesJSON := "{}"
+	if d.Roles != nil {
+		b, err := json.Marshal(d.Roles)
+		if err != nil {
+			return fmt.Errorf("marshal roles: %w", err)
+		}
+		rolesJSON = string(b)
+	}
+	autoscalingJSON := "{}"
+	if d.Autoscaling != nil {
+		b, err := json.Marshal(d.Autoscaling)
+		if err != nil {
+			return fmt.Errorf("marshal autoscaling: %w", err)
+		}
+		autoscalingJSON = string(b)
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, roles_json, autoscaling_json, plan_id, volume_id, status, endpoint_url, manifest, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			cluster_id = excluded.cluster_id,
@@ -373,6 +429,10 @@ func (s *SQLiteStore) SaveDeployment(ctx context.Context, d DeploymentRecord) er
 			engine = excluded.engine,
 			replicas = excluded.replicas,
 			tensor_parallel_size = excluded.tensor_parallel_size,
+			roles_json = excluded.roles_json,
+			autoscaling_json = excluded.autoscaling_json,
+			plan_id = excluded.plan_id,
+			volume_id = excluded.volume_id,
 			status = excluded.status,
 			endpoint_url = excluded.endpoint_url,
 			manifest = excluded.manifest,
@@ -387,6 +447,10 @@ func (s *SQLiteStore) SaveDeployment(ctx context.Context, d DeploymentRecord) er
 		d.Engine,
 		d.Replicas,
 		d.TensorPar,
+		rolesJSON,
+		autoscalingJSON,
+		d.PlanID,
+		d.ModelCacheVolumeID,
 		d.Status,
 		d.EndpointURL,
 		d.Manifest,
@@ -402,6 +466,71 @@ func (s *SQLiteStore) DeleteDeployment(ctx context.Context, id string) (bool, er
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+func (s *SQLiteStore) CreateDeploymentPlan(ctx context.Context, p DeploymentPlan) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO deployment_plans (id, cluster_id, digest, request_json, manifest, preflight_json, capacity_json, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			cluster_id = excluded.cluster_id,
+			digest = excluded.digest,
+			request_json = excluded.request_json,
+			manifest = excluded.manifest,
+			preflight_json = excluded.preflight_json,
+			capacity_json = excluded.capacity_json,
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at
+	`,
+		p.ID,
+		p.ClusterID,
+		p.Digest,
+		p.RequestJSON,
+		p.Manifest,
+		p.PreflightJSON,
+		p.CapacityJSON,
+		p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		p.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetDeploymentPlan(ctx context.Context, id string) (DeploymentPlan, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, cluster_id, digest, request_json, manifest, preflight_json, capacity_json, created_at, expires_at
+		FROM deployment_plans
+		WHERE id = ?
+	`, id)
+	var p DeploymentPlan
+	var createdRaw, expiresRaw string
+	err := row.Scan(
+		&p.ID,
+		&p.ClusterID,
+		&p.Digest,
+		&p.RequestJSON,
+		&p.Manifest,
+		&p.PreflightJSON,
+		&p.CapacityJSON,
+		&createdRaw,
+		&expiresRaw,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploymentPlan{}, false, nil
+	}
+	if err != nil {
+		return DeploymentPlan{}, false, err
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return DeploymentPlan{}, false, fmt.Errorf("parse deployment_plan created_at: %w", err)
+	}
+	expiresAt, err := time.Parse(time.RFC3339Nano, expiresRaw)
+	if err != nil {
+		return DeploymentPlan{}, false, fmt.Errorf("parse deployment_plan expires_at: %w", err)
+	}
+	p.CreatedAt = createdAt
+	p.ExpiresAt = expiresAt
+	return p, true, nil
 }
 
 func (s *SQLiteStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
@@ -611,7 +740,7 @@ func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (bool, 
 
 func scanDeployment(row rowScanner) (DeploymentRecord, error) {
 	var d DeploymentRecord
-	var createdRaw string
+	var rolesJSON, autoscalingJSON, createdRaw string
 	if err := row.Scan(
 		&d.ID,
 		&d.Name,
@@ -622,6 +751,10 @@ func scanDeployment(row rowScanner) (DeploymentRecord, error) {
 		&d.Engine,
 		&d.Replicas,
 		&d.TensorPar,
+		&rolesJSON,
+		&autoscalingJSON,
+		&d.PlanID,
+		&d.ModelCacheVolumeID,
 		&d.Status,
 		&d.EndpointURL,
 		&d.Manifest,
@@ -629,12 +762,26 @@ func scanDeployment(row rowScanner) (DeploymentRecord, error) {
 	); err != nil {
 		return DeploymentRecord{}, err
 	}
+	if trimmed := strings.TrimSpace(rolesJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var roles DeploymentRoles
+		if err := json.Unmarshal([]byte(trimmed), &roles); err != nil {
+			return DeploymentRecord{}, fmt.Errorf("unmarshal roles_json: %w", err)
+		}
+		d.Roles = &roles
+	}
+	if trimmed := strings.TrimSpace(autoscalingJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var as AutoscalingConfig
+		if err := json.Unmarshal([]byte(trimmed), &as); err != nil {
+			return DeploymentRecord{}, fmt.Errorf("unmarshal autoscaling_json: %w", err)
+		}
+		d.Autoscaling = &as
+	}
 	t, err := time.Parse(time.RFC3339Nano, createdRaw)
 	if err != nil {
 		return DeploymentRecord{}, fmt.Errorf("parse deployment created_at: %w", err)
 	}
 	d.CreatedAt = t
-	return d, nil
+	return cloneDeployment(d), nil
 }
 
 func scanVolume(row rowScanner) (VolumeRecord, error) {

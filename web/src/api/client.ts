@@ -103,6 +103,100 @@ export interface DynamoPlatformStatus {
   message: string;
 }
 
+export interface RoleConfig {
+  replicas: number;
+  tensorParallelSize: number;
+  pipelineParallelSize?: number;
+  dataParallelSize?: number;
+  expertParallelSize?: number;
+  maxModelLen?: number;
+  gpuMemoryUtilization?: number;
+  engineArgs?: string[];
+}
+
+export interface DeploymentRoles {
+  worker?: RoleConfig;
+  prefill?: RoleConfig;
+  decode?: RoleConfig;
+}
+
+export interface AutoscalingConfig {
+  enabled: boolean;
+  minReplicas?: number;
+  maxReplicas?: number;
+  targetMetric?: string;
+  targetValue?: number;
+}
+
+export interface CapacityEstimateRequest {
+  clusterId?: string;
+  model: string;
+  preset?: string;
+  engine?: string;
+  quantization?: string;
+  modelParamsBillions?: number;
+  gpuMemoryGiB?: number;
+  gpuMemoryUtilization?: number;
+  maxModelLen?: number;
+  replicas?: number;
+  tensorParallelSize?: number;
+  roles?: DeploymentRoles;
+}
+
+export interface RoleCapacityEstimate {
+  role: string;
+  gpusPerReplica: number;
+  totalGpus: number;
+  modelWeightGiB: number;
+  vramPerGpuGiB: number;
+  usableGpuMemoryGiB: number;
+  kvCacheGiB: number;
+  valid: boolean;
+  issues: string[];
+  recommendations: string[];
+}
+
+export interface CapacityEstimateResponse {
+  model: string;
+  quantization: string;
+  inferredParamsBillions: number;
+  gpuMemoryGiB: number;
+  totalGpusRequired: number;
+  valid: boolean;
+  roles: RoleCapacityEstimate[];
+  recommendations: string[];
+}
+
+export interface DeploymentPlanResponse {
+  planId: string;
+  planDigest: string;
+  clusterId: string;
+  namespace: string;
+  expiresAt: string;
+  capacity: CapacityEstimateResponse;
+  preflight?: PlacementPreflightResult;
+  manifest: string;
+  warnings?: string[];
+}
+
+export interface DeploymentMutationPayload {
+  name: string;
+  clusterId?: string;
+  model: string;
+  preset: string;
+  engine: string;
+  replicas: number;
+  tensorParallelSize: number;
+  roles?: DeploymentRoles;
+  autoscaling?: AutoscalingConfig;
+  modelCacheVolumeId?: string;
+  quantization?: string;
+  evaluationMode?: boolean;
+  planId?: string;
+  expectedDigest?: string;
+  runtimeClassName?: string;
+}
+
 export interface DeploymentRecord {
   id: string;
   name: string;
@@ -113,6 +207,10 @@ export interface DeploymentRecord {
   engine: 'vllm' | 'sglang' | 'trtllm';
   replicas: number;
   tensorParallelSize: number;
+  roles?: DeploymentRoles;
+  autoscaling?: AutoscalingConfig;
+  planId?: string;
+  modelCacheVolumeId?: string;
   status: string;
   endpointUrl: string;
   manifest: string;
@@ -201,17 +299,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  estimateCapacity: (payload: CapacityEstimateRequest) =>
+    request<CapacityEstimateResponse>('/api/v1/capacity/estimate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listDeployments: () => request<{ items: DeploymentRecord[] }>('/api/v1/deployments'),
-  previewDeployment: (payload: {
-    name: string;
-    clusterId?: string;
-    model: string;
-    preset: string;
-    engine: string;
-    replicas: number;
-    tensorParallelSize: number;
-    runtimeClassName?: string;
-  }) =>
+  previewDeployment: (payload: DeploymentMutationPayload) =>
     request<{
       namespace: string;
       endpointUrl: string;
@@ -223,20 +317,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  createDeployment: (payload: {
-    name: string;
-    clusterId: string;
-    model: string;
-    preset: string;
-    engine: string;
-    replicas: number;
-    tensorParallelSize: number;
-    runtimeClassName?: string;
-  }) =>
-    request<DeploymentRecord & { warnings?: string[]; preflight?: PlacementPreflightResult }>(
-      '/api/v1/deployments',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
+  createDeploymentPlan: (payload: DeploymentMutationPayload & { clusterId: string }) =>
+    request<DeploymentPlanResponse>('/api/v1/deployments/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createDeployment: (payload: DeploymentMutationPayload & { clusterId: string }) =>
+    request<
+      DeploymentRecord & {
+        warnings?: string[];
+        preflight?: PlacementPreflightResult;
+        capacity?: CapacityEstimateResponse;
+      }
+    >('/api/v1/deployments', { method: 'POST', body: JSON.stringify(payload) }),
   deleteDeployment: (id: string) =>
     request<{ deleted: string }>(`/api/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listVolumes: () => request<{ items: VolumeRecord[] }>('/api/v1/storage/volumes'),

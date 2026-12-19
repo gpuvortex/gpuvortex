@@ -718,3 +718,50 @@ func TestStubClientParity(t *testing.T) {
 		t.Fatalf("expected stub preflight reject for 3xTP=4, got %+v err=%v", tooBig, err)
 	}
 }
+
+func TestEvaluatePlacementPreflightHeterogeneousRoleDemands(t *testing.T) {
+	demands := []RolePlacementDemand{
+		{Role: "prefill", Replicas: 2, GPUsPerReplica: 2},
+		{Role: "decode", Replicas: 1, GPUsPerReplica: 4},
+	}
+
+	makeNode := func(name string, gpus int) NodeInfo {
+		return NodeInfo{
+			Name:            name,
+			Ready:           true,
+			Schedulable:     true,
+			GPUCount:        gpus,
+			AllocatableGPUs: gpus,
+		}
+	}
+
+	// Fits on [4, 4]: decode (4) takes node 0, prefill (2+2) takes node 1.
+	nodesFit := []NodeInfo{makeNode("n0", 4), makeNode("n1", 4)}
+	resFit := evaluatePlacementPreflight(nodesFit, summarizeNodes(nodesFit, []string{"nvidia"}, InventoryVerified, nil), PlacementPreflightRequest{
+		RequireGPU:  true,
+		RoleDemands: demands,
+	})
+	if resFit.FitsNow == nil || !*resFit.FitsNow || resFit.AggregateCapacityFits == nil || !*resFit.AggregateCapacityFits {
+		t.Fatalf("expected heterogeneous P/D to fit on [4,4], got %+v", resFit)
+	}
+
+	// Fragmentation on [2, 2, 2, 2]: total=8 matches demand=8, but 4-GPU decode pod cannot fit.
+	nodesFrag := []NodeInfo{makeNode("n0", 2), makeNode("n1", 2), makeNode("n2", 2), makeNode("n3", 2)}
+	resFrag := evaluatePlacementPreflight(nodesFrag, summarizeNodes(nodesFrag, []string{"nvidia"}, InventoryVerified, nil), PlacementPreflightRequest{
+		RequireGPU:  true,
+		RoleDemands: demands,
+	})
+	if resFrag.FitsNow == nil || *resFrag.FitsNow || resFrag.AggregateCapacityFits == nil || !*resFrag.AggregateCapacityFits {
+		t.Fatalf("expected fragmentation failure on [2,2,2,2], got %+v", resFrag)
+	}
+
+	// Insufficient aggregate capacity on [4].
+	nodesSmall := []NodeInfo{makeNode("n0", 4)}
+	resSmall := evaluatePlacementPreflight(nodesSmall, summarizeNodes(nodesSmall, []string{"nvidia"}, InventoryVerified, nil), PlacementPreflightRequest{
+		RequireGPU:  true,
+		RoleDemands: demands,
+	})
+	if resSmall.FitsNow == nil || *resSmall.FitsNow || resSmall.AggregateCapacityFits == nil || *resSmall.AggregateCapacityFits {
+		t.Fatalf("expected aggregate capacity failure on [4], got %+v", resSmall)
+	}
+}
