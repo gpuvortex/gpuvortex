@@ -13,15 +13,18 @@ import (
 
 // ClusterRecord persists registered Kubernetes cluster metadata.
 type ClusterRecord struct {
-	ID            string         `json:"id"`
-	Name          string         `json:"name"`
-	Description   string         `json:"description"`
-	KubeconfigSet bool           `json:"kubeconfigSet"`
-	Kubeconfig    string         `json:"-"`
-	Ready         bool           `json:"ready"`
-	K8sVersion    string         `json:"k8sVersion,omitempty"`
-	GPUs          []k8s.GPUGroup `json:"gpus"`
-	CreatedAt     time.Time      `json:"createdAt"`
+	ID             string                 `json:"id"`
+	Name           string                 `json:"name"`
+	Description    string                 `json:"description"`
+	KubeconfigSet  bool                   `json:"kubeconfigSet"`
+	Kubeconfig     string                 `json:"-"`
+	Ready          bool                   `json:"ready"`
+	K8sVersion     string                 `json:"k8sVersion,omitempty"`
+	InventoryLevel string                 `json:"inventoryLevel"`
+	GPUs           []k8s.GPUGroup         `json:"gpus"`
+	NodeSummary    k8s.ClusterNodeSummary `json:"nodeSummary"`
+	Warnings       []string               `json:"warnings"`
+	CreatedAt      time.Time              `json:"createdAt"`
 }
 
 // DeploymentRecord persists a rendered and applied DynamoGraphDeployment.
@@ -244,6 +247,9 @@ func (s *MemoryStore) Close() error {
 }
 
 func cloneCluster(c ClusterRecord) ClusterRecord {
+	if c.InventoryLevel == "" {
+		c.InventoryLevel = k8s.InventoryVerified
+	}
 	if c.GPUs != nil {
 		gpus := make([]k8s.GPUGroup, len(c.GPUs))
 		copy(gpus, c.GPUs)
@@ -251,5 +257,38 @@ func cloneCluster(c ClusterRecord) ClusterRecord {
 	} else {
 		c.GPUs = []k8s.GPUGroup{}
 	}
+	if c.Warnings != nil {
+		warnings := make([]string, len(c.Warnings))
+		copy(warnings, c.Warnings)
+		c.Warnings = warnings
+	} else {
+		c.Warnings = []string{}
+	}
+	c.NodeSummary = cloneNodeSummary(c.NodeSummary)
 	return c
+}
+
+func cloneNodeSummary(s k8s.ClusterNodeSummary) k8s.ClusterNodeSummary {
+	if s.CommonStaticTaints != nil {
+		taints := make([]k8s.NodeTaint, len(s.CommonStaticTaints))
+		copy(taints, s.CommonStaticTaints)
+		s.CommonStaticTaints = taints
+	} else {
+		s.CommonStaticTaints = []k8s.NodeTaint{}
+	}
+	if s.RuntimeClasses != nil {
+		rcs := make([]string, len(s.RuntimeClasses))
+		copy(rcs, s.RuntimeClasses)
+		s.RuntimeClasses = rcs
+	} else {
+		s.RuntimeClasses = []string{}
+	}
+	if s.Warnings != nil {
+		warnings := make([]string, len(s.Warnings))
+		copy(warnings, s.Warnings)
+		s.Warnings = warnings
+	} else {
+		s.Warnings = []string{}
+	}
+	return s
 }

@@ -5,12 +5,17 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -20,6 +25,7 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newFakeKubeClient(objects ...runtime.Object) (*KubeClient, *kubefake.Clientset, *dynamicfake.FakeDynamicClient) {
@@ -308,5 +314,407 @@ func TestKubeClientInvalidKubeconfig(t *testing.T) {
 	_, err := client.CheckConnectivity(ctx, "not: [valid: yaml")
 	if err == nil || !strings.Contains(err.Error(), "parse inline kubeconfig") {
 		t.Fatalf("expected inline kubeconfig parse error, got %v", err)
+	}
+}
+
+func TestIsForbiddenError(t *testing.T) {
+	gr := schema.GroupResource{Resource: "nodes"}
+	if IsForbiddenError(nil) {
+		t.Fatal("nil error must not be forbidden")
+	}
+	if !IsForbiddenError(ErrForbidden) {
+		t.Fatal("ErrForbidden must be detected")
+	}
+	if !IsForbiddenError(fmt.Errorf("wrap: %w", apierrors.NewForbidden(gr, "", errors.New("denied")))) {
+		t.Fatal("wrapped apierrors.Forbidden must be detected")
+	}
+	if IsForbiddenError(apierrors.NewUnauthorized("bad token")) {
+		t.Fatal("401 Unauthorized must not be treated as 403 Forbidden")
+	}
+	if IsForbiddenError(errors.New("dial tcp: connection refused")) {
+		t.Fatal("connectivity error must not be treated as 403 Forbidden")
+	}
+}
+
+func TestKubeClientInspectNodesAndTaintClassification(t *testing.T) {
+	ctx := context.Background()
+	client, _, _ := newFakeKubeClient(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "gpu-1",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule},
+					{Key: "rack", Value: "a", Effect: corev1.TaintEffectPreferNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "gpu-2",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-pressured"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "node.kubernetes.io/disk-pressure", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue},
+				},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-cordoned"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-noexec"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "maintenance", Value: "drain", Effect: corev1.TaintEffectNoExecute},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-cpu"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}},
+	)
+
+	nodes, summary, err := client.InspectNodes(ctx, "")
+	if err != nil {
+		t.Fatalf("InspectNodes: %v", err)
+	}
+	if len(nodes) != 6 || summary.TotalNodes != 6 || summary.GPUNodes != 5 || summary.PressuredNodes != 1 || summary.ReadyNodes != 6 || summary.SchedulableNodes != 3 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	if summary.RuntimeClassStatus != InventoryVerified || len(summary.RuntimeClasses) != 1 || summary.RuntimeClasses[0] != "nvidia" {
+		t.Fatalf("unexpected runtime classes: status=%q list=%v", summary.RuntimeClassStatus, summary.RuntimeClasses)
+	}
+	// Only the static taint common to all healthy schedulable GPU nodes (gpu-1, gpu-2) must be included.
+	if len(summary.CommonStaticTaints) != 1 || summary.CommonStaticTaints[0].Key != "nvidia.com/gpu" || summary.CommonStaticTaints[0].Effect != "NoSchedule" {
+		t.Fatalf("unexpected CommonStaticTaints: %+v", summary.CommonStaticTaints)
+	}
+
+	byName := make(map[string]NodeInfo, len(nodes))
+	for _, n := range nodes {
+		byName[n.Name] = n
+	}
+	if byName["gpu-1"].GPUSku != "NVIDIA-H100-80GB-HBM3" || !byName["gpu-1"].Schedulable {
+		t.Fatalf("unexpected gpu-1: %+v", byName["gpu-1"])
+	}
+	if byName["gpu-pressured"].Schedulable || len(byName["gpu-pressured"].PressureConditions) != 1 || byName["gpu-pressured"].PressureConditions[0] != "DiskPressure" {
+		t.Fatalf("unexpected gpu-pressured: %+v", byName["gpu-pressured"])
+	}
+	if len(byName["gpu-pressured"].ConditionTaints) != 1 || len(byName["gpu-pressured"].BlockingTaints) != 1 {
+		t.Fatalf("expected condition taint classified as blocking on gpu-pressured: %+v", byName["gpu-pressured"])
+	}
+	if byName["gpu-cordoned"].Schedulable {
+		t.Fatalf("expected gpu-cordoned unschedulable: %+v", byName["gpu-cordoned"])
+	}
+	if byName["gpu-noexec"].Schedulable || len(byName["gpu-noexec"].BlockingTaints) != 1 || len(byName["gpu-noexec"].StaticTaints) != 0 {
+		t.Fatalf("expected NoExecute taint classified as blocking only: %+v", byName["gpu-noexec"])
+	}
+}
+
+func TestKubeClientControlPlaneTaintOnGPUControlPlaneNode(t *testing.T) {
+	ctx := context.Background()
+	client, _, _ := newFakeKubeClient(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "single-cp-gpu"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule},
+					{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	_, summary, err := client.InspectNodes(ctx, "")
+	if err != nil {
+		t.Fatalf("InspectNodes: %v", err)
+	}
+	if len(summary.CommonStaticTaints) != 2 {
+		t.Fatalf("expected both control-plane and master taints on healthy single GPU control-plane node, got %+v", summary.CommonStaticTaints)
+	}
+}
+
+func TestKubeClientNeverAutoToleratesConditionOrNoExecuteTaints(t *testing.T) {
+	in := []NodeTaint{
+		{Key: "node.kubernetes.io/not-ready", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/unreachable", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/memory-pressure", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/disk-pressure", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/pid-pressure", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/network-unavailable", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/unschedulable", Effect: "NoSchedule"},
+		{Key: "node.kubernetes.io/out-of-service", Effect: "NoSchedule"},
+		{Key: "node.cloudprovider.kubernetes.io/uninitialized", Effect: "NoSchedule"},
+		{Key: "custom.io/drain", Effect: "NoExecute"},
+		{Key: "nvidia.com/gpu", Value: "present", Effect: "NoSchedule"},
+		{Key: "nvidia.com/gpu", Value: "present", Effect: "NoSchedule"},
+		{Key: "tier", Value: "gpu", Effect: "PreferNoSchedule"},
+	}
+	out := FilterSafeStaticTolerations(in)
+	if len(out) != 2 {
+		t.Fatalf("expected only 2 safe static taints, got %+v", out)
+	}
+	if out[0].Key != "nvidia.com/gpu" || out[1].Key != "tier" {
+		t.Fatalf("unexpected sorted safe static taints: %+v", out)
+	}
+}
+
+func TestKubeClientForbiddenDegradationAndUnauthorized(t *testing.T) {
+	ctx := context.Background()
+
+	// 403 Forbidden on nodes and runtimeclasses degrades cleanly.
+	forbiddenClient, typed, _ := newFakeKubeClient()
+	typed.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("forbidden"))
+	})
+	typed.PrependReactor("list", "runtimeclasses", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "node.k8s.io", Resource: "runtimeclasses"}, "", errors.New("forbidden"))
+	})
+
+	health, err := forbiddenClient.CheckConnectivity(ctx, "")
+	if err != nil {
+		t.Fatalf("expected CheckConnectivity to degrade on 403, got %v", err)
+	}
+	if !health.Healthy || health.Version != "v1.31.2" {
+		t.Fatalf("unexpected degraded health: %+v", health)
+	}
+
+	_, _, err = forbiddenClient.InspectNodes(ctx, "")
+	if !IsForbiddenError(err) {
+		t.Fatalf("expected ErrForbidden from InspectNodes, got %v", err)
+	}
+
+	preflight, err := forbiddenClient.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           1,
+		TensorParallelSize: 1,
+		RequireGPU:         true,
+		RuntimeClassName:   "auto",
+	})
+	if err != nil {
+		t.Fatalf("expected CheckPlacementPreflight to degrade on 403, got %v", err)
+	}
+	if preflight.InventoryLevel != InventoryUnverified || preflight.FitsNow != nil || preflight.AggregateCapacityFits != nil {
+		t.Fatalf("unexpected unverified preflight: %+v", preflight)
+	}
+	if preflight.ResolvedRuntimeClass != "nvidia" {
+		t.Fatalf("expected auto runtime class to resolve to nvidia on 403, got %q", preflight.ResolvedRuntimeClass)
+	}
+	raw, _ := json.Marshal(preflight)
+	if !strings.Contains(string(raw), `"fitsNow":null`) || !strings.Contains(string(raw), `"aggregateCapacityFits":null`) {
+		t.Fatalf("expected explicit null tri-state fields in JSON, got %s", string(raw))
+	}
+
+	// 401 Unauthorized must remain a fatal connectivity error.
+	unauthClient, unauthTyped, _ := newFakeKubeClient()
+	unauthTyped.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewUnauthorized("invalid bearer token")
+	})
+	if _, err := unauthClient.CheckConnectivity(ctx, ""); err == nil || IsForbiddenError(err) {
+		t.Fatalf("expected non-forbidden error on 401 Unauthorized, got %v", err)
+	}
+}
+
+func TestKubeClientRuntimeClassResolution(t *testing.T) {
+	if got, warns := resolveRuntimeClass("auto", []string{"nvidia", "kata"}, InventoryVerified); got != "nvidia" || len(warns) != 0 {
+		t.Fatalf("expected nvidia without warning, got %q %v", got, warns)
+	}
+	if got, warns := resolveRuntimeClass("auto", []string{"kata"}, InventoryVerified); got != "" || len(warns) == 0 {
+		t.Fatalf("expected empty with warning when nvidia missing, got %q %v", got, warns)
+	}
+	if got, warns := resolveRuntimeClass("auto", []string{}, InventoryUnverified); got != "nvidia" || len(warns) == 0 {
+		t.Fatalf("expected nvidia fallback with warning on unverified, got %q %v", got, warns)
+	}
+	if got, warns := resolveRuntimeClass("custom-gpu", []string{"nvidia"}, InventoryVerified); got != "custom-gpu" || len(warns) == 0 {
+		t.Fatalf("expected explicit runtimeClass preserved with warning, got %q %v", got, warns)
+	}
+	if got, warns := resolveRuntimeClass("", []string{"nvidia"}, InventoryVerified); got != "" || len(warns) != 0 {
+		t.Fatalf("expected empty runtimeClass omitted cleanly, got %q %v", got, warns)
+	}
+}
+
+func TestKubeClientPlacementPreflightGating(t *testing.T) {
+	ctx := context.Background()
+
+	// All GPU nodes unhealthy / pressured / unschedulable -> FitsNow=false.
+	unhealthyClient, _, _ := newFakeKubeClient(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-notready"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-disk"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("4")},
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue},
+				},
+			},
+		},
+	)
+	res, err := unhealthyClient.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           1,
+		TensorParallelSize: 1,
+		RequireGPU:         true,
+	})
+	if err != nil {
+		t.Fatalf("CheckPlacementPreflight unhealthy: %v", err)
+	}
+	if res.FitsNow == nil || *res.FitsNow || !strings.Contains(res.FitReason, "gpu-notready") || !strings.Contains(res.FitReason, "gpu-disk") {
+		t.Fatalf("expected FitsNow=false with per-node reasons, got %+v", res)
+	}
+
+	// Fragmented capacity: 2 nodes x 2 GPUs = 4 total, TP=4 x 1 replica -> Aggregate=true, FitsNow=false.
+	fragClient, _, _ := newFakeKubeClient(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "frag-1"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "frag-2"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Allocatable: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	fragRes, err := fragClient.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           1,
+		TensorParallelSize: 4,
+		RequireGPU:         true,
+	})
+	if err != nil {
+		t.Fatalf("CheckPlacementPreflight fragmented: %v", err)
+	}
+	if fragRes.AggregateCapacityFits == nil || !*fragRes.AggregateCapacityFits || fragRes.FitsNow == nil || *fragRes.FitsNow {
+		t.Fatalf("expected Aggregate=true and FitsNow=false for fragmented TP=4, got %+v", fragRes)
+	}
+
+	// Insufficient aggregate capacity: 2 nodes x 2 GPUs = 4 total, need 6 -> Aggregate=false, FitsNow=false.
+	shortRes, err := fragClient.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           3,
+		TensorParallelSize: 2,
+		RequireGPU:         true,
+	})
+	if err != nil {
+		t.Fatalf("CheckPlacementPreflight insufficient: %v", err)
+	}
+	if shortRes.AggregateCapacityFits == nil || *shortRes.AggregateCapacityFits || shortRes.FitsNow == nil || *shortRes.FitsNow {
+		t.Fatalf("expected Aggregate=false and FitsNow=false, got %+v", shortRes)
+	}
+
+	// Sufficient capacity: 2 nodes x 2 GPUs, 2 replicas x TP=2 -> Aggregate=true, FitsNow=true.
+	okRes, err := fragClient.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           2,
+		TensorParallelSize: 2,
+		RequireGPU:         true,
+	})
+	if err != nil {
+		t.Fatalf("CheckPlacementPreflight fit: %v", err)
+	}
+	if okRes.AggregateCapacityFits == nil || !*okRes.AggregateCapacityFits || okRes.FitsNow == nil || !*okRes.FitsNow {
+		t.Fatalf("expected Aggregate=true and FitsNow=true, got %+v", okRes)
+	}
+}
+
+func TestStubClientParity(t *testing.T) {
+	ctx := context.Background()
+	stub := NewStubClient()
+
+	nodes, summary, err := stub.InspectNodes(ctx, "")
+	if err != nil {
+		t.Fatalf("stub InspectNodes: %v", err)
+	}
+	if len(nodes) != 2 || summary.GPUNodes != 2 || summary.SchedulableNodes != 2 || summary.PressuredNodes != 0 || summary.TaintedNodes != 2 {
+		t.Fatalf("unexpected stub nodes/summary: nodes=%d summary=%+v", len(nodes), summary)
+	}
+	if len(summary.CommonStaticTaints) != 1 || summary.CommonStaticTaints[0].Key != "nvidia.com/gpu" {
+		t.Fatalf("expected stub common static taint, got %+v", summary.CommonStaticTaints)
+	}
+	rcs, err := stub.ListRuntimeClasses(ctx, "")
+	if err != nil || len(rcs) != 1 || rcs[0] != "nvidia" {
+		t.Fatalf("unexpected stub runtime classes: %v %v", rcs, err)
+	}
+
+	fitRes, err := stub.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           2,
+		TensorParallelSize: 2,
+		RequireGPU:         true,
+		RuntimeClassName:   "auto",
+	})
+	if err != nil || fitRes.FitsNow == nil || !*fitRes.FitsNow || fitRes.ResolvedRuntimeClass != "nvidia" {
+		t.Fatalf("expected stub preflight fit with nvidia runtimeClass, got %+v err=%v", fitRes, err)
+	}
+
+	tooBig, err := stub.CheckPlacementPreflight(ctx, "", PlacementPreflightRequest{
+		Replicas:           3,
+		TensorParallelSize: 4,
+		RequireGPU:         true,
+	})
+	if err != nil || tooBig.FitsNow == nil || *tooBig.FitsNow {
+		t.Fatalf("expected stub preflight reject for 3xTP=4, got %+v err=%v", tooBig, err)
 	}
 }

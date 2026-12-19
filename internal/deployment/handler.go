@@ -6,6 +6,7 @@ package deployment
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -43,11 +44,44 @@ func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {
 	if !httpx.DecodeJSON(w, r, &req) {
 		return
 	}
+	norm, err := normalizeDeploymentRequest(req)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
+		return
+	}
+
+	var preflight *k8s.PlacementPreflightResult
+	if clusterID := strings.TrimSpace(req.ClusterID); clusterID != "" {
+		cls, ok, err := h.store.GetCluster(r.Context(), clusterID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+			return
+		}
+		if !ok {
+			httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
+			return
+		}
+		res, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, k8s.PlacementPreflightRequest{
+			Replicas:           preflightReplicaCount(norm.preset, norm.replicas),
+			TensorParallelSize: norm.tp,
+			RequireGPU:         true,
+			RuntimeClassName:   req.RuntimeClassName,
+		})
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, "placement_preflight_error", err.Error())
+			return
+		}
+		req.Tolerations = res.AutoTolerations
+		req.RuntimeClassName = res.ResolvedRuntimeClass
+		preflight = &res
+	}
+
 	rendered, err := RenderDynamoGraph(req, h.namespacePrefix)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
 		return
 	}
+	rendered.Preflight = preflight
 	httpx.WriteJSON(w, http.StatusOK, rendered)
 }
 
@@ -65,6 +99,38 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
 		return
 	}
+	norm, err := normalizeDeploymentRequest(req)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
+		return
+	}
+
+	// Run placement preflight gate before creating a namespace or applying the CR.
+	preflight, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, k8s.PlacementPreflightRequest{
+		Replicas:           preflightReplicaCount(norm.preset, norm.replicas),
+		TensorParallelSize: norm.tp,
+		RequireGPU:         true,
+		RuntimeClassName:   req.RuntimeClassName,
+	})
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, "placement_preflight_error", err.Error())
+		return
+	}
+	if preflight.FitsNow != nil && !*preflight.FitsNow {
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "placement_preflight_failed", preflight.FitReason)
+		return
+	}
+	if preflight.FitsNow == nil {
+		slog.Warn("deployment_preflight_unverified",
+			"clusterId", cls.ID,
+			"inventoryLevel", preflight.InventoryLevel,
+			"reason", preflight.FitReason,
+			"warnings", preflight.Warnings,
+		)
+	}
+
+	req.Tolerations = preflight.AutoTolerations
+	req.RuntimeClassName = preflight.ResolvedRuntimeClass
 	rendered, err := RenderDynamoGraph(req, h.namespacePrefix)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
@@ -81,25 +147,9 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		status = crStatus.Phase
 	}
 
-	preset := req.Preset
-	if preset == "" {
-		preset = PresetAggregated
-	}
-	engine := req.Engine
-	if engine == "" {
-		engine = EngineVLLM
-	}
-	replicas := req.Replicas
-	if replicas <= 0 {
-		replicas = 1
-	}
-	tp := req.TensorParallelSize
-	if tp <= 0 {
-		tp = 1
-	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = strings.TrimSpace(req.Model)
+		name = norm.model
 	}
 
 	record := store.DeploymentRecord{
@@ -107,11 +157,11 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		Name:        name,
 		ClusterID:   req.ClusterID,
 		Namespace:   rendered.Namespace,
-		Model:       strings.TrimSpace(req.Model),
-		Preset:      preset,
-		Engine:      engine,
-		Replicas:    replicas,
-		TensorPar:   tp,
+		Model:       norm.model,
+		Preset:      norm.preset,
+		Engine:      norm.engine,
+		Replicas:    norm.replicas,
+		TensorPar:   norm.tp,
 		Status:      status,
 		EndpointURL: rendered.EndpointURL,
 		Manifest:    rendered.Manifest,
@@ -121,7 +171,21 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
 	}
-	httpx.WriteJSON(w, http.StatusCreated, record)
+	resp := DeploymentCreateResponse{
+		DeploymentRecord: record,
+		Preflight:        &preflight,
+	}
+	if len(preflight.Warnings) > 0 {
+		resp.Warnings = preflight.Warnings
+	}
+	httpx.WriteJSON(w, http.StatusCreated, resp)
+}
+
+func preflightReplicaCount(preset string, replicas int) int {
+	if preset == PresetDisaggregated {
+		return replicas + 1
+	}
+	return replicas
 }
 
 func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {

@@ -8,11 +8,76 @@ export interface LoginResponse {
   expiresAt: number;
 }
 
+export type InventoryLevel = 'verified' | 'unverified';
+
 export interface GPUGroup {
   vendor: string;
   resourceName: string;
   nodeCount: number;
   totalGpus: number;
+  allocatableGpus: number;
+}
+
+export interface NodeTaint {
+  key: string;
+  value?: string;
+  effect: string;
+}
+
+export interface NodeInfo {
+  name: string;
+  ready: boolean;
+  schedulable: boolean;
+  gpuSku?: string;
+  gpuCount: number;
+  allocatableGpus: number;
+  pressureConditions: string[];
+  taints: NodeTaint[];
+  staticTaints: NodeTaint[];
+  conditionTaints: NodeTaint[];
+  blockingTaints: NodeTaint[];
+}
+
+export interface ClusterNodeSummary {
+  totalNodes: number;
+  readyNodes: number;
+  schedulableNodes: number;
+  pressuredNodes: number;
+  taintedNodes: number;
+  gpuNodes: number;
+  commonStaticTaints: NodeTaint[];
+  runtimeClasses: string[];
+  runtimeClassStatus?: InventoryLevel;
+  warnings: string[];
+}
+
+export interface ClusterNodesResponse {
+  clusterId: string;
+  inventoryLevel: InventoryLevel;
+  summary: ClusterNodeSummary;
+  nodes: NodeInfo[];
+  warnings: string[];
+}
+
+export interface PlacementPreflightRequest {
+  replicas: number;
+  tensorParallelSize: number;
+  requireGpu: boolean;
+  runtimeClassName?: string;
+}
+
+export interface PlacementPreflightResult {
+  totalNodes: number;
+  healthyNodes: number;
+  schedulableGpuNodes: number;
+  fitsNow: boolean | null;
+  fitReason: string;
+  aggregateCapacityFits: boolean | null;
+  inventoryLevel: InventoryLevel;
+  autoTolerations: NodeTaint[];
+  resolvedRuntimeClass?: string;
+  nodeDiagnostics: NodeInfo[];
+  warnings: string[];
 }
 
 export interface ClusterRecord {
@@ -21,7 +86,11 @@ export interface ClusterRecord {
   description: string;
   kubeconfigSet: boolean;
   ready: boolean;
+  k8sVersion?: string;
+  inventoryLevel: InventoryLevel;
   gpus: GPUGroup[];
+  nodeSummary?: ClusterNodeSummary;
+  warnings?: string[];
   createdAt: string;
 }
 
@@ -125,16 +194,32 @@ export const api = {
     request<{ deleted: string }>(`/api/v1/clusters/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clusterDynamo: (id: string) =>
     request<DynamoPlatformStatus>(`/api/v1/clusters/${encodeURIComponent(id)}/dynamo`),
+  getClusterNodes: (id: string) =>
+    request<ClusterNodesResponse>(`/api/v1/clusters/${encodeURIComponent(id)}/nodes`),
+  probeClusterPlacement: (id: string, payload: PlacementPreflightRequest) =>
+    request<PlacementPreflightResult>(`/api/v1/clusters/${encodeURIComponent(id)}/placement-probe`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listDeployments: () => request<{ items: DeploymentRecord[] }>('/api/v1/deployments'),
   previewDeployment: (payload: {
     name: string;
+    clusterId?: string;
     model: string;
     preset: string;
     engine: string;
     replicas: number;
     tensorParallelSize: number;
+    runtimeClassName?: string;
   }) =>
-    request<{ namespace: string; endpointUrl: string; manifest: string }>('/api/v1/deployments/preview', {
+    request<{
+      namespace: string;
+      endpointUrl: string;
+      manifest: string;
+      resolvedRuntimeClass?: string;
+      autoTolerations?: NodeTaint[];
+      preflight?: PlacementPreflightResult;
+    }>('/api/v1/deployments/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -146,7 +231,12 @@ export const api = {
     engine: string;
     replicas: number;
     tensorParallelSize: number;
-  }) => request<DeploymentRecord>('/api/v1/deployments', { method: 'POST', body: JSON.stringify(payload) }),
+    runtimeClassName?: string;
+  }) =>
+    request<DeploymentRecord & { warnings?: string[]; preflight?: PlacementPreflightResult }>(
+      '/api/v1/deployments',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
   deleteDeployment: (id: string) =>
     request<{ deleted: string }>(`/api/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listVolumes: () => request<{ items: VolumeRecord[] }>('/api/v1/storage/volumes'),

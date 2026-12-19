@@ -123,7 +123,16 @@ test('end-to-end cluster, Dynamo deployment, storage, model cache, telemetry, an
 
   await expect(page.getByText('e2e-h100', { exact: true })).toBeVisible();
   await expect(page.getByText('Ready', { exact: true })).toBeVisible();
-  await expect(page.getByText('8x nvidia (2 nodes)')).toBeVisible();
+  await expect(page.getByText('Verified', { exact: true })).toBeVisible();
+  await expect(page.getByText('8/8 allocatable · 8x nvidia (2 nodes)')).toBeVisible();
+  await expect(page.getByText('2/2 schedulable')).toBeVisible();
+  await expect(page.getByText('Pressured: 0')).toBeVisible();
+  await expect(page.getByText('Tainted: 2')).toBeVisible();
+  await expect(page.getByText('stub-gpu-node-0', { exact: true })).toBeVisible();
+  await expect(page.getByText('stub-gpu-node-1', { exact: true })).toBeVisible();
+  await expect(page.getByText('NVIDIA-H100-80GB-HBM3').first()).toBeVisible();
+  await expect(page.getByText('4/4 GPUs').first()).toBeVisible();
+  await expect(page.getByText('Static: nvidia.com/gpu=present:NoSchedule').first()).toBeVisible();
   await expect(page.getByText(/Dynamo v0\.3\.2 · dynamo-system/)).toBeVisible();
 
   // 2. Preview manifest and create a DynamoGraphDeployment.

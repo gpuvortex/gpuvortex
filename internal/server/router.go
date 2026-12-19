@@ -42,6 +42,8 @@ func NewRouter(
 	protected.HandleFunc("GET /api/v1/clusters/{id}", clusters.Get)
 	protected.HandleFunc("DELETE /api/v1/clusters/{id}", clusters.Delete)
 	protected.HandleFunc("GET /api/v1/clusters/{id}/dynamo", clusters.DynamoStatus)
+	protected.HandleFunc("GET /api/v1/clusters/{id}/nodes", clusters.Nodes)
+	protected.HandleFunc("POST /api/v1/clusters/{id}/placement-probe", clusters.PlacementProbe)
 
 	protected.HandleFunc("GET /api/v1/deployments", deployments.List)
 	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)

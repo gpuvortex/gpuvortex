@@ -5,8 +5,32 @@ package k8s
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sort"
 	"strings"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
+
+const (
+	// InventoryVerified indicates node inventory was read directly from the Kubernetes API.
+	InventoryVerified = "verified"
+	// InventoryUnverified indicates node or resource discovery was restricted by Kubernetes RBAC (403 Forbidden).
+	InventoryUnverified = "unverified"
+)
+
+// ErrForbidden marks Kubernetes API 403 Forbidden errors distinct from 401 Unauthorized and connectivity failures.
+var ErrForbidden = errors.New("kubernetes rbac forbidden")
+
+// IsForbiddenError reports whether err represents a Kubernetes RBAC 403 Forbidden response.
+// It returns false for nil, 401 Unauthorized, and network/connectivity errors.
+func IsForbiddenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrForbidden) || apierrors.IsForbidden(err)
+}
 
 // ClusterTarget identifies a target Kubernetes cluster and optional inline kubeconfig YAML.
 type ClusterTarget struct {
@@ -20,7 +44,67 @@ type GPUGroup struct {
 	ResourceName    string `json:"resourceName"`
 	NodeCount       int    `json:"nodeCount"`
 	TotalGPUs       int    `json:"totalGpus"`
-	AllocatableGPUs int    `json:"allocatableGpus,omitempty"`
+	AllocatableGPUs int    `json:"allocatableGpus"`
+}
+
+// NodeTaint represents a Kubernetes node taint or derived pod toleration target.
+type NodeTaint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+// NodeInfo describes health, accelerator capacity, pressure conditions, and taint classification for one node.
+type NodeInfo struct {
+	Name               string      `json:"name"`
+	Ready              bool        `json:"ready"`
+	Schedulable        bool        `json:"schedulable"`
+	GPUSku             string      `json:"gpuSku,omitempty"`
+	GPUCount           int         `json:"gpuCount"`
+	AllocatableGPUs    int         `json:"allocatableGpus"`
+	PressureConditions []string    `json:"pressureConditions"`
+	Taints             []NodeTaint `json:"taints"`
+	StaticTaints       []NodeTaint `json:"staticTaints"`
+	ConditionTaints    []NodeTaint `json:"conditionTaints"`
+	BlockingTaints     []NodeTaint `json:"blockingTaints"`
+}
+
+// ClusterNodeSummary aggregates node readiness, pressure, taint, and RuntimeClass discovery across a cluster.
+type ClusterNodeSummary struct {
+	TotalNodes         int         `json:"totalNodes"`
+	ReadyNodes         int         `json:"readyNodes"`
+	SchedulableNodes   int         `json:"schedulableNodes"`
+	PressuredNodes     int         `json:"pressuredNodes"`
+	TaintedNodes       int         `json:"taintedNodes"`
+	GPUNodes           int         `json:"gpuNodes"`
+	CommonStaticTaints []NodeTaint `json:"commonStaticTaints"`
+	RuntimeClasses     []string    `json:"runtimeClasses"`
+	RuntimeClassStatus string      `json:"runtimeClassStatus,omitempty"`
+	Warnings           []string    `json:"warnings"`
+}
+
+// PlacementPreflightRequest describes the workload placement requirements to verify before deployment.
+type PlacementPreflightRequest struct {
+	Replicas           int    `json:"replicas"`
+	TensorParallelSize int    `json:"tensorParallelSize"`
+	RequireGPU         bool   `json:"requireGpu"`
+	RuntimeClassName   string `json:"runtimeClassName,omitempty"`
+}
+
+// PlacementPreflightResult reports whether a workload can be placed on healthy schedulable nodes.
+// FitsNow and AggregateCapacityFits are nil when node inventory is unverified (403 Forbidden).
+type PlacementPreflightResult struct {
+	TotalNodes            int         `json:"totalNodes"`
+	HealthyNodes          int         `json:"healthyNodes"`
+	SchedulableGPUNodes   int         `json:"schedulableGpuNodes"`
+	FitsNow               *bool       `json:"fitsNow"`
+	FitReason             string      `json:"fitReason"`
+	AggregateCapacityFits *bool       `json:"aggregateCapacityFits"`
+	InventoryLevel        string      `json:"inventoryLevel"`
+	AutoTolerations       []NodeTaint `json:"autoTolerations"`
+	ResolvedRuntimeClass  string      `json:"resolvedRuntimeClass,omitempty"`
+	NodeDiagnostics       []NodeInfo  `json:"nodeDiagnostics"`
+	Warnings              []string    `json:"warnings"`
 }
 
 // ClusterHealth summarizes live API server connectivity, version, and node readiness.
@@ -64,6 +148,9 @@ type PVCRequest struct {
 type ClusterClient interface {
 	CheckConnectivity(ctx context.Context, kubeconfig string) (ClusterHealth, error)
 	DiscoverGPUs(ctx context.Context, target ClusterTarget) ([]GPUGroup, error)
+	InspectNodes(ctx context.Context, kubeconfig string) ([]NodeInfo, ClusterNodeSummary, error)
+	ListRuntimeClasses(ctx context.Context, kubeconfig string) ([]string, error)
+	CheckPlacementPreflight(ctx context.Context, kubeconfig string, req PlacementPreflightRequest) (PlacementPreflightResult, error)
 	GetDynamoPlatformStatus(ctx context.Context, target ClusterTarget) (DynamoPlatformStatus, error)
 	ApplyManifest(ctx context.Context, target ClusterTarget, namespace, manifest string) error
 	GetDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (DynamoDeploymentStatus, error)
@@ -104,6 +191,498 @@ func (c *StubClient) DiscoverGPUs(_ context.Context, _ ClusterTarget) ([]GPUGrou
 			AllocatableGPUs: 8,
 		},
 	}, nil
+}
+
+func (c *StubClient) ListRuntimeClasses(_ context.Context, _ string) ([]string, error) {
+	return []string{"nvidia"}, nil
+}
+
+func (c *StubClient) InspectNodes(_ context.Context, _ string) ([]NodeInfo, ClusterNodeSummary, error) {
+	nodes := stubNodes()
+	summary := summarizeNodes(nodes, []string{"nvidia"}, InventoryVerified, nil)
+	return nodes, summary, nil
+}
+
+func (c *StubClient) CheckPlacementPreflight(ctx context.Context, kubeconfig string, req PlacementPreflightRequest) (PlacementPreflightResult, error) {
+	nodes, summary, err := c.InspectNodes(ctx, kubeconfig)
+	if err != nil {
+		return PlacementPreflightResult{}, err
+	}
+	return evaluatePlacementPreflight(nodes, summary, req), nil
+}
+
+func stubNodes() []NodeInfo {
+	gpuTaint := NodeTaint{
+		Key:    "nvidia.com/gpu",
+		Value:  "present",
+		Effect: "NoSchedule",
+	}
+	return []NodeInfo{
+		{
+			Name:               "stub-gpu-node-0",
+			Ready:              true,
+			Schedulable:        true,
+			GPUSku:             "NVIDIA-H100-80GB-HBM3",
+			GPUCount:           4,
+			AllocatableGPUs:    4,
+			PressureConditions: []string{},
+			Taints:             []NodeTaint{gpuTaint},
+			StaticTaints:       []NodeTaint{gpuTaint},
+			ConditionTaints:    []NodeTaint{},
+			BlockingTaints:     []NodeTaint{},
+		},
+		{
+			Name:               "stub-gpu-node-1",
+			Ready:              true,
+			Schedulable:        true,
+			GPUSku:             "NVIDIA-H100-80GB-HBM3",
+			GPUCount:           4,
+			AllocatableGPUs:    4,
+			PressureConditions: []string{},
+			Taints:             []NodeTaint{gpuTaint},
+			StaticTaints:       []NodeTaint{gpuTaint},
+			ConditionTaints:    []NodeTaint{},
+			BlockingTaints:     []NodeTaint{},
+		},
+	}
+}
+
+// IsKubeletConditionTaintKey reports whether key is a kubelet-managed condition or lifecycle taint key
+// that must never be auto-tolerated.
+func IsKubeletConditionTaintKey(key string) bool {
+	k := strings.TrimSpace(key)
+	return strings.HasPrefix(k, "node.kubernetes.io/") || k == "node.cloudprovider.kubernetes.io/uninitialized"
+}
+
+// IsSafeAutoTolerableTaint reports whether t is safe to auto-tolerate on workload pods.
+// Only non-empty static NoSchedule/PreferNoSchedule taints outside kubelet condition prefixes are allowed.
+// NoExecute taints and all node.kubernetes.io/* condition taints are always rejected.
+func IsSafeAutoTolerableTaint(t NodeTaint) bool {
+	key := strings.TrimSpace(t.Key)
+	if key == "" {
+		return false
+	}
+	if IsKubeletConditionTaintKey(key) {
+		return false
+	}
+	return t.Effect == "NoSchedule" || t.Effect == "PreferNoSchedule"
+}
+
+// FilterSafeStaticTolerations returns a deduplicated, deterministically sorted slice of safe static taints.
+func FilterSafeStaticTolerations(taints []NodeTaint) []NodeTaint {
+	if len(taints) == 0 {
+		return []NodeTaint{}
+	}
+	seen := make(map[string]struct{}, len(taints))
+	out := make([]NodeTaint, 0, len(taints))
+	for _, t := range taints {
+		if !IsSafeAutoTolerableTaint(t) {
+			continue
+		}
+		clean := NodeTaint{
+			Key:    strings.TrimSpace(t.Key),
+			Value:  strings.TrimSpace(t.Value),
+			Effect: strings.TrimSpace(t.Effect),
+		}
+		id := taintID(clean)
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, clean)
+	}
+	sortTaints(out)
+	return out
+}
+
+func summarizeNodes(nodes []NodeInfo, runtimeClasses []string, rcStatus string, extraWarnings []string) ClusterNodeSummary {
+	summary := ClusterNodeSummary{
+		TotalNodes:         len(nodes),
+		CommonStaticTaints: []NodeTaint{},
+		RuntimeClasses:     uniqueSortedStrings(runtimeClasses),
+		RuntimeClassStatus: rcStatus,
+		Warnings:           []string{},
+	}
+	if summary.RuntimeClassStatus == "" {
+		summary.RuntimeClassStatus = InventoryVerified
+	}
+
+	healthyGPUNodes := make([]NodeInfo, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Ready {
+			summary.ReadyNodes++
+		}
+		if n.Schedulable {
+			summary.SchedulableNodes++
+		}
+		if len(n.PressureConditions) > 0 {
+			summary.PressuredNodes++
+		}
+		if len(n.Taints) > 0 {
+			summary.TaintedNodes++
+		}
+		if n.GPUCount > 0 || n.AllocatableGPUs > 0 {
+			summary.GPUNodes++
+			if n.Schedulable && n.AllocatableGPUs > 0 {
+				healthyGPUNodes = append(healthyGPUNodes, n)
+			}
+		}
+	}
+
+	summary.CommonStaticTaints = commonSafeStaticTaints(healthyGPUNodes)
+
+	warnings := make([]string, 0, len(extraWarnings)+2)
+	if summary.PressuredNodes > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d node(s) report active pressure conditions", summary.PressuredNodes))
+	}
+	if summary.GPUNodes > 0 && len(healthyGPUNodes) == 0 {
+		warnings = append(warnings, fmt.Sprintf("all %d GPU node(s) are currently unhealthy, pressured, or unschedulable", summary.GPUNodes))
+	}
+	warnings = append(warnings, extraWarnings...)
+	summary.Warnings = uniqueStrings(warnings)
+	return summary
+}
+
+func resolveRuntimeClass(requested string, classes []string, rcStatus string) (string, []string) {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return "", nil
+	}
+	classSet := make(map[string]struct{}, len(classes))
+	for _, rc := range classes {
+		classSet[strings.TrimSpace(rc)] = struct{}{}
+	}
+	if strings.EqualFold(req, "auto") {
+		if rcStatus == InventoryUnverified {
+			return "nvidia", []string{`RuntimeClass discovery is unverified due to RBAC; resolving runtimeClassName="auto" to "nvidia"`}
+		}
+		if _, ok := classSet["nvidia"]; ok {
+			return "nvidia", nil
+		}
+		return "", []string{`RuntimeClass "nvidia" was not found in cluster; omitting runtimeClassName`}
+	}
+	if rcStatus == InventoryVerified {
+		if _, ok := classSet[req]; !ok {
+			return req, []string{fmt.Sprintf("requested RuntimeClass %q was not found in cluster", req)}
+		}
+	}
+	return req, nil
+}
+
+func evaluatePlacementPreflight(nodes []NodeInfo, summary ClusterNodeSummary, req PlacementPreflightRequest) PlacementPreflightResult {
+	replicas := req.Replicas
+	if replicas <= 0 {
+		replicas = 1
+	}
+	tp := req.TensorParallelSize
+	if tp <= 0 {
+		tp = 1
+	}
+
+	resolvedRC, rcWarnings := resolveRuntimeClass(req.RuntimeClassName, summary.RuntimeClasses, summary.RuntimeClassStatus)
+
+	healthyNodes := 0
+	schedulableNodes := make([]NodeInfo, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Ready && len(n.PressureConditions) == 0 {
+			healthyNodes++
+		}
+		if n.Schedulable {
+			schedulableNodes = append(schedulableNodes, n)
+		}
+	}
+
+	var autoTolerations []NodeTaint
+	if req.RequireGPU {
+		autoTolerations = FilterSafeStaticTolerations(summary.CommonStaticTaints)
+	} else {
+		autoTolerations = commonSafeStaticTaints(schedulableNodes)
+	}
+	tolerated := make(map[string]struct{}, len(autoTolerations))
+	for _, t := range autoTolerations {
+		tolerated[taintID(t)] = struct{}{}
+	}
+
+	eligibleNodes := make([]NodeInfo, 0, len(schedulableNodes))
+	for _, n := range schedulableNodes {
+		if req.RequireGPU && n.AllocatableGPUs <= 0 {
+			continue
+		}
+		if !allNoScheduleStaticTolerated(n, tolerated) {
+			continue
+		}
+		eligibleNodes = append(eligibleNodes, n)
+	}
+
+	warnings := make([]string, 0, len(summary.Warnings)+len(rcWarnings))
+	warnings = append(warnings, summary.Warnings...)
+	warnings = append(warnings, rcWarnings...)
+
+	diagnostics := cloneNodeInfos(nodes)
+	res := PlacementPreflightResult{
+		TotalNodes:           len(nodes),
+		HealthyNodes:         healthyNodes,
+		AutoTolerations:      autoTolerations,
+		ResolvedRuntimeClass: resolvedRC,
+		InventoryLevel:       InventoryVerified,
+		NodeDiagnostics:      diagnostics,
+		Warnings:             uniqueStrings(warnings),
+	}
+
+	if req.RequireGPU {
+		res.SchedulableGPUNodes = len(eligibleNodes)
+		if healthyNodes == 0 || len(eligibleNodes) == 0 {
+			res.FitsNow = boolPtr(false)
+			res.AggregateCapacityFits = boolPtr(false)
+			reasons := make([]string, 0, len(nodes))
+			for _, n := range nodes {
+				reasons = append(reasons, describeNodeIssue(n, tolerated, true))
+			}
+			if len(reasons) == 0 {
+				res.FitReason = "no nodes found in cluster"
+			} else if healthyNodes == 0 {
+				res.FitReason = fmt.Sprintf("no healthy nodes available (0/%d healthy): %s", len(nodes), strings.Join(reasons, "; "))
+			} else {
+				res.FitReason = fmt.Sprintf("no schedulable GPU nodes available (0/%d eligible): %s", len(nodes), strings.Join(reasons, "; "))
+			}
+			return res
+		}
+
+		requiredGPUs := replicas * tp
+		totalAlloc := 0
+		maxPackable := 0
+		maxPerNode := 0
+		for _, n := range eligibleNodes {
+			totalAlloc += n.AllocatableGPUs
+			maxPackable += n.AllocatableGPUs / tp
+			if n.AllocatableGPUs > maxPerNode {
+				maxPerNode = n.AllocatableGPUs
+			}
+		}
+		aggFits := totalAlloc >= requiredGPUs
+		fits := maxPackable >= replicas
+		res.AggregateCapacityFits = boolPtr(aggFits)
+		res.FitsNow = boolPtr(fits)
+		switch {
+		case fits:
+			res.FitReason = fmt.Sprintf("placement verified: %d replica(s) x TP=%d fits across %d schedulable GPU node(s) (%d allocatable GPUs, max %d packable)", replicas, tp, len(eligibleNodes), totalAlloc, maxPackable)
+		case aggFits:
+			res.FitReason = fmt.Sprintf("aggregate GPU capacity (%d) is sufficient for %d replica(s) x TP=%d (%d GPUs), but per-node fragmentation limits placement to %d replica(s) (max %d allocatable GPUs/node)", totalAlloc, replicas, tp, requiredGPUs, maxPackable, maxPerNode)
+		default:
+			res.FitReason = fmt.Sprintf("insufficient allocatable GPU capacity: need %d GPUs (%d replica(s) x TP=%d), but only %d allocatable GPUs available across %d schedulable GPU node(s)", requiredGPUs, replicas, tp, totalAlloc, len(eligibleNodes))
+		}
+		return res
+	}
+
+	// Non-GPU workload check.
+	for _, n := range eligibleNodes {
+		if n.AllocatableGPUs > 0 {
+			res.SchedulableGPUNodes++
+		}
+	}
+	fits := healthyNodes > 0 && len(eligibleNodes) > 0
+	res.FitsNow = boolPtr(fits)
+	res.AggregateCapacityFits = boolPtr(fits)
+	if fits {
+		res.FitReason = fmt.Sprintf("placement verified: %d healthy schedulable node(s) available", len(eligibleNodes))
+	} else if len(nodes) == 0 {
+		res.FitReason = "no nodes found in cluster"
+	} else {
+		reasons := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			reasons = append(reasons, describeNodeIssue(n, tolerated, false))
+		}
+		res.FitReason = fmt.Sprintf("no healthy schedulable nodes available: %s", strings.Join(reasons, "; "))
+	}
+	return res
+}
+
+func commonSafeStaticTaints(nodes []NodeInfo) []NodeTaint {
+	if len(nodes) == 0 {
+		return []NodeTaint{}
+	}
+	first := FilterSafeStaticTolerations(nodes[0].StaticTaints)
+	if len(first) == 0 {
+		return []NodeTaint{}
+	}
+	counts := make(map[string]int, len(first))
+	byID := make(map[string]NodeTaint, len(first))
+	for _, t := range first {
+		id := taintID(t)
+		counts[id] = 1
+		byID[id] = t
+	}
+	for _, n := range nodes[1:] {
+		safe := FilterSafeStaticTolerations(n.StaticTaints)
+		present := make(map[string]struct{}, len(safe))
+		for _, t := range safe {
+			present[taintID(t)] = struct{}{}
+		}
+		for id := range counts {
+			if _, ok := present[id]; ok {
+				counts[id]++
+			} else {
+				delete(counts, id)
+			}
+		}
+		if len(counts) == 0 {
+			return []NodeTaint{}
+		}
+	}
+	out := make([]NodeTaint, 0, len(counts))
+	for id := range counts {
+		out = append(out, byID[id])
+	}
+	sortTaints(out)
+	return out
+}
+
+func allNoScheduleStaticTolerated(n NodeInfo, tolerated map[string]struct{}) bool {
+	for _, t := range n.StaticTaints {
+		if t.Effect != "NoSchedule" {
+			continue
+		}
+		if _, ok := tolerated[taintID(t)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func describeNodeIssue(n NodeInfo, tolerated map[string]struct{}, requireGPU bool) string {
+	issues := make([]string, 0, 4)
+	if !n.Ready {
+		issues = append(issues, "NotReady")
+	}
+	if len(n.PressureConditions) > 0 {
+		issues = append(issues, "pressure="+strings.Join(n.PressureConditions, ","))
+	}
+	if !n.Schedulable && n.Ready && len(n.PressureConditions) == 0 && len(n.BlockingTaints) == 0 {
+		issues = append(issues, "unschedulable")
+	}
+	if len(n.BlockingTaints) > 0 {
+		parts := make([]string, 0, len(n.BlockingTaints))
+		for _, t := range n.BlockingTaints {
+			parts = append(parts, formatTaint(t))
+		}
+		issues = append(issues, "blockingTaints="+strings.Join(parts, ","))
+	}
+	unmatched := make([]string, 0)
+	for _, t := range n.StaticTaints {
+		if t.Effect != "NoSchedule" {
+			continue
+		}
+		if _, ok := tolerated[taintID(t)]; !ok {
+			unmatched = append(unmatched, formatTaint(t))
+		}
+	}
+	if len(unmatched) > 0 {
+		issues = append(issues, "untoleratedTaints="+strings.Join(unmatched, ","))
+	}
+	if requireGPU && n.AllocatableGPUs <= 0 {
+		issues = append(issues, "0 allocatable GPUs")
+	}
+	if len(issues) == 0 {
+		issues = append(issues, "eligible")
+	}
+	return fmt.Sprintf("%s (%s)", n.Name, strings.Join(issues, ", "))
+}
+
+func taintID(t NodeTaint) string {
+	return t.Key + "\x00" + t.Value + "\x00" + t.Effect
+}
+
+func formatTaint(t NodeTaint) string {
+	if t.Value == "" {
+		return fmt.Sprintf("%s:%s", t.Key, t.Effect)
+	}
+	return fmt.Sprintf("%s=%s:%s", t.Key, t.Value, t.Effect)
+}
+
+func sortTaints(taints []NodeTaint) {
+	sort.Slice(taints, func(i, j int) bool {
+		if taints[i].Key != taints[j].Key {
+			return taints[i].Key < taints[j].Key
+		}
+		if taints[i].Value != taints[j].Value {
+			return taints[i].Value < taints[j].Value
+		}
+		return taints[i].Effect < taints[j].Effect
+	})
+}
+
+func uniqueSortedStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	out := uniqueStrings(items)
+	sort.Strings(out)
+	return out
+}
+
+func uniqueStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func cloneNodeInfos(nodes []NodeInfo) []NodeInfo {
+	if len(nodes) == 0 {
+		return []NodeInfo{}
+	}
+	out := make([]NodeInfo, len(nodes))
+	for i, n := range nodes {
+		out[i] = NodeInfo{
+			Name:               n.Name,
+			Ready:              n.Ready,
+			Schedulable:        n.Schedulable,
+			GPUSku:             n.GPUSku,
+			GPUCount:           n.GPUCount,
+			AllocatableGPUs:    n.AllocatableGPUs,
+			PressureConditions: cloneStrings(n.PressureConditions),
+			Taints:             cloneTaints(n.Taints),
+			StaticTaints:       cloneTaints(n.StaticTaints),
+			ConditionTaints:    cloneTaints(n.ConditionTaints),
+			BlockingTaints:     cloneTaints(n.BlockingTaints),
+		}
+	}
+	return out
+}
+
+func cloneTaints(src []NodeTaint) []NodeTaint {
+	if len(src) == 0 {
+		return []NodeTaint{}
+	}
+	out := make([]NodeTaint, len(src))
+	copy(out, src)
+	return out
+}
+
+func cloneStrings(src []string) []string {
+	if len(src) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 func (c *StubClient) GetDynamoPlatformStatus(_ context.Context, _ ClusterTarget) (DynamoPlatformStatus, error) {

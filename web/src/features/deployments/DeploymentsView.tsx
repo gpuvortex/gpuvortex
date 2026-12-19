@@ -46,6 +46,7 @@ export function DeploymentsView() {
     try {
       const res = await api.previewDeployment({
         name,
+        clusterId: clusterId || undefined,
         model,
         preset,
         engine,

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -186,6 +187,13 @@ func (c *KubeClient) resolveRESTConfig(inlineKubeconfig string) (*rest.Config, e
 	return nil, errors.New("no kubernetes configuration found (provide inline kubeconfig, --kubeconfig, KUBECONFIG, ~/.kube/config, or run in-cluster)")
 }
 
+func wrapKubeError(op string, err error) error {
+	if apierrors.IsForbidden(err) {
+		return fmt.Errorf("%s: %w: %w", op, ErrForbidden, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
 func (c *KubeClient) CheckConnectivity(ctx context.Context, kubeconfig string) (ClusterHealth, error) {
 	bundle, err := c.clientsFor(kubeconfig)
 	if err != nil {
@@ -197,7 +205,16 @@ func (c *KubeClient) CheckConnectivity(ctx context.Context, kubeconfig string) (
 	}
 	nodes, err := bundle.Typed.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return ClusterHealth{}, fmt.Errorf("list nodes: %w", err)
+		if IsForbiddenError(err) {
+			return ClusterHealth{
+				Healthy:    true,
+				Version:    ver.GitVersion,
+				NodeCount:  0,
+				ReadyNodes: 0,
+				Message:    fmt.Sprintf("connected (%s, node inventory restricted by RBAC)", ver.GitVersion),
+			}, nil
+		}
+		return ClusterHealth{}, wrapKubeError("list nodes", err)
 	}
 	readyNodes := 0
 	for _, n := range nodes.Items {
@@ -221,7 +238,7 @@ func (c *KubeClient) DiscoverGPUs(ctx context.Context, target ClusterTarget) ([]
 	}
 	nodes, err := bundle.Typed.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("list cluster nodes: %w", err)
+		return nil, wrapKubeError("list cluster nodes", err)
 	}
 
 	nodeCount := 0
@@ -255,6 +272,116 @@ func (c *KubeClient) DiscoverGPUs(ctx context.Context, target ClusterTarget) ([]
 			AllocatableGPUs: totalAlloc,
 		},
 	}, nil
+}
+
+func (c *KubeClient) ListRuntimeClasses(ctx context.Context, kubeconfig string) ([]string, error) {
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	list, err := bundle.Typed.NodeV1().RuntimeClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, wrapKubeError("list runtimeclasses", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, item := range list.Items {
+		if strings.TrimSpace(item.Name) != "" {
+			names = append(names, item.Name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (c *KubeClient) InspectNodes(ctx context.Context, kubeconfig string) ([]NodeInfo, ClusterNodeSummary, error) {
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, ClusterNodeSummary{}, err
+	}
+	nodeList, err := bundle.Typed.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, ClusterNodeSummary{}, wrapKubeError("list cluster nodes", err)
+	}
+
+	items := make([]corev1.Node, len(nodeList.Items))
+	copy(items, nodeList.Items)
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Name < items[j].Name
+	})
+
+	nodes := make([]NodeInfo, 0, len(items))
+	for _, n := range items {
+		ready := isNodeReady(n)
+		pressures := extractPressureConditions(n)
+		capQty := n.Status.Capacity[nvidiaGPUResource]
+		allocQty := n.Status.Allocatable[nvidiaGPUResource]
+		capVal := int(capQty.Value())
+		allocVal := int(allocQty.Value())
+		if capVal == 0 && allocVal > 0 {
+			capVal = allocVal
+		}
+		allTaints, staticTaints, conditionTaints, blockingTaints := classifyNodeTaints(n.Spec.Taints)
+		schedulable := ready && !n.Spec.Unschedulable && len(pressures) == 0 && len(blockingTaints) == 0
+
+		nodes = append(nodes, NodeInfo{
+			Name:               n.Name,
+			Ready:              ready,
+			Schedulable:        schedulable,
+			GPUSku:             extractGPUSKU(n.Labels),
+			GPUCount:           capVal,
+			AllocatableGPUs:    allocVal,
+			PressureConditions: pressures,
+			Taints:             allTaints,
+			StaticTaints:       staticTaints,
+			ConditionTaints:    conditionTaints,
+			BlockingTaints:     blockingTaints,
+		})
+	}
+
+	rcs, rcStatus, rcWarnings := c.probeRuntimeClasses(ctx, kubeconfig)
+	summary := summarizeNodes(nodes, rcs, rcStatus, rcWarnings)
+	return nodes, summary, nil
+}
+
+func (c *KubeClient) CheckPlacementPreflight(ctx context.Context, kubeconfig string, req PlacementPreflightRequest) (PlacementPreflightResult, error) {
+	nodes, summary, err := c.InspectNodes(ctx, kubeconfig)
+	if err != nil {
+		if IsForbiddenError(err) {
+			rcs, rcStatus, warnings := c.probeRuntimeClasses(ctx, kubeconfig)
+			resolvedRC, rcWarnings := resolveRuntimeClass(req.RuntimeClassName, rcs, rcStatus)
+			allWarnings := append([]string{"node inventory unverified due to Kubernetes RBAC 403 Forbidden"}, warnings...)
+			allWarnings = append(allWarnings, rcWarnings...)
+			return PlacementPreflightResult{
+				TotalNodes:            0,
+				HealthyNodes:          0,
+				SchedulableGPUNodes:   0,
+				FitsNow:               nil,
+				FitReason:             "node inventory unverified due to Kubernetes RBAC 403 Forbidden; skipping placement gate",
+				AggregateCapacityFits: nil,
+				InventoryLevel:        InventoryUnverified,
+				AutoTolerations:       []NodeTaint{},
+				ResolvedRuntimeClass:  resolvedRC,
+				NodeDiagnostics:       []NodeInfo{},
+				Warnings:              uniqueStrings(allWarnings),
+			}, nil
+		}
+		return PlacementPreflightResult{}, err
+	}
+	return evaluatePlacementPreflight(nodes, summary, req), nil
+}
+
+func (c *KubeClient) probeRuntimeClasses(ctx context.Context, kubeconfig string) ([]string, string, []string) {
+	rcs, err := c.ListRuntimeClasses(ctx, kubeconfig)
+	if err == nil {
+		return rcs, InventoryVerified, nil
+	}
+	if IsForbiddenError(err) {
+		return []string{}, InventoryUnverified, []string{"RuntimeClass discovery restricted by Kubernetes RBAC (403 Forbidden)"}
+	}
+	if apierrors.IsNotFound(err) {
+		return []string{}, InventoryVerified, nil
+	}
+	return []string{}, InventoryUnverified, []string{fmt.Sprintf("RuntimeClass discovery unavailable: %v", err)}
 }
 
 func (c *KubeClient) GetDynamoPlatformStatus(ctx context.Context, target ClusterTarget) (DynamoPlatformStatus, error) {
@@ -695,6 +822,22 @@ func extractDynamoDeploymentStatus(obj *unstructured.Unstructured) DynamoDeploym
 	return st
 }
 
+var gpuSKULabels = []string{
+	"nvidia.com/gpu.product",
+	"nvidia.com/gpu.family",
+	"gpu.nvidia.com/class",
+	"cloud.google.com/gke-accelerator",
+	"karpenter.k8s.aws/instance-gpu-name",
+	"accelerator",
+}
+
+var pressureConditionTypes = []corev1.NodeConditionType{
+	corev1.NodeDiskPressure,
+	corev1.NodeMemoryPressure,
+	corev1.NodePIDPressure,
+	corev1.NodeNetworkUnavailable,
+}
+
 func isNodeReady(n corev1.Node) bool {
 	for _, cond := range n.Status.Conditions {
 		if cond.Type == corev1.NodeReady {
@@ -702,6 +845,61 @@ func isNodeReady(n corev1.Node) bool {
 		}
 	}
 	return false
+}
+
+func extractPressureConditions(n corev1.Node) []string {
+	statusByType := make(map[corev1.NodeConditionType]corev1.ConditionStatus, len(n.Status.Conditions))
+	for _, cond := range n.Status.Conditions {
+		statusByType[cond.Type] = cond.Status
+	}
+	pressures := make([]string, 0)
+	for _, ct := range pressureConditionTypes {
+		if statusByType[ct] == corev1.ConditionTrue {
+			pressures = append(pressures, string(ct))
+		}
+	}
+	return pressures
+}
+
+func extractGPUSKU(labels map[string]string) string {
+	for _, key := range gpuSKULabels {
+		if val := strings.TrimSpace(labels[key]); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func classifyNodeTaints(taints []corev1.Taint) (all, static, condition, blocking []NodeTaint) {
+	all = make([]NodeTaint, 0, len(taints))
+	static = make([]NodeTaint, 0)
+	condition = make([]NodeTaint, 0)
+	blocking = make([]NodeTaint, 0)
+
+	for _, t := range taints {
+		nt := NodeTaint{
+			Key:    t.Key,
+			Value:  t.Value,
+			Effect: string(t.Effect),
+		}
+		all = append(all, nt)
+		switch {
+		case IsKubeletConditionTaintKey(nt.Key):
+			condition = append(condition, nt)
+			blocking = append(blocking, nt)
+		case nt.Effect == string(corev1.TaintEffectNoExecute):
+			blocking = append(blocking, nt)
+		case nt.Effect == string(corev1.TaintEffectNoSchedule) || nt.Effect == string(corev1.TaintEffectPreferNoSchedule):
+			static = append(static, nt)
+		default:
+			blocking = append(blocking, nt)
+		}
+	}
+	sortTaints(all)
+	sortTaints(static)
+	sortTaints(condition)
+	sortTaints(blocking)
+	return all, static, condition, blocking
 }
 
 func extractImageTag(image string) string {

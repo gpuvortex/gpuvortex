@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
 )
 
 func TestRenderDynamoGraphPresets(t *testing.T) {
@@ -121,5 +123,87 @@ func TestRenderDynamoGraphValidation(t *testing.T) {
 	}
 	if _, err := RenderDynamoGraph(CreateDeploymentRequest{Model: "org/m", Engine: "bad"}, "gpuvortex-run-"); err == nil {
 		t.Fatal("expected error for invalid engine")
+	}
+}
+
+func TestRenderDynamoGraphRuntimeClassAndSafeTolerations(t *testing.T) {
+	// Default request without runtimeClassName or tolerations omits those fields cleanly.
+	clean, err := RenderDynamoGraph(CreateDeploymentRequest{
+		Name:   "clean-dep",
+		Model:  "Qwen/Qwen3-8B",
+		Preset: PresetAggregated,
+		Engine: EngineVLLM,
+	}, "gpuvortex-run-")
+	if err != nil {
+		t.Fatalf("clean render: %v", err)
+	}
+	if strings.Contains(clean.Manifest, `"runtimeClassName"`) || strings.Contains(clean.Manifest, `"tolerations"`) {
+		t.Fatalf("expected clean manifest without runtimeClassName or tolerations, got:\n%s", clean.Manifest)
+	}
+
+	// Explicit runtimeClassName and mixed taints: only safe static taints render (Equal / Exists).
+	rendered, err := RenderDynamoGraph(CreateDeploymentRequest{
+		Name:               "safe-taints",
+		Model:              "Qwen/Qwen3-8B",
+		Preset:             PresetDisaggregated,
+		Engine:             EngineVLLM,
+		Replicas:           2,
+		TensorParallelSize: 2,
+		RuntimeClassName:   "nvidia",
+		Tolerations: []k8s.NodeTaint{
+			{Key: "node.kubernetes.io/disk-pressure", Effect: "NoSchedule"},
+			{Key: "node.kubernetes.io/not-ready", Effect: "NoSchedule"},
+			{Key: "custom.io/evict", Effect: "NoExecute"},
+			{Key: "nvidia.com/gpu", Value: "present", Effect: "NoSchedule"},
+			{Key: "node-role.kubernetes.io/control-plane", Effect: "NoSchedule"},
+		},
+	}, "gpuvortex-run-")
+	if err != nil {
+		t.Fatalf("render with tolerations: %v", err)
+	}
+	if strings.Contains(rendered.Manifest, "disk-pressure") || strings.Contains(rendered.Manifest, "not-ready") || strings.Contains(rendered.Manifest, "NoExecute") {
+		t.Fatalf("unsafe taint leaked into manifest:\n%s", rendered.Manifest)
+	}
+	if rendered.ResolvedRuntimeClass != "nvidia" || len(rendered.AutoTolerations) != 2 {
+		t.Fatalf("unexpected resolved metadata: rc=%q tolerations=%+v", rendered.ResolvedRuntimeClass, rendered.AutoTolerations)
+	}
+
+	var doc struct {
+		Spec struct {
+			Components []struct {
+				Type        string `json:"type"`
+				PodTemplate struct {
+					Spec struct {
+						RuntimeClassName string `json:"runtimeClassName"`
+						Tolerations      []struct {
+							Key      string `json:"key"`
+							Operator string `json:"operator"`
+							Value    string `json:"value"`
+							Effect   string `json:"effect"`
+						} `json:"tolerations"`
+					} `json:"spec"`
+				} `json:"podTemplate"`
+			} `json:"components"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(rendered.Manifest), &doc); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	for _, comp := range doc.Spec.Components {
+		if len(comp.PodTemplate.Spec.Tolerations) != 2 {
+			t.Fatalf("expected 2 tolerations on component %s, got %+v", comp.Type, comp.PodTemplate.Spec.Tolerations)
+		}
+		if comp.PodTemplate.Spec.Tolerations[0].Key != "node-role.kubernetes.io/control-plane" || comp.PodTemplate.Spec.Tolerations[0].Operator != "Exists" {
+			t.Fatalf("expected Exists operator for empty-value taint on %s, got %+v", comp.Type, comp.PodTemplate.Spec.Tolerations[0])
+		}
+		if comp.PodTemplate.Spec.Tolerations[1].Key != "nvidia.com/gpu" || comp.PodTemplate.Spec.Tolerations[1].Operator != "Equal" || comp.PodTemplate.Spec.Tolerations[1].Value != "present" {
+			t.Fatalf("expected Equal operator for valued taint on %s, got %+v", comp.Type, comp.PodTemplate.Spec.Tolerations[1])
+		}
+		if comp.Type != "frontend" && comp.PodTemplate.Spec.RuntimeClassName != "nvidia" {
+			t.Fatalf("expected runtimeClassName=nvidia on worker component %s, got %q", comp.Type, comp.PodTemplate.Spec.RuntimeClassName)
+		}
+		if comp.Type == "frontend" && comp.PodTemplate.Spec.RuntimeClassName != "" {
+			t.Fatalf("did not expect runtimeClassName on frontend, got %q", comp.PodTemplate.Spec.RuntimeClassName)
+		}
 	}
 }
