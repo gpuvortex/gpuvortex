@@ -57,6 +57,7 @@ type Config struct {
 	SQLitePath               string
 	AISimulateMode           string
 	AISimulateURL            string
+	AISimulateToken          string
 	AISimulateBin            string
 	AISimulateMaxConcurrency int
 	AISimulateTimeoutSeconds int
@@ -120,6 +121,7 @@ func Load() Config {
 
 	aiSimMode := strings.ToLower(strings.TrimSpace(envOr("GPUVORTEX_AISIMULATE_MODE", AISimulateModeStub)))
 	aiSimURL := strings.TrimRight(strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_URL")), "/")
+	aiSimToken := strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_TOKEN"))
 	aiSimBin := strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_BIN"))
 
 	aiSimMaxConcurrency := DefaultAISimulateMaxConcurrency
@@ -162,6 +164,7 @@ func Load() Config {
 		SQLitePath:               sqlitePath,
 		AISimulateMode:           aiSimMode,
 		AISimulateURL:            aiSimURL,
+		AISimulateToken:          aiSimToken,
 		AISimulateBin:            aiSimBin,
 		AISimulateMaxConcurrency: aiSimMaxConcurrency,
 		AISimulateTimeoutSeconds: aiSimTimeout,
@@ -191,6 +194,7 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.StringVar(&cfg.SQLitePath, "sqlite-path", cfg.SQLitePath, "SQLite database file path")
 	fs.StringVar(&cfg.AISimulateMode, "aisimulate-mode", cfg.AISimulateMode, "AISimulate provider mode: stub, http, or subprocess")
 	fs.StringVar(&cfg.AISimulateURL, "aisimulate-url", cfg.AISimulateURL, "AISimulate HTTP sidecar base URL")
+	fs.StringVar(&cfg.AISimulateToken, "aisimulate-token", cfg.AISimulateToken, "Optional Bearer token for AISimulate HTTP sidecar authentication")
 	fs.StringVar(&cfg.AISimulateBin, "aisimulate-bin", cfg.AISimulateBin, "AISimulate subprocess binary path")
 	fs.IntVar(&cfg.AISimulateMaxConcurrency, "aisimulate-max-concurrency", cfg.AISimulateMaxConcurrency, "Maximum concurrent AISimulate estimate executions")
 	fs.IntVar(&cfg.AISimulateTimeoutSeconds, "aisimulate-timeout-seconds", cfg.AISimulateTimeoutSeconds, "Hard deadline in seconds for AISimulate estimate executions")
@@ -266,6 +270,7 @@ func LoadFromArgs(args []string) (Config, error) {
 		}
 	}
 
+	cfg.AISimulateToken = strings.TrimSpace(cfg.AISimulateToken)
 	cfg.AISimulateBin = strings.TrimSpace(cfg.AISimulateBin)
 
 	if cfg.AISimulateMaxConcurrency < 1 {

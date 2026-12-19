@@ -539,50 +539,80 @@ func TestClientDisconnectCancellationAndDeadline(t *testing.T) {
 }
 
 func TestUnavailableAndProviderErrorsZeroFallbackAndRedaction(t *testing.T) {
-	for _, mode := range []string{config.AISimulateModeHTTP, config.AISimulateModeSubprocess} {
-		st := store.NewMemoryStore()
-		provider := NewProviderFromConfig(config.Config{
-			AISimulateMode: mode,
-			AISimulateURL:  "https://sim.internal:8443",
-			AISimulateBin:  "/opt/aisim/bin",
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	cases := []struct {
+		name string
+		cfg  config.Config
+	}{
+		{
+			name: "unconfigured http",
+			cfg:  config.Config{AISimulateMode: config.AISimulateModeHTTP},
+		},
+		{
+			name: "unconfigured subprocess",
+			cfg:  config.Config{AISimulateMode: config.AISimulateModeSubprocess},
+		},
+		{
+			name: "unreachable http",
+			cfg: config.Config{
+				AISimulateMode: config.AISimulateModeHTTP,
+				AISimulateURL:  closedURL,
+			},
+		},
+		{
+			name: "missing subprocess binary",
+			cfg: config.Config{
+				AISimulateMode: config.AISimulateModeSubprocess,
+				AISimulateBin:  "/nonexistent/gpuvortex-aisim-bin",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMemoryStore()
+			provider := NewProviderFromConfig(tc.cfg)
+			svc := NewService(provider, st, ServiceOptions{Mode: tc.cfg.AISimulateMode, MaxConcurrency: 2, Timeout: 10 * time.Second})
+			mux := newEstimateMux(svc)
+
+			statusRec := httptest.NewRecorder()
+			mux.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "/api/v1/estimate/status", nil))
+			var status EstimateStatusResponse
+			_ = json.Unmarshal(statusRec.Body.Bytes(), &status)
+			if status.Available || status.Mode != tc.cfg.AISimulateMode {
+				t.Fatalf("expected available=false mode=%s, got %+v", tc.cfg.AISimulateMode, status)
+			}
+
+			for _, req := range []struct {
+				path string
+				body any
+			}{
+				{"/api/v1/estimate/support", SupportRequest{Model: "Qwen/Qwen3-8B"}},
+				{"/api/v1/estimate/replay", ReplayRequest{Model: "Qwen/Qwen3-8B"}},
+				{"/api/v1/estimate/recommend", RecommendRequest{Model: "Qwen/Qwen3-8B"}},
+			} {
+				rec := postJSON(t, mux, req.path, req.body)
+				if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "estimate_provider_unavailable") {
+					t.Fatalf("%s: expected 503 estimate_provider_unavailable, got %d: %s", req.path, rec.Code, rec.Body.String())
+				}
+				if strings.Contains(rec.Body.String(), "ttftMs") || strings.Contains(rec.Body.String(), "candidates") {
+					t.Fatalf("%s: unexpected fallback payload in error response: %s", req.path, rec.Body.String())
+				}
+			}
+
+			runs, err := st.ListEstimateRuns(context.Background())
+			if err != nil || len(runs) != 3 {
+				t.Fatalf("expected 3 persisted failed runs, got %d err=%v", len(runs), err)
+			}
+			for _, r := range runs {
+				if r.Status != RunStatusFailed {
+					t.Fatalf("expected failed status, got %+v", r)
+				}
+			}
 		})
-		svc := NewService(provider, st, ServiceOptions{Mode: mode, MaxConcurrency: 2, Timeout: 10 * time.Second})
-		mux := newEstimateMux(svc)
-
-		statusRec := httptest.NewRecorder()
-		mux.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "/api/v1/estimate/status", nil))
-		var status EstimateStatusResponse
-		_ = json.Unmarshal(statusRec.Body.Bytes(), &status)
-		if status.Available || status.Mode != mode {
-			t.Fatalf("mode %s: expected available=false, got %+v", mode, status)
-		}
-
-		for _, tc := range []struct {
-			path string
-			body any
-		}{
-			{"/api/v1/estimate/support", SupportRequest{Model: "Qwen/Qwen3-8B"}},
-			{"/api/v1/estimate/replay", ReplayRequest{Model: "Qwen/Qwen3-8B"}},
-			{"/api/v1/estimate/recommend", RecommendRequest{Model: "Qwen/Qwen3-8B"}},
-		} {
-			rec := postJSON(t, mux, tc.path, tc.body)
-			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "estimate_provider_unavailable") {
-				t.Fatalf("mode %s %s: expected 503 estimate_provider_unavailable, got %d: %s", mode, tc.path, rec.Code, rec.Body.String())
-			}
-			if strings.Contains(rec.Body.String(), "ttftMs") || strings.Contains(rec.Body.String(), "candidates") {
-				t.Fatalf("mode %s %s: unexpected fallback payload in error response: %s", mode, tc.path, rec.Body.String())
-			}
-		}
-
-		runs, err := st.ListEstimateRuns(context.Background())
-		if err != nil || len(runs) != 3 {
-			t.Fatalf("mode %s: expected 3 persisted failed runs, got %d err=%v", mode, len(runs), err)
-		}
-		for _, r := range runs {
-			if r.Status != RunStatusFailed {
-				t.Fatalf("mode %s: expected failed status, got %+v", mode, r)
-			}
-		}
 	}
 
 	// Provider runtime error with embedded secrets returns 502 redacted with zero fallback.

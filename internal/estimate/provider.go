@@ -92,27 +92,19 @@ func NewProviderFromConfig(cfg config.Config) Provider {
 			return NewUnavailableProvider(
 				config.AISimulateModeHTTP,
 				"",
-				"AISimulate HTTP sidecar URL is not configured and HTTP transport is unavailable in this build",
+				"AISimulate HTTP sidecar URL is not configured (set GPUVORTEX_AISIMULATE_URL)",
 			)
 		}
-		return NewUnavailableProvider(
-			config.AISimulateModeHTTP,
-			cfg.AISimulateURL,
-			"AISimulate HTTP sidecar transport is not enabled in this build",
-		)
+		return NewHTTPProvider(cfg.AISimulateURL, cfg.AISimulateToken)
 	case config.AISimulateModeSubprocess:
 		if strings.TrimSpace(cfg.AISimulateBin) == "" {
 			return NewUnavailableProvider(
 				config.AISimulateModeSubprocess,
 				"",
-				"AISimulate subprocess binary path is not configured and subprocess transport is unavailable in this build",
+				"AISimulate subprocess binary path is not configured (set GPUVORTEX_AISIMULATE_BIN)",
 			)
 		}
-		return NewUnavailableProvider(
-			config.AISimulateModeSubprocess,
-			cfg.AISimulateBin,
-			"AISimulate subprocess transport is not enabled in this build",
-		)
+		return NewSubprocessProvider(cfg.AISimulateBin)
 	default:
 		return NewUnavailableProvider(
 			mode,

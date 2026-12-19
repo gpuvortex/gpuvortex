@@ -8,8 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1679,5 +1682,120 @@ func TestEstimateEndpointsAuthAndSQLitePersistence(t *testing.T) {
 		if strings.Contains(uReplay.Body.String(), "ttftMs") {
 			t.Fatalf("mode %s: unexpected fallback metrics in 503 body: %s", mode, uReplay.Body.String())
 		}
+	}
+}
+
+func TestEstimateHTTPAndSubprocessProvidersEndToEnd(t *testing.T) {
+	const sidecarToken = "router-sidecar-token"
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","available":true,"provider":"aisimulate-bridge","runtimeProfile":"aisimulate-engine-replay-v1"}`))
+		case "/v1/replay":
+			if r.Header.Get("Authorization") != "Bearer "+sidecarToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"status":"error","error":"unauthorized"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"runtimeProfile":"aisimulate-engine-replay-v1","model":"Qwen/Qwen3-8B","gpuSku":"H100-80GB","preset":"dynamo-agg","engine":"vllm","engineVersion":"0.8.4","quantization":"bf16","totalGpus":1,"ttftMs":19.5,"tpotMs":7.2,"itlMs":7.5,"e2eMs":935.0,"throughputTokensPerSec":1600.0,"requestRateRps":12.5,"prefixCacheReusedRatio":0.4,"warnings":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer sidecar.Close()
+
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 not found in PATH: %v", err)
+	}
+	tmpDir := t.TempDir()
+	pyPath := filepath.Join(tmpDir, "bridge_stdio.py")
+	pyBody := `import json, sys
+req = json.loads(sys.stdin.read())
+if req.get("action") == "health":
+    out = {"ok": True, "data": {"status": "ok", "available": True, "provider": "aisimulate-stdio-test", "runtimeProfile": "aisimulate-engine-replay-v1"}, "error": "", "code": ""}
+else:
+    out = {"ok": True, "data": {"runtimeProfile": "aisimulate-engine-replay-v1", "model": "Qwen/Qwen3-8B", "gpuSku": "H100-80GB", "preset": "dynamo-agg", "engine": "vllm", "engineVersion": "0.8.4", "quantization": "bf16", "totalGpus": 2, "ttftMs": 27.0, "tpotMs": 8.5, "itlMs": 8.8, "e2eMs": 1106.5, "throughputTokensPerSec": 1800.0, "requestRateRps": 14.0, "prefixCacheReusedRatio": 0.55, "warnings": []}, "error": "", "code": ""}
+sys.stdout.write(json.dumps(out) + "\n")
+`
+	if err := os.WriteFile(pyPath, []byte(pyBody), 0o644); err != nil {
+		t.Fatalf("write fake bridge script: %v", err)
+	}
+	scriptPath := filepath.Join(tmpDir, "bridge_stdio.sh")
+	wrapperBody := fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", pythonBin, pyPath)
+	if err := os.WriteFile(scriptPath, []byte(wrapperBody), 0o755); err != nil {
+		t.Fatalf("write fake bridge wrapper: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		cfg      config.Config
+		wantTTFT string
+	}{
+		{
+			name: "http sidecar with bearer auth",
+			cfg: config.Config{
+				AdminUsername:            "admin",
+				AdminPassword:            "secret",
+				SessionSecret:            []byte("estimate-http-secret"),
+				NamespacePrefix:          "gpuvortex-run-",
+				StorageNamespace:         "gpuvortex-storage",
+				AISimulateMode:           config.AISimulateModeHTTP,
+				AISimulateURL:            sidecar.URL,
+				AISimulateToken:          sidecarToken,
+				AISimulateMaxConcurrency: 2,
+				AISimulateTimeoutSeconds: 10,
+			},
+			wantTTFT: `"ttftMs":19.5`,
+		},
+		{
+			name: "subprocess stdio",
+			cfg: config.Config{
+				AdminUsername:            "admin",
+				AdminPassword:            "secret",
+				SessionSecret:            []byte("estimate-sub-secret"),
+				NamespacePrefix:          "gpuvortex-run-",
+				StorageNamespace:         "gpuvortex-storage",
+				AISimulateMode:           config.AISimulateModeSubprocess,
+				AISimulateBin:            scriptPath,
+				AISimulateMaxConcurrency: 2,
+				AISimulateTimeoutSeconds: 10,
+			},
+			wantTTFT: `"ttftMs":27`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMemoryStore()
+			authSvc := auth.NewService(tc.cfg.AdminUsername, tc.cfg.AdminPassword, tc.cfg.SessionSecret)
+			h := NewRouter(tc.cfg, authSvc, st, k8s.NewStubClient(), nil)
+
+			login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+				"username": "admin",
+				"password": "secret",
+			})
+			var tok struct {
+				Token string `json:"token"`
+			}
+			_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+			statusRes := doJSON(t, h, http.MethodGet, "/api/v1/estimate/status", tok.Token, nil)
+			if statusRes.Code != http.StatusOK || !strings.Contains(statusRes.Body.String(), `"available":true`) {
+				t.Fatalf("expected available=true on /estimate/status, got %d: %s", statusRes.Code, statusRes.Body.String())
+			}
+
+			replayRes := doJSON(t, h, http.MethodPost, "/api/v1/estimate/replay", tok.Token, map[string]any{
+				"model": "Qwen/Qwen3-8B",
+			})
+			if replayRes.Code != http.StatusOK || !strings.Contains(replayRes.Body.String(), tc.wantTTFT) {
+				t.Fatalf("expected 200 with %s, got %d: %s", tc.wantTTFT, replayRes.Code, replayRes.Body.String())
+			}
+
+			runs, err := st.ListEstimateRuns(context.Background())
+			if err != nil || len(runs) != 1 || runs[0].Status != "succeeded" {
+				t.Fatalf("expected 1 persisted succeeded run, got runs=%+v err=%v", runs, err)
+			}
+		})
 	}
 }
