@@ -52,6 +52,10 @@ func NewRouter(
 	protected.HandleFunc("POST /api/v1/deployments/preview", deployments.Preview)
 	protected.HandleFunc("POST /api/v1/deployments/plan", deployments.Plan)
 	protected.HandleFunc("GET /api/v1/deployments/{id}/status", deployments.Status)
+	protected.HandleFunc("GET /api/v1/deployments/{id}/runtime-config", deployments.GetRuntimeConfig)
+	protected.HandleFunc("PATCH /api/v1/deployments/{id}/runtime-config", deployments.PatchRuntimeConfig)
+	protected.HandleFunc("GET /api/v1/deployments/{id}/diagnose", deployments.Diagnose)
+	protected.HandleFunc("GET /api/v1/deployments/{id}/logs", deployments.Logs)
 	protected.HandleFunc("DELETE /api/v1/deployments/{id}", deployments.Delete)
 
 	protected.HandleFunc("GET /api/v1/storage/volumes", storageHandler.ListVolumes)
@@ -99,7 +103,7 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

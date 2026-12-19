@@ -247,6 +247,142 @@ export interface TelemetryOverview {
   stackComponents: Array<{ name: string; status: string; source: string }>;
 }
 
+export interface ComponentRuntimeConfig {
+  name: string;
+  type: string;
+  replicas: number;
+  engineArgs: string[];
+  maxModelLen?: number;
+  gpuMemoryUtilization?: number;
+  env: Record<string, string>;
+  protectedEnvKeys: string[];
+}
+
+export interface RuntimeConfigResponse {
+  deploymentId: string;
+  name: string;
+  namespace: string;
+  engine: string;
+  preset: string;
+  source: 'live' | 'stored' | string;
+  components: Record<string, ComponentRuntimeConfig>;
+  routerEnv: Record<string, string>;
+  protectedEnvKeys: string[];
+  manifest: string;
+  warnings?: string[];
+}
+
+export interface ComponentRuntimePatch {
+  replicas?: number;
+  engineArgs?: string[];
+  env?: Record<string, string>;
+  unsetEnv?: string[];
+  maxModelLen?: number;
+  gpuMemoryUtilization?: number;
+}
+
+export interface RuntimeConfigPatchRequest {
+  dryRun: boolean;
+  components?: Record<string, ComponentRuntimePatch>;
+  routerEnv?: Record<string, string>;
+}
+
+export interface RuntimeConfigPatchResponse {
+  dryRun: boolean;
+  applied: boolean;
+  changed: boolean;
+  diff: string;
+  changedFields: string[];
+  beforeManifest?: string;
+  afterManifest?: string;
+  manifest?: string;
+  protectedEnvKeys: string[];
+  warnings?: string[];
+}
+
+export interface ContainerDiagnostic {
+  name: string;
+  ready: boolean;
+  state: 'running' | 'waiting' | 'terminated' | string;
+  reason?: string;
+  message?: string;
+  exitCode?: number;
+  restartCount: number;
+}
+
+export interface PodCondition {
+  type: string;
+  status: string;
+  reason?: string;
+  message?: string;
+}
+
+export interface PodDiagnostic {
+  name: string;
+  namespace: string;
+  role: string;
+  phase: string;
+  ready: boolean;
+  restartCount: number;
+  nodeName?: string;
+  containers: ContainerDiagnostic[];
+  conditions: PodCondition[];
+  createdAt: string;
+}
+
+export interface ClusterEvent {
+  type: string;
+  reason: string;
+  message: string;
+  involvedKind: string;
+  involvedName: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+}
+
+export interface DiagnosticHighlight {
+  category: 'scheduling' | 'volume_mount' | 'resource_claim' | 'crash_backoff' | 'image_pull' | 'warning' | string;
+  severity: 'error' | 'warning' | string;
+  source: string;
+  reason: string;
+  subject: string;
+  message: string;
+  count: number;
+  untrustedText: boolean;
+}
+
+export interface DeploymentDiagnoseResponse {
+  deploymentId: string;
+  name: string;
+  namespace: string;
+  status: {
+    name: string;
+    namespace: string;
+    phase: string;
+    ready: boolean;
+    message: string;
+  };
+  healthyPods: number;
+  totalPods: number;
+  warningEvents: number;
+  pods: PodDiagnostic[];
+  events: ClusterEvent[];
+  highlights: DiagnosticHighlight[];
+  warnings?: string[];
+  untrustedText: boolean;
+  truncated: boolean;
+}
+
+export interface PodLogResponse {
+  podName: string;
+  container: string;
+  content: string;
+  bytes: number;
+  truncated: boolean;
+  untrustedText: boolean;
+}
+
 const TOKEN_KEY = 'gpuvortex_admin_token';
 
 export function getToken(): string | null {
@@ -332,6 +468,27 @@ export const api = {
     >('/api/v1/deployments', { method: 'POST', body: JSON.stringify(payload) }),
   deleteDeployment: (id: string) =>
     request<{ deleted: string }>(`/api/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getDeploymentRuntimeConfig: (id: string) =>
+    request<RuntimeConfigResponse>(`/api/v1/deployments/${encodeURIComponent(id)}/runtime-config`),
+  patchDeploymentRuntimeConfig: (id: string, payload: RuntimeConfigPatchRequest) =>
+    request<RuntimeConfigPatchResponse>(`/api/v1/deployments/${encodeURIComponent(id)}/runtime-config`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  diagnoseDeployment: (id: string) =>
+    request<DeploymentDiagnoseResponse>(`/api/v1/deployments/${encodeURIComponent(id)}/diagnose`),
+  getDeploymentLogs: (
+    id: string,
+    params: { pod?: string; container?: string; tailLines?: number; limitBytes?: number } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (params.pod) query.set('pod', params.pod);
+    if (params.container) query.set('container', params.container);
+    if (params.tailLines) query.set('tailLines', String(params.tailLines));
+    if (params.limitBytes) query.set('limitBytes', String(params.limitBytes));
+    const qs = query.toString();
+    return request<PodLogResponse>(`/api/v1/deployments/${encodeURIComponent(id)}/logs${qs ? `?${qs}` : ''}`);
+  },
   listVolumes: () => request<{ items: VolumeRecord[] }>('/api/v1/storage/volumes'),
   createVolume: (payload: {
     clusterId: string;

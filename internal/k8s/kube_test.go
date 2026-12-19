@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -716,6 +720,309 @@ func TestStubClientParity(t *testing.T) {
 	})
 	if err != nil || tooBig.FitsNow == nil || *tooBig.FitsNow {
 		t.Fatalf("expected stub preflight reject for 3xTP=4, got %+v err=%v", tooBig, err)
+	}
+
+	// PatchDynamoDeployment, GetDynamoDeployment, ListPods, ListEvents, and GetPodLogs parity.
+	ns := "gpuvortex-run-stub-ops"
+	initial := `{
+		"apiVersion": "nvidia.com/v1beta1",
+		"kind": "DynamoGraphDeployment",
+		"metadata": {"name": "dynamo", "namespace": "` + ns + `"},
+		"spec": {
+			"backendFramework": "vllm",
+			"components": [
+				{"name": "Frontend", "type": "frontend", "replicas": 1},
+				{"name": "prefill", "type": "prefill", "replicas": 1},
+				{"name": "decode", "type": "decode", "replicas": 2}
+			]
+		}
+	}`
+	if err := stub.ApplyManifest(ctx, ClusterTarget{}, ns, initial); err != nil {
+		t.Fatalf("stub ApplyManifest: %v", err)
+	}
+	patched, err := stub.PatchDynamoDeployment(ctx, "", ns, "dynamo", []byte(initial))
+	if err != nil || !strings.Contains(patched, `"type": "decode"`) {
+		t.Fatalf("stub PatchDynamoDeployment: %v\n%s", err, patched)
+	}
+	st, err := stub.GetDynamoDeployment(ctx, ClusterTarget{}, ns, "dynamo")
+	if err != nil || st.Manifest == "" || !strings.Contains(st.Manifest, `"replicas": 2`) {
+		t.Fatalf("stub GetDynamoDeployment manifest missing: err=%v st=%+v", err, st)
+	}
+	pods, err := stub.ListPods(ctx, "", ns)
+	if err != nil || len(pods) != 3 {
+		t.Fatalf("expected 3 disaggregated stub pods, got %d err=%v", len(pods), err)
+	}
+	events, err := stub.ListEvents(ctx, "", ns)
+	if err != nil || len(events) < 2 {
+		t.Fatalf("expected stub events, got %+v err=%v", events, err)
+	}
+	foundWarning := false
+	for _, ev := range events {
+		if ev.Type == "Warning" {
+			foundWarning = true
+			if strings.Contains(ev.Message, "stubpass") || !strings.Contains(ev.Message, "[REDACTED]") {
+				t.Fatalf("expected stub warning event message redacted, got %q", ev.Message)
+			}
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("expected Warning event in stub events: %+v", events)
+	}
+	logs, err := stub.GetPodLogs(ctx, "", ns, "dynamo-decode-0", "main", 200, 999999)
+	if err != nil {
+		t.Fatalf("stub GetPodLogs: %v", err)
+	}
+	if !logs.UntrustedText || logs.Bytes > int(MaxPodLogBytes) || !strings.Contains(logs.Content, "[REDACTED_HF_TOKEN]") || !strings.Contains(logs.Content, "Bearer [REDACTED]") || strings.Contains(logs.Content, "hf_stubexample") {
+		t.Fatalf("unexpected stub logs: %+v", logs)
+	}
+	tailLogs, err := stub.GetPodLogs(ctx, "", ns, "dynamo-decode-0", "main", 2, 1024)
+	if err != nil {
+		t.Fatalf("stub GetPodLogs tail=2: %v", err)
+	}
+	if gotLines := len(strings.Split(strings.TrimSuffix(tailLogs.Content, "\n"), "\n")); gotLines != 2 {
+		t.Fatalf("expected 2 tailed lines, got %d: %q", gotLines, tailLogs.Content)
+	}
+}
+
+func TestKubeClientPatchDynamoDeployment(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-patch"
+	client, _, dyn := newFakeKubeClient()
+
+	initial := `{
+		"apiVersion": "nvidia.com/v1beta1",
+		"kind": "DynamoGraphDeployment",
+		"metadata": {"name": "dynamo", "namespace": "` + ns + `"},
+		"spec": {
+			"backendFramework": "vllm",
+			"components": [{"name": "worker", "type": "worker", "replicas": 1}]
+		}
+	}`
+	if err := client.ApplyManifest(ctx, ClusterTarget{ID: "cls-1"}, ns, initial); err != nil {
+		t.Fatalf("ApplyManifest: %v", err)
+	}
+
+	updated := `{
+		"apiVersion": "nvidia.com/v1beta1",
+		"kind": "DynamoGraphDeployment",
+		"metadata": {"name": "dynamo", "namespace": "` + ns + `"},
+		"spec": {
+			"backendFramework": "vllm",
+			"components": [{"name": "worker", "type": "worker", "replicas": 3}]
+		}
+	}`
+	got, err := client.PatchDynamoDeployment(ctx, "", ns, "dynamo", []byte(updated))
+	if err != nil {
+		t.Fatalf("PatchDynamoDeployment: %v", err)
+	}
+	if !strings.Contains(got, `"replicas": 3`) {
+		t.Fatalf("expected patched manifest to contain replicas=3, got:\n%s", got)
+	}
+
+	// Protected namespace rejected.
+	if _, err := client.PatchDynamoDeployment(ctx, "", "kube-system", "dynamo", []byte(updated)); err == nil {
+		t.Fatal("expected PatchDynamoDeployment to reject kube-system")
+	}
+
+	// 403 Forbidden mapped to ErrForbidden.
+	dyn.PrependReactor("patch", "dynamographdeployments", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "dynamographdeployments"}, "dynamo", errors.New("denied"))
+	})
+	if _, err := client.PatchDynamoDeployment(ctx, "", ns, "dynamo", []byte(updated)); !IsForbiddenError(err) {
+		t.Fatalf("expected ErrForbidden on patch 403, got %v", err)
+	}
+}
+
+func TestKubeClientListPodsAndEvents(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-diag"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	client, typed, _ := newFakeKubeClient(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "dynamo-decode-0",
+				Namespace:         ns,
+				CreationTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+				Labels:            map[string]string{"nvidia.com/dynamo-component-type": "decode"},
+			},
+			Spec: corev1.PodSpec{NodeName: "gpu-node-0"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionFalse, Reason: "ContainersNotReady", Message: "token=secret123"},
+				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:         "main",
+						Ready:        false,
+						RestartCount: 3,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "CrashLoopBackOff",
+								Message: "back-off Bearer secret-bearer-value",
+							},
+						},
+						LastTerminationState: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{
+								Reason:   "OOMKilled",
+								ExitCode: 137,
+							},
+						},
+					},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "dynamo-prefill-pending",
+				Namespace:         ns,
+				CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "0/2 nodes available: insufficient nvidia.com/gpu"},
+				},
+			},
+		},
+		&corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Name: "ev-normal", Namespace: ns},
+			Type:           "Normal",
+			Reason:         "Scheduled",
+			Message:        "Successfully assigned",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-decode-0"},
+			Count:          1,
+			FirstTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+			LastTimestamp:  metav1.NewTime(now.Add(-5 * time.Minute)),
+		},
+		&corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Name: "ev-warn", Namespace: ns},
+			Type:           "Warning",
+			Reason:         "FailedMount",
+			Message:        "MountVolume failed pulling https://user:pass123@storage.internal/weights hf_secretvalue12345",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-decode-0"},
+			Count:          4,
+			FirstTimestamp: metav1.NewTime(now.Add(-3 * time.Minute)),
+			LastTimestamp:  metav1.NewTime(now.Add(-1 * time.Minute)),
+		},
+	)
+
+	pods, err := client.ListPods(ctx, "", ns)
+	if err != nil {
+		t.Fatalf("ListPods: %v", err)
+	}
+	if len(pods) != 2 {
+		t.Fatalf("expected 2 pods, got %d", len(pods))
+	}
+	decodePod := pods[0]
+	if decodePod.Role != "decode" || decodePod.Ready || decodePod.RestartCount != 3 || decodePod.Containers[0].Reason != "CrashLoopBackOff" {
+		t.Fatalf("unexpected decode pod diagnostic: %+v", decodePod)
+	}
+	if !strings.Contains(decodePod.Containers[0].Message, "OOMKilled") || strings.Contains(decodePod.Containers[0].Message, "secret-bearer-value") {
+		t.Fatalf("expected OOMKilled preserved and Bearer redacted in container message: %q", decodePod.Containers[0].Message)
+	}
+	if strings.Contains(decodePod.Conditions[0].Message, "secret123") || !strings.Contains(decodePod.Conditions[0].Message, "[REDACTED]") {
+		t.Fatalf("expected pod condition message redacted: %q", decodePod.Conditions[0].Message)
+	}
+	if pods[1].Role != "prefill" || pods[1].Phase != "Pending" {
+		t.Fatalf("expected inferred prefill role on pending pod, got %+v", pods[1])
+	}
+
+	events, err := client.ListEvents(ctx, "", ns)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(events) != 2 || events[0].Reason != "FailedMount" || events[0].Count != 4 {
+		t.Fatalf("expected FailedMount sorted newest first, got %+v", events)
+	}
+	if strings.Contains(events[0].Message, "pass123") || strings.Contains(events[0].Message, "hf_secretvalue12345") || !strings.Contains(events[0].Message, "[REDACTED_HF_TOKEN]") {
+		t.Fatalf("expected event message redacted, got %q", events[0].Message)
+	}
+
+	// 403 Forbidden propagation.
+	typed.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+	})
+	typed.PrependReactor("list", "events", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("denied"))
+	})
+	if _, err := client.ListPods(ctx, "", ns); !IsForbiddenError(err) {
+		t.Fatalf("expected ErrForbidden from ListPods, got %v", err)
+	}
+	if _, err := client.ListEvents(ctx, "", ns); !IsForbiddenError(err) {
+		t.Fatalf("expected ErrForbidden from ListEvents, got %v", err)
+	}
+}
+
+func TestKubeClientGetPodLogsStreamingCapAndErrors(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-logs"
+	var gotQuery string
+	var mode string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		switch mode {
+		case "forbidden":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"pods \"dynamo-worker-0\" is forbidden","reason":"Forbidden","code":403}`))
+		case "oversized":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("x", 70000)))
+		default:
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("line1 HF_TOKEN=hf_realtesttoken12345\nline2 Authorization: Bearer supersecret99\nline3 https://u:p@registry.local/m api_key=abc123\n"))
+		}
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("NewForConfig: %v", err)
+	}
+	client := NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (ClientBundle, error) {
+		return ClientBundle{Typed: cs}, nil
+	})
+
+	// 1. Redaction and query param forwarding/clamping.
+	mode = "normal"
+	res, err := client.GetPodLogs(ctx, "", ns, "dynamo-worker-0", "main", 5000, 999999)
+	if err != nil {
+		t.Fatalf("GetPodLogs normal: %v", err)
+	}
+	if !strings.Contains(gotQuery, "container=main") || !strings.Contains(gotQuery, "tailLines=2000") || !strings.Contains(gotQuery, "limitBytes=65536") {
+		t.Fatalf("unexpected clamped log query params: %s", gotQuery)
+	}
+	if !res.UntrustedText || res.Truncated {
+		t.Fatalf("unexpected metadata: %+v", res)
+	}
+	for _, secret := range []string{"hf_realtesttoken12345", "supersecret99", "u:p@", "abc123"} {
+		if strings.Contains(res.Content, secret) {
+			t.Fatalf("GetPodLogs leaked %q in %q", secret, res.Content)
+		}
+	}
+	if !strings.Contains(res.Content, "[REDACTED_HF_TOKEN]") || !strings.Contains(res.Content, "Bearer [REDACTED]") {
+		t.Fatalf("expected redaction markers in log output: %q", res.Content)
+	}
+
+	// 2. Hard 64 KiB cap sets Truncated=true.
+	mode = "oversized"
+	big, err := client.GetPodLogs(ctx, "", ns, "dynamo-worker-0", "main", 200, 65536)
+	if err != nil {
+		t.Fatalf("GetPodLogs oversized: %v", err)
+	}
+	if big.Bytes != int(MaxPodLogBytes) || !big.Truncated || !big.UntrustedText {
+		t.Fatalf("expected truncated 65536-byte response, got bytes=%d truncated=%v untrusted=%v", big.Bytes, big.Truncated, big.UntrustedText)
+	}
+
+	// 3. 403 Forbidden mapped to ErrForbidden.
+	mode = "forbidden"
+	if _, err := client.GetPodLogs(ctx, "", ns, "dynamo-worker-0", "main", 200, 65536); !IsForbiddenError(err) {
+		t.Fatalf("expected ErrForbidden on log 403, got %v", err)
 	}
 }
 
