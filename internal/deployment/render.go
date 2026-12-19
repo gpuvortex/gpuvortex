@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
 )
 
 var nonDNSChars = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -19,11 +21,20 @@ var runtimeImages = map[string]string{
 	EngineTRTLLM: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:0.3.2",
 }
 
-// RenderDynamoGraph validates req and produces a nvidia.com/v1beta1 DynamoGraphDeployment.
-func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (RenderedManifest, error) {
+type normalizedDeployment struct {
+	model            string
+	preset           string
+	engine           string
+	image            string
+	replicas         int
+	tp               int
+	runtimeClassName string
+}
+
+func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployment, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
-		return RenderedManifest{}, fmt.Errorf("model is required")
+		return normalizedDeployment{}, fmt.Errorf("model is required")
 	}
 
 	preset := req.Preset
@@ -31,7 +42,7 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 		preset = PresetAggregated
 	}
 	if preset != PresetAggregated && preset != PresetKVRouter && preset != PresetDisaggregated {
-		return RenderedManifest{}, fmt.Errorf("unsupported preset %q", preset)
+		return normalizedDeployment{}, fmt.Errorf("unsupported preset %q", preset)
 	}
 
 	engine := req.Engine
@@ -40,7 +51,7 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 	}
 	image, ok := runtimeImages[engine]
 	if !ok {
-		return RenderedManifest{}, fmt.Errorf("unsupported engine %q", engine)
+		return normalizedDeployment{}, fmt.Errorf("unsupported engine %q", engine)
 	}
 
 	replicas := req.Replicas
@@ -51,26 +62,52 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 	if tp <= 0 {
 		tp = 1
 	}
+
+	runtimeClass := strings.TrimSpace(req.RuntimeClassName)
+	if strings.EqualFold(runtimeClass, "auto") {
+		runtimeClass = ""
+	}
+
+	return normalizedDeployment{
+		model:            model,
+		preset:           preset,
+		engine:           engine,
+		image:            image,
+		replicas:         replicas,
+		tp:               tp,
+		runtimeClassName: runtimeClass,
+	}, nil
+}
+
+// RenderDynamoGraph validates req and produces a nvidia.com/v1beta1 DynamoGraphDeployment.
+func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (RenderedManifest, error) {
+	norm, err := normalizeDeploymentRequest(req)
+	if err != nil {
+		return RenderedManifest{}, err
+	}
 	if namespacePrefix == "" {
 		namespacePrefix = "gpuvortex-run-"
 	}
 
 	slug := sanitizeDNS(req.Name)
 	if slug == "" {
-		slug = sanitizeDNS(model)
+		slug = sanitizeDNS(norm.model)
 	}
 	namespace := trimDNS(namespacePrefix+slug, 63)
 
+	safeTaints := k8s.FilterSafeStaticTolerations(req.Tolerations)
+	tolerations := buildPodTolerations(safeTaints)
+
 	components := []map[string]any{
-		frontendComponent(preset),
+		frontendComponent(norm.preset, tolerations),
 	}
-	if preset == PresetDisaggregated {
+	if norm.preset == PresetDisaggregated {
 		components = append(components,
-			workerComponent("prefill", "prefill", image, model, 1, tp),
-			workerComponent("decode", "decode", image, model, replicas, tp),
+			workerComponent("prefill", "prefill", norm.image, norm.model, 1, norm.tp, norm.runtimeClassName, tolerations),
+			workerComponent("decode", "decode", norm.image, norm.model, norm.replicas, norm.tp, norm.runtimeClassName, tolerations),
 		)
 	} else {
-		components = append(components, workerComponent("worker", "worker", image, model, replicas, tp))
+		components = append(components, workerComponent("worker", "worker", norm.image, norm.model, norm.replicas, norm.tp, norm.runtimeClassName, tolerations))
 	}
 
 	doc := map[string]any{
@@ -81,12 +118,12 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 			"namespace": namespace,
 			"labels": map[string]string{
 				"app.kubernetes.io/managed-by": "gpuvortex",
-				"gpuvortex.ai/preset":          preset,
-				"gpuvortex.ai/engine":          engine,
+				"gpuvortex.ai/preset":          norm.preset,
+				"gpuvortex.ai/engine":          norm.engine,
 			},
 		},
 		"spec": map[string]any{
-			"backendFramework": engine,
+			"backendFramework": norm.engine,
 			"components":       components,
 		},
 	}
@@ -96,72 +133,112 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 		return RenderedManifest{}, err
 	}
 
-	return RenderedManifest{
-		Namespace:   namespace,
-		EndpointURL: fmt.Sprintf("http://dynamo-frontend.%s.svc.cluster.local:8000", namespace),
-		Manifest:    string(raw) + "\n",
-	}, nil
+	out := RenderedManifest{
+		Namespace:            namespace,
+		EndpointURL:          fmt.Sprintf("http://dynamo-frontend.%s.svc.cluster.local:8000", namespace),
+		Manifest:             string(raw) + "\n",
+		ResolvedRuntimeClass: norm.runtimeClassName,
+	}
+	if len(safeTaints) > 0 {
+		out.AutoTolerations = safeTaints
+	}
+	return out, nil
 }
 
-func frontendComponent(preset string) map[string]any {
+func buildPodTolerations(taints []k8s.NodeTaint) []map[string]any {
+	if len(taints) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(taints))
+	for _, t := range taints {
+		if t.Value == "" {
+			out = append(out, map[string]any{
+				"key":      t.Key,
+				"operator": "Exists",
+				"effect":   t.Effect,
+			})
+			continue
+		}
+		out = append(out, map[string]any{
+			"key":      t.Key,
+			"operator": "Equal",
+			"value":    t.Value,
+			"effect":   t.Effect,
+		})
+	}
+	return out
+}
+
+func frontendComponent(preset string, tolerations []map[string]any) map[string]any {
 	env := []map[string]any{}
 	if preset == PresetKVRouter {
 		env = append(env, map[string]any{"name": "DYN_ROUTER_MODE", "value": "kv"})
+	}
+	podSpec := map[string]any{
+		"containers": []map[string]any{
+			{
+				"name":  "main",
+				"image": "nvcr.io/nvidia/ai-dynamo/dynamo-frontend:0.3.2",
+				"env":   env,
+				"ports": []map[string]any{{"name": "http", "containerPort": 8000}},
+			},
+		},
+	}
+	if len(tolerations) > 0 {
+		podSpec["tolerations"] = tolerations
 	}
 	return map[string]any{
 		"name":     "Frontend",
 		"type":     "frontend",
 		"replicas": 1,
 		"podTemplate": map[string]any{
-			"spec": map[string]any{
-				"containers": []map[string]any{
+			"spec": podSpec,
+		},
+	}
+}
+
+func workerComponent(name, compType, image, model string, replicas, tp int, runtimeClassName string, tolerations []map[string]any) map[string]any {
+	podSpec := map[string]any{
+		"containers": []map[string]any{
+			{
+				"name":  "main",
+				"image": image,
+				"args": []string{
+					"--model", model,
+					"--tensor-parallel-size", strconv.Itoa(tp),
+				},
+				"env": []map[string]any{
 					{
-						"name":  "main",
-						"image": "nvcr.io/nvidia/ai-dynamo/dynamo-frontend:0.3.2",
-						"env":   env,
-						"ports": []map[string]any{{"name": "http", "containerPort": 8000}},
+						"name": "HF_TOKEN",
+						"valueFrom": map[string]any{
+							"secretKeyRef": map[string]any{
+								"name":     "gpuvortex-hf-token",
+								"key":      "HF_TOKEN",
+								"optional": true,
+							},
+						},
+					},
+				},
+				"resources": map[string]any{
+					"limits": map[string]string{
+						"nvidia.com/gpu": strconv.Itoa(tp),
 					},
 				},
 			},
 		},
 	}
-}
-
-func workerComponent(name, compType, image, model string, replicas, tp int) map[string]any {
+	if runtimeClassName != "" {
+		podSpec["runtimeClassName"] = runtimeClassName
+	}
+	if len(tolerations) > 0 {
+		podSpec["tolerations"] = tolerations
+	}
 	return map[string]any{
 		"name":     name,
 		"type":     compType,
 		"replicas": replicas,
 		"podTemplate": map[string]any{
-			"spec": map[string]any{
-				"containers": []map[string]any{
-					{
-						"name":  "main",
-						"image": image,
-						"args": []string{
-							"--model", model,
-							"--tensor-parallel-size", strconv.Itoa(tp),
-						},
-						"env": []map[string]any{
-							{
-								"name": "HF_TOKEN",
-								"valueFrom": map[string]any{
-									"secretKeyRef": map[string]any{
-										"name":     "gpuvortex-hf-token",
-										"key":      "HF_TOKEN",
-										"optional": true,
-									},
-								},
-							},
-						},
-						"resources": map[string]any{
-							"limits": map[string]string{
-								"nvidia.com/gpu": strconv.Itoa(tp),
-							},
-						},
-					},
-				},
-			},
+			"spec": podSpec,
 		},
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	_ "modernc.org/sqlite"
 )
 
@@ -22,9 +21,16 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+type columnAddition struct {
+	table  string
+	column string
+	stmt   string
+}
+
 type migration struct {
 	version int
 	stmts   []string
+	columns []columnAddition
 }
 
 var sqliteMigrations = []migration{
@@ -79,6 +85,26 @@ var sqliteMigrations = []migration{
 				created_at TEXT NOT NULL
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_model_cache_cluster ON model_cache(cluster_id);`,
+		},
+	},
+	{
+		version: 2,
+		columns: []columnAddition{
+			{
+				table:  "clusters",
+				column: "node_summary_json",
+				stmt:   `ALTER TABLE clusters ADD COLUMN node_summary_json TEXT NOT NULL DEFAULT '{}';`,
+			},
+			{
+				table:  "clusters",
+				column: "inventory_level",
+				stmt:   `ALTER TABLE clusters ADD COLUMN inventory_level TEXT NOT NULL DEFAULT 'verified';`,
+			},
+			{
+				table:  "clusters",
+				column: "warnings_json",
+				stmt:   `ALTER TABLE clusters ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]';`,
+			},
 		},
 	},
 }
@@ -163,6 +189,20 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 				return fmt.Errorf("execute migration %d: %w", m.version, err)
 			}
 		}
+		for _, col := range m.columns {
+			present, err := columnExists(ctx, tx, col.table, col.column)
+			if err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("check column %s.%s in migration %d: %w", col.table, col.column, m.version, err)
+			}
+			if present {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, col.stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("add column %s.%s in migration %d: %w", col.table, col.column, m.version, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			m.version, time.Now().UTC().Format(time.RFC3339Nano),
@@ -191,7 +231,7 @@ func (s *SQLiteStore) SchemaVersion(ctx context.Context) (int, error) {
 
 func (s *SQLiteStore) ListClusters(ctx context.Context) ([]ClusterRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at
+		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, node_summary_json, inventory_level, warnings_json, created_at
 		FROM clusters
 		ORDER BY created_at DESC
 	`)
@@ -213,7 +253,7 @@ func (s *SQLiteStore) ListClusters(ctx context.Context) ([]ClusterRecord, error)
 
 func (s *SQLiteStore) GetCluster(ctx context.Context, id string) (ClusterRecord, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at
+		SELECT id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, node_summary_json, inventory_level, warnings_json, created_at
 		FROM clusters
 		WHERE id = ?
 	`, id)
@@ -228,17 +268,22 @@ func (s *SQLiteStore) GetCluster(ctx context.Context, id string) (ClusterRecord,
 }
 
 func (s *SQLiteStore) SaveCluster(ctx context.Context, c ClusterRecord) error {
-	gpus := c.GPUs
-	if gpus == nil {
-		gpus = []k8s.GPUGroup{}
-	}
-	gpusJSON, err := json.Marshal(gpus)
+	normalized := cloneCluster(c)
+	gpusJSON, err := json.Marshal(normalized.GPUs)
 	if err != nil {
 		return fmt.Errorf("marshal gpus: %w", err)
 	}
+	summaryJSON, err := json.Marshal(normalized.NodeSummary)
+	if err != nil {
+		return fmt.Errorf("marshal node_summary: %w", err)
+	}
+	warningsJSON, err := json.Marshal(normalized.Warnings)
+	if err != nil {
+		return fmt.Errorf("marshal warnings: %w", err)
+	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO clusters (id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO clusters (id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, node_summary_json, inventory_level, warnings_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description,
@@ -247,17 +292,23 @@ func (s *SQLiteStore) SaveCluster(ctx context.Context, c ClusterRecord) error {
 			ready = excluded.ready,
 			k8s_version = excluded.k8s_version,
 			gpus_json = excluded.gpus_json,
+			node_summary_json = excluded.node_summary_json,
+			inventory_level = excluded.inventory_level,
+			warnings_json = excluded.warnings_json,
 			created_at = excluded.created_at
 	`,
-		c.ID,
-		c.Name,
-		c.Description,
-		boolToInt(c.KubeconfigSet),
-		c.Kubeconfig,
-		boolToInt(c.Ready),
-		c.K8sVersion,
+		normalized.ID,
+		normalized.Name,
+		normalized.Description,
+		boolToInt(normalized.KubeconfigSet),
+		normalized.Kubeconfig,
+		boolToInt(normalized.Ready),
+		normalized.K8sVersion,
 		string(gpusJSON),
-		c.CreatedAt.UTC().Format(time.RFC3339Nano),
+		string(summaryJSON),
+		normalized.InventoryLevel,
+		string(warningsJSON),
+		normalized.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
@@ -496,7 +547,7 @@ type rowScanner interface {
 func scanCluster(row rowScanner) (ClusterRecord, error) {
 	var c ClusterRecord
 	var kubeconfigSetInt, readyInt int
-	var gpusJSON, createdRaw string
+	var gpusJSON, summaryJSON, warningsJSON, createdRaw string
 	if err := row.Scan(
 		&c.ID,
 		&c.Name,
@@ -506,6 +557,9 @@ func scanCluster(row rowScanner) (ClusterRecord, error) {
 		&readyInt,
 		&c.K8sVersion,
 		&gpusJSON,
+		&summaryJSON,
+		&c.InventoryLevel,
+		&warningsJSON,
 		&createdRaw,
 	); err != nil {
 		return ClusterRecord{}, err
@@ -515,15 +569,44 @@ func scanCluster(row rowScanner) (ClusterRecord, error) {
 	if err := json.Unmarshal([]byte(gpusJSON), &c.GPUs); err != nil {
 		return ClusterRecord{}, fmt.Errorf("unmarshal gpus_json: %w", err)
 	}
-	if c.GPUs == nil {
-		c.GPUs = []k8s.GPUGroup{}
+	if summaryJSON != "" {
+		if err := json.Unmarshal([]byte(summaryJSON), &c.NodeSummary); err != nil {
+			return ClusterRecord{}, fmt.Errorf("unmarshal node_summary_json: %w", err)
+		}
+	}
+	if warningsJSON != "" {
+		if err := json.Unmarshal([]byte(warningsJSON), &c.Warnings); err != nil {
+			return ClusterRecord{}, fmt.Errorf("unmarshal warnings_json: %w", err)
+		}
 	}
 	t, err := time.Parse(time.RFC3339Nano, createdRaw)
 	if err != nil {
 		return ClusterRecord{}, fmt.Errorf("parse cluster created_at: %w", err)
 	}
 	c.CreatedAt = t
-	return c, nil
+	return cloneCluster(c), nil
+}
+
+func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func scanDeployment(row rowScanner) (DeploymentRecord, error) {

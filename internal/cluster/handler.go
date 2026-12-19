@@ -4,8 +4,10 @@
 package cluster
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -54,21 +56,50 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	id := newID("cls")
 	target := k8s.ClusterTarget{ID: id, Kubeconfig: req.Kubeconfig}
+	inventoryLevel := k8s.InventoryVerified
+	warnings := make([]string, 0)
+
 	gpus, err := h.k8s.DiscoverGPUs(r.Context(), target)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "gpu_discovery_failed", err.Error())
-		return
+		if k8s.IsForbiddenError(err) {
+			inventoryLevel = k8s.InventoryUnverified
+			gpus = []k8s.GPUGroup{}
+			warnings = append(warnings, "GPU node discovery restricted by Kubernetes RBAC (403 Forbidden)")
+		} else {
+			httpx.WriteError(w, http.StatusBadGateway, "gpu_discovery_failed", err.Error())
+			return
+		}
 	}
+
+	_, summary, err := h.k8s.InspectNodes(r.Context(), req.Kubeconfig)
+	if err != nil {
+		if k8s.IsForbiddenError(err) {
+			inventoryLevel = k8s.InventoryUnverified
+			warnings = append(warnings, "node health and taint discovery restricted by Kubernetes RBAC (403 Forbidden)")
+			summary = h.unverifiedNodeSummary(r.Context(), req.Kubeconfig, warnings)
+		} else {
+			httpx.WriteError(w, http.StatusBadGateway, "node_inspection_failed", err.Error())
+			return
+		}
+	} else {
+		warnings = append(warnings, summary.Warnings...)
+	}
+	warnings = dedupeStrings(warnings)
+	summary.Warnings = dedupeStrings(summary.Warnings)
+
 	record := store.ClusterRecord{
-		ID:            id,
-		Name:          name,
-		Description:   strings.TrimSpace(req.Description),
-		KubeconfigSet: strings.TrimSpace(req.Kubeconfig) != "",
-		Kubeconfig:    req.Kubeconfig,
-		Ready:         health.Healthy,
-		K8sVersion:    health.Version,
-		GPUs:          gpus,
-		CreatedAt:     time.Now().UTC(),
+		ID:             id,
+		Name:           name,
+		Description:    strings.TrimSpace(req.Description),
+		KubeconfigSet:  strings.TrimSpace(req.Kubeconfig) != "",
+		Kubeconfig:     req.Kubeconfig,
+		Ready:          health.Healthy,
+		K8sVersion:     health.Version,
+		InventoryLevel: inventoryLevel,
+		GPUs:           gpus,
+		NodeSummary:    summary,
+		Warnings:       warnings,
+		CreatedAt:      time.Now().UTC(),
 	}
 	if err := h.store.SaveCluster(r.Context(), record); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
@@ -125,6 +156,111 @@ func (h *Handler) DynamoStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) Nodes(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cls, ok, err := h.store.GetCluster(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
+		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
+		return
+	}
+	nodes, summary, err := h.k8s.InspectNodes(r.Context(), cls.Kubeconfig)
+	if err != nil {
+		if k8s.IsForbiddenError(err) {
+			warnings := []string{"node health and taint discovery restricted by Kubernetes RBAC (403 Forbidden)"}
+			summary = h.unverifiedNodeSummary(r.Context(), cls.Kubeconfig, warnings)
+			httpx.WriteJSON(w, http.StatusOK, ClusterNodesResponse{
+				ClusterID:      cls.ID,
+				InventoryLevel: k8s.InventoryUnverified,
+				Summary:        summary,
+				Nodes:          []k8s.NodeInfo{},
+				Warnings:       summary.Warnings,
+			})
+			return
+		}
+		httpx.WriteError(w, http.StatusBadGateway, "node_inspection_failed", err.Error())
+		return
+	}
+	if nodes == nil {
+		nodes = []k8s.NodeInfo{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, ClusterNodesResponse{
+		ClusterID:      cls.ID,
+		InventoryLevel: k8s.InventoryVerified,
+		Summary:        summary,
+		Nodes:          nodes,
+		Warnings:       summary.Warnings,
+	})
+}
+
+func (h *Handler) PlacementProbe(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cls, ok, err := h.store.GetCluster(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
+		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
+		return
+	}
+	var req k8s.PlacementPreflightRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	result, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, req)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, "placement_probe_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) unverifiedNodeSummary(ctx context.Context, kubeconfig string, baseWarnings []string) k8s.ClusterNodeSummary {
+	warnings := append([]string{}, baseWarnings...)
+	rcStatus := k8s.InventoryVerified
+	rcs, err := h.k8s.ListRuntimeClasses(ctx, kubeconfig)
+	if err != nil {
+		rcs = []string{}
+		rcStatus = k8s.InventoryUnverified
+		if k8s.IsForbiddenError(err) {
+			warnings = append(warnings, "RuntimeClass discovery restricted by Kubernetes RBAC (403 Forbidden)")
+		} else {
+			warnings = append(warnings, fmt.Sprintf("RuntimeClass discovery unavailable: %v", err))
+		}
+	}
+	sort.Strings(rcs)
+	return k8s.ClusterNodeSummary{
+		CommonStaticTaints: []k8s.NodeTaint{},
+		RuntimeClasses:     rcs,
+		RuntimeClassStatus: rcStatus,
+		Warnings:           dedupeStrings(warnings),
+	}
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func newID(prefix string) string {

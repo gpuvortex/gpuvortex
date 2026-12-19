@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
@@ -18,6 +20,8 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -26,6 +30,7 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newTestHandler() http.Handler {
@@ -299,4 +304,248 @@ func TestKubeModeWithSQLitePersistence(t *testing.T) {
 	if delRes.Code != http.StatusOK {
 		t.Fatalf("delete deployment after restart: %d %s", delRes.Code, delRes.Body.String())
 	}
+}
+
+func TestCluster403DegradationAndDeploymentPreflight(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("preflight-test-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+	loginToken := func(h http.Handler) string {
+		res := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+			"username": "admin",
+			"password": "secret",
+		})
+		var tok struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(res.Body.Bytes(), &tok)
+		return tok.Token
+	}
+
+	// 1. 403 Forbidden on nodes and runtimeclasses degrades cleanly across cluster register, /nodes, /placement-probe, and deployment create.
+	t.Run("403 degradation", func(t *testing.T) {
+		typed := kubefake.NewSimpleClientset()
+		if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+			fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+		}
+		typed.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("denied"))
+		})
+		typed.PrependReactor("list", "runtimeclasses", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "node.k8s.io", Resource: "runtimeclasses"}, "", errors.New("denied"))
+		})
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		})
+		kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+			return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+		})
+		h := NewRouter(cfg, authSvc, store.NewMemoryStore(), kc, nil)
+		tok := loginToken(h)
+
+		clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok, map[string]string{"name": "restricted"})
+		if clsRes.Code != http.StatusCreated {
+			t.Fatalf("expected 201 on 403 cluster registration, got %d: %s", clsRes.Code, clsRes.Body.String())
+		}
+		var cls store.ClusterRecord
+		if err := json.Unmarshal(clsRes.Body.Bytes(), &cls); err != nil {
+			t.Fatalf("unmarshal cluster: %v", err)
+		}
+		if cls.InventoryLevel != k8s.InventoryUnverified || len(cls.Warnings) == 0 {
+			t.Fatalf("expected unverified inventoryLevel with warnings, got %+v", cls)
+		}
+
+		nodesRes := doJSON(t, h, http.MethodGet, "/api/v1/clusters/"+cls.ID+"/nodes", tok, nil)
+		if nodesRes.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /nodes 403 degradation, got %d: %s", nodesRes.Code, nodesRes.Body.String())
+		}
+		if !strings.Contains(nodesRes.Body.String(), `"inventoryLevel":"unverified"`) {
+			t.Fatalf("expected unverified in /nodes response: %s", nodesRes.Body.String())
+		}
+
+		probeRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters/"+cls.ID+"/placement-probe", tok, map[string]any{
+			"replicas":           1,
+			"tensorParallelSize": 1,
+			"requireGpu":         true,
+			"runtimeClassName":   "auto",
+		})
+		if probeRes.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /placement-probe, got %d: %s", probeRes.Code, probeRes.Body.String())
+		}
+		if !strings.Contains(probeRes.Body.String(), `"fitsNow":null`) || !strings.Contains(probeRes.Body.String(), `"resolvedRuntimeClass":"nvidia"`) {
+			t.Fatalf("expected tri-state null fitsNow and nvidia resolution, got %s", probeRes.Body.String())
+		}
+
+		depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok, map[string]any{
+			"name":             "unverified-dep",
+			"clusterId":        cls.ID,
+			"model":            "Qwen/Qwen3-8B",
+			"runtimeClassName": "auto",
+		})
+		if depRes.Code != http.StatusCreated {
+			t.Fatalf("expected 201 proceeding under unverified 403 preflight, got %d: %s", depRes.Code, depRes.Body.String())
+		}
+		if !strings.Contains(depRes.Body.String(), `"warnings"`) {
+			t.Fatalf("expected warnings in deployment response under unverified preflight, got %s", depRes.Body.String())
+		}
+	})
+
+	// 2. 401 Unauthorized on node list still returns 502.
+	t.Run("401 returns 502", func(t *testing.T) {
+		typed := kubefake.NewSimpleClientset()
+		if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+			fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+		}
+		typed.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewUnauthorized("expired token")
+		})
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		})
+		kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+			return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+		})
+		h := NewRouter(cfg, authSvc, store.NewMemoryStore(), kc, nil)
+		tok := loginToken(h)
+
+		clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok, map[string]string{"name": "bad-auth"})
+		if clsRes.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 on 401 Unauthorized, got %d: %s", clsRes.Code, clsRes.Body.String())
+		}
+	})
+
+	// 3. Unhealthy pressured GPU node fails fast with 422 before creating any namespace.
+	t.Run("unhealthy node fails fast 422 without namespace", func(t *testing.T) {
+		typed := kubefake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-bad"},
+				Status: corev1.NodeStatus{
+					Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+					Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+					Conditions: []corev1.NodeCondition{
+						{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+						{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue},
+					},
+				},
+			},
+		)
+		if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+			fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		})
+		kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+			return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+		})
+		h := NewRouter(cfg, authSvc, store.NewMemoryStore(), kc, nil)
+		tok := loginToken(h)
+
+		clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok, map[string]string{"name": "pressured"})
+		var cls store.ClusterRecord
+		_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+		depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok, map[string]any{
+			"name":      "blocked-dep",
+			"clusterId": cls.ID,
+			"model":     "Qwen/Qwen3-8B",
+		})
+		if depRes.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 on pressured node preflight, got %d: %s", depRes.Code, depRes.Body.String())
+		}
+		if !strings.Contains(depRes.Body.String(), "placement_preflight_failed") || !strings.Contains(depRes.Body.String(), "gpu-bad") {
+			t.Fatalf("expected actionable node diagnostics in 422 body, got %s", depRes.Body.String())
+		}
+		nsList, err := typed.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list namespaces: %v", err)
+		}
+		if len(nsList.Items) != 0 {
+			t.Fatalf("expected zero namespaces created on failed preflight, got %+v", nsList.Items)
+		}
+	})
+
+	// 4. Healthy tainted GPU nodes derive safe static tolerations + runtimeClassName when clusterId is supplied.
+	t.Run("safe static tolerations and backward-compatible preview", func(t *testing.T) {
+		typed := kubefake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-good"},
+				Spec: corev1.NodeSpec{
+					Taints: []corev1.Taint{
+						{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule},
+					},
+				},
+				Status: corev1.NodeStatus{
+					Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+					Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+					Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}},
+		)
+		if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+			fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		})
+		kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+			return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+		})
+		h := NewRouter(cfg, authSvc, store.NewMemoryStore(), kc, nil)
+		tok := loginToken(h)
+
+		clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok, map[string]string{"name": "healthy"})
+		var cls store.ClusterRecord
+		_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+		// Preview without clusterId keeps v0.1.0 clean output.
+		legacyPrev := doJSON(t, h, http.MethodPost, "/api/v1/deployments/preview", tok, map[string]any{
+			"name":  "legacy",
+			"model": "Qwen/Qwen3-8B",
+		})
+		if legacyPrev.Code != http.StatusOK {
+			t.Fatalf("legacy preview: %d %s", legacyPrev.Code, legacyPrev.Body.String())
+		}
+		if strings.Contains(legacyPrev.Body.String(), `"preflight"`) || strings.Contains(legacyPrev.Body.String(), `tolerations`) || strings.Contains(legacyPrev.Body.String(), `runtimeClassName`) {
+			t.Fatalf("expected clean legacy preview without preflight/tolerations/runtimeClassName: %s", legacyPrev.Body.String())
+		}
+
+		// Preview with clusterId includes preflight, derived tolerations, and resolved runtimeClassName.
+		clusterPrev := doJSON(t, h, http.MethodPost, "/api/v1/deployments/preview", tok, map[string]any{
+			"name":             "with-cluster",
+			"clusterId":        cls.ID,
+			"model":            "Qwen/Qwen3-8B",
+			"runtimeClassName": "auto",
+		})
+		if clusterPrev.Code != http.StatusOK {
+			t.Fatalf("cluster preview: %d %s", clusterPrev.Code, clusterPrev.Body.String())
+		}
+		body := clusterPrev.Body.String()
+		if !strings.Contains(body, `"preflight"`) || !strings.Contains(body, `nvidia.com/gpu`) || !strings.Contains(body, `"resolvedRuntimeClass":"nvidia"`) {
+			t.Fatalf("expected preflight, tolerations, and resolvedRuntimeClass in cluster preview: %s", body)
+		}
+
+		// Create succeeds and embeds tolerations + runtimeClassName in manifest.
+		depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok, map[string]any{
+			"name":             "with-cluster",
+			"clusterId":        cls.ID,
+			"model":            "Qwen/Qwen3-8B",
+			"runtimeClassName": "auto",
+		})
+		if depRes.Code != http.StatusCreated {
+			t.Fatalf("create deployment: %d %s", depRes.Code, depRes.Body.String())
+		}
+		var dep store.DeploymentRecord
+		_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+		if !strings.Contains(dep.Manifest, `"nvidia.com/gpu"`) || !strings.Contains(dep.Manifest, `"runtimeClassName": "nvidia"`) {
+			t.Fatalf("expected auto tolerations and runtimeClassName in saved manifest:\n%s", dep.Manifest)
+		}
+	})
 }
