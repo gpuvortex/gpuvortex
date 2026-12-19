@@ -3,12 +3,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  Activity,
   AlertCircle,
   ClipboardCheck,
   Database,
   Minus,
   Rocket,
   Scale,
+  SlidersHorizontal,
   Trash2,
   TriangleAlert,
 } from 'lucide-react';
@@ -34,6 +36,8 @@ import {
   StatusBadge,
   TextInput,
 } from '../../ui';
+import { DiagnosticsDrawer } from './DiagnosticsDrawer';
+import { RuntimeConfigDrawer } from './RuntimeConfigDrawer';
 
 const DEFAULT_ROLE: RoleConfig = {
   replicas: 1,
@@ -196,6 +200,8 @@ export function DeploymentsView() {
   const [preview, setPreview] = useState('');
   const [error, setError] = useState('');
   const [deploying, setDeploying] = useState(false);
+  const [runtimeConfigDep, setRuntimeConfigDep] = useState<DeploymentRecord | null>(null);
+  const [diagnosticsDep, setDiagnosticsDep] = useState<DeploymentRecord | null>(null);
   const estimateSeqRef = useRef(0);
 
   const clusterVolumes = useMemo(
@@ -791,21 +797,56 @@ export function DeploymentsView() {
                   </div>
                   <div className="text-xs font-mono text-accent truncate">{dep.endpointUrl}</div>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => handleDelete(dep.id)}
-                  title="Delete deployment"
-                  aria-label={`Delete deployment ${dep.name}`}
-                  className="hover:text-danger hover:bg-danger-bg shrink-0"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setRuntimeConfigDep(dep)}
+                    aria-label={`Runtime Config for ${dep.name}`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Runtime Config</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setDiagnosticsDep(dep)}
+                    aria-label={`Diagnostics & Logs for ${dep.name}`}
+                  >
+                    <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Diagnostics &amp; Logs</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => handleDelete(dep.id)}
+                    title="Delete deployment"
+                    aria-label={`Delete deployment ${dep.name}`}
+                    className="hover:text-danger hover:bg-danger-bg shrink-0"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
               </div>
             ))}
           </div>
         )}
       </Panel>
+
+      {runtimeConfigDep && (
+        <RuntimeConfigDrawer
+          deployment={runtimeConfigDep}
+          onClose={() => setRuntimeConfigDep(null)}
+          onUpdated={refresh}
+        />
+      )}
+
+      {diagnosticsDep && (
+        <DiagnosticsDrawer
+          deployment={diagnosticsDep}
+          onClose={() => setDiagnosticsDep(null)}
+        />
+      )}
     </div>
   );
 }

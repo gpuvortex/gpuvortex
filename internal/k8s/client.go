@@ -5,11 +5,16 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -18,6 +23,13 @@ const (
 	InventoryVerified = "verified"
 	// InventoryUnverified indicates node or resource discovery was restricted by Kubernetes RBAC (403 Forbidden).
 	InventoryUnverified = "unverified"
+
+	// DefaultPodLogTailLines is the default number of log lines fetched per pod log request.
+	DefaultPodLogTailLines int64 = 200
+	// MaxPodLogTailLines caps the number of log lines requested from Kubernetes.
+	MaxPodLogTailLines int64 = 2000
+	// MaxPodLogBytes enforces a hard 64 KiB cap on returned pod log bytes.
+	MaxPodLogBytes int64 = 65536
 )
 
 // ErrForbidden marks Kubernetes API 403 Forbidden errors distinct from 401 Unauthorized and connectivity failures.
@@ -141,6 +153,62 @@ type DynamoDeploymentStatus struct {
 	Phase     string `json:"phase"`
 	Ready     bool   `json:"ready"`
 	Message   string `json:"message"`
+	Manifest  string `json:"-"`
+}
+
+// ContainerDiagnostic captures runtime state and restart metrics for a single pod container.
+type ContainerDiagnostic struct {
+	Name         string `json:"name"`
+	Ready        bool   `json:"ready"`
+	State        string `json:"state"`
+	Reason       string `json:"reason,omitempty"`
+	Message      string `json:"message,omitempty"`
+	ExitCode     int32  `json:"exitCode,omitempty"`
+	RestartCount int32  `json:"restartCount"`
+}
+
+// PodCondition represents a Kubernetes pod status condition with sanitized message text.
+type PodCondition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// PodDiagnostic captures observed health, role, container states, and conditions for one workload pod.
+type PodDiagnostic struct {
+	Name         string                `json:"name"`
+	Namespace    string                `json:"namespace"`
+	Role         string                `json:"role"`
+	Phase        string                `json:"phase"`
+	Ready        bool                  `json:"ready"`
+	RestartCount int32                 `json:"restartCount"`
+	NodeName     string                `json:"nodeName,omitempty"`
+	Containers   []ContainerDiagnostic `json:"containers"`
+	Conditions   []PodCondition        `json:"conditions"`
+	CreatedAt    time.Time             `json:"createdAt"`
+}
+
+// ClusterEvent represents a Kubernetes event with redacted message text.
+type ClusterEvent struct {
+	Type         string    `json:"type"`
+	Reason       string    `json:"reason"`
+	Message      string    `json:"message"`
+	InvolvedKind string    `json:"involvedKind"`
+	InvolvedName string    `json:"involvedName"`
+	Count        int32     `json:"count"`
+	FirstSeen    time.Time `json:"firstSeen"`
+	LastSeen     time.Time `json:"lastSeen"`
+}
+
+// PodLogResponse carries bounded, credential-redacted container logs explicitly flagged as untrusted text.
+type PodLogResponse struct {
+	PodName       string `json:"podName"`
+	Container     string `json:"container"`
+	Content       string `json:"content"`
+	Bytes         int    `json:"bytes"`
+	Truncated     bool   `json:"truncated"`
+	UntrustedText bool   `json:"untrustedText"`
 }
 
 // PVCRequest describes a PersistentVolumeClaim managed in the storage namespace.
@@ -162,8 +230,12 @@ type ClusterClient interface {
 	GetDynamoPlatformStatus(ctx context.Context, target ClusterTarget) (DynamoPlatformStatus, error)
 	ApplyManifest(ctx context.Context, target ClusterTarget, namespace, manifest string) error
 	GetDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (DynamoDeploymentStatus, error)
+	PatchDynamoDeployment(ctx context.Context, kubeconfig, namespace, name string, manifestJSON []byte) (string, error)
 	WatchDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (<-chan DynamoDeploymentStatus, error)
 	DeleteDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) error
+	ListPods(ctx context.Context, kubeconfig, namespace string) ([]PodDiagnostic, error)
+	ListEvents(ctx context.Context, kubeconfig, namespace string) ([]ClusterEvent, error)
+	GetPodLogs(ctx context.Context, kubeconfig, namespace, podName, container string, tailLines, limitBytes int64) (PodLogResponse, error)
 	EnsureNamespace(ctx context.Context, target ClusterTarget, namespace string, labels map[string]string) error
 	DeleteNamespace(ctx context.Context, target ClusterTarget, namespace string) error
 	EnsurePVC(ctx context.Context, target ClusterTarget, req PVCRequest) error
@@ -171,11 +243,16 @@ type ClusterClient interface {
 }
 
 // StubClient provides a deterministic in-memory ClusterClient for local dev and tests.
-type StubClient struct{}
+type StubClient struct {
+	mu        sync.RWMutex
+	manifests map[string]string
+}
 
 // NewStubClient returns a StubClient ready for local development and tests.
 func NewStubClient() *StubClient {
-	return &StubClient{}
+	return &StubClient{
+		manifests: make(map[string]string),
+	}
 }
 
 func (c *StubClient) CheckConnectivity(_ context.Context, kubeconfig string) (ClusterHealth, error) {
@@ -773,7 +850,27 @@ func (c *StubClient) GetDynamoPlatformStatus(_ context.Context, _ ClusterTarget)
 	}, nil
 }
 
-func (c *StubClient) ApplyManifest(_ context.Context, _ ClusterTarget, _, _ string) error {
+func (c *StubClient) ApplyManifest(_ context.Context, _ ClusterTarget, namespace, manifest string) error {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return errors.New("namespace is required")
+	}
+	name := "dynamo"
+	canonical := strings.TrimSpace(manifest)
+	if obj, err := decodeDynamoManifest(manifest); err == nil {
+		if n := strings.TrimSpace(obj.GetName()); n != "" {
+			name = n
+		}
+		obj.SetNamespace(ns)
+		obj.SetName(name)
+		canonical = canonicalManifestJSON(obj)
+	}
+	c.mu.Lock()
+	if c.manifests == nil {
+		c.manifests = make(map[string]string)
+	}
+	c.manifests[ns+"/"+name] = canonical
+	c.mu.Unlock()
 	return nil
 }
 
@@ -781,13 +878,41 @@ func (c *StubClient) GetDynamoDeployment(_ context.Context, _ ClusterTarget, nam
 	if name == "" {
 		name = "dynamo"
 	}
+	c.mu.RLock()
+	manifest := c.manifests[namespace+"/"+name]
+	c.mu.RUnlock()
 	return DynamoDeploymentStatus{
 		Name:      name,
 		Namespace: namespace,
 		Phase:     "ready",
 		Ready:     true,
 		Message:   "DynamoGraphDeployment ready (stub)",
+		Manifest:  manifest,
 	}, nil
+}
+
+func (c *StubClient) PatchDynamoDeployment(_ context.Context, _ string, namespace, name string, manifestJSON []byte) (string, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return "", errors.New("namespace is required")
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "dynamo"
+	}
+	obj, err := decodeDynamoManifest(string(manifestJSON))
+	if err != nil {
+		return "", err
+	}
+	obj.SetNamespace(ns)
+	obj.SetName(name)
+	canonical := canonicalManifestJSON(obj)
+	c.mu.Lock()
+	if c.manifests == nil {
+		c.manifests = make(map[string]string)
+	}
+	c.manifests[ns+"/"+name] = canonical
+	c.mu.Unlock()
+	return canonical, nil
 }
 
 func (c *StubClient) WatchDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (<-chan DynamoDeploymentStatus, error) {
@@ -800,15 +925,192 @@ func (c *StubClient) WatchDynamoDeployment(ctx context.Context, target ClusterTa
 	return ch, nil
 }
 
-func (c *StubClient) DeleteDynamoDeployment(_ context.Context, _ ClusterTarget, _, _ string) error {
+func (c *StubClient) DeleteDynamoDeployment(_ context.Context, _ ClusterTarget, namespace, name string) error {
+	if name == "" {
+		name = "dynamo"
+	}
+	c.mu.Lock()
+	delete(c.manifests, namespace+"/"+name)
+	c.mu.Unlock()
 	return nil
+}
+
+func (c *StubClient) stubManifestForNamespace(namespace string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if m, ok := c.manifests[namespace+"/dynamo"]; ok {
+		return m
+	}
+	prefix := namespace + "/"
+	for k, m := range c.manifests {
+		if strings.HasPrefix(k, prefix) {
+			return m
+		}
+	}
+	return ""
+}
+
+func stubIsDisaggregated(manifest string) bool {
+	if manifest == "" {
+		return false
+	}
+	var doc struct {
+		Spec struct {
+			Components []struct {
+				Type string `json:"type"`
+			} `json:"components"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(manifest), &doc); err != nil {
+		return strings.Contains(manifest, `"prefill"`) && strings.Contains(manifest, `"decode"`)
+	}
+	hasPrefill, hasDecode := false, false
+	for _, comp := range doc.Spec.Components {
+		switch strings.ToLower(strings.TrimSpace(comp.Type)) {
+		case "prefill":
+			hasPrefill = true
+		case "decode":
+			hasDecode = true
+		}
+	}
+	return hasPrefill && hasDecode
+}
+
+func (c *StubClient) ListPods(_ context.Context, _ string, namespace string) ([]PodDiagnostic, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return nil, errors.New("namespace is required")
+	}
+	baseTime := time.Now().UTC().Add(-12 * time.Minute)
+	makeHealthyPod := func(name, role, node string, offset time.Duration) PodDiagnostic {
+		return PodDiagnostic{
+			Name:         name,
+			Namespace:    ns,
+			Role:         role,
+			Phase:        "Running",
+			Ready:        true,
+			RestartCount: 0,
+			NodeName:     node,
+			Containers: []ContainerDiagnostic{
+				{
+					Name:         "main",
+					Ready:        true,
+					State:        "running",
+					RestartCount: 0,
+				},
+			},
+			Conditions: []PodCondition{
+				{Type: "PodScheduled", Status: "True"},
+				{Type: "Ready", Status: "True"},
+			},
+			CreatedAt: baseTime.Add(offset),
+		}
+	}
+
+	if stubIsDisaggregated(c.stubManifestForNamespace(ns)) {
+		return []PodDiagnostic{
+			makeHealthyPod("dynamo-decode-0", "decode", "stub-gpu-node-1", 30*time.Second),
+			makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
+			makeHealthyPod("dynamo-prefill-0", "prefill", "stub-gpu-node-0", 15*time.Second),
+		}, nil
+	}
+	return []PodDiagnostic{
+		makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
+		makeHealthyPod("dynamo-worker-0", "worker", "stub-gpu-node-1", 15*time.Second),
+	}, nil
+}
+
+func (c *StubClient) ListEvents(_ context.Context, _ string, namespace string) ([]ClusterEvent, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return nil, errors.New("namespace is required")
+	}
+	now := time.Now().UTC()
+	targetPod := "dynamo-worker-0"
+	if stubIsDisaggregated(c.stubManifestForNamespace(ns)) {
+		targetPod = "dynamo-decode-0"
+	}
+	return []ClusterEvent{
+		{
+			Type:         "Warning",
+			Reason:       "BackOff",
+			Message:      redact.Sanitize("Back-off restarting container main during initial warmup (cache sync https://svc:stubpass@models.internal/cache)"),
+			InvolvedKind: "Pod",
+			InvolvedName: targetPod,
+			Count:        1,
+			FirstSeen:    now.Add(-4 * time.Minute),
+			LastSeen:     now.Add(-2 * time.Minute),
+		},
+		{
+			Type:         "Normal",
+			Reason:       "Started",
+			Message:      "Started container main",
+			InvolvedKind: "Pod",
+			InvolvedName: targetPod,
+			Count:        1,
+			FirstSeen:    now.Add(-2 * time.Minute),
+			LastSeen:     now.Add(-90 * time.Second),
+		},
+		{
+			Type:         "Normal",
+			Reason:       "Scheduled",
+			Message:      "Successfully assigned " + ns + "/" + targetPod + " to stub-gpu-node-1",
+			InvolvedKind: "Pod",
+			InvolvedName: targetPod,
+			Count:        1,
+			FirstSeen:    now.Add(-12 * time.Minute),
+			LastSeen:     now.Add(-12 * time.Minute),
+		},
+	}, nil
+}
+
+func (c *StubClient) GetPodLogs(_ context.Context, _ string, namespace, podName, container string, tailLines, limitBytes int64) (PodLogResponse, error) {
+	ns := strings.TrimSpace(namespace)
+	pod := strings.TrimSpace(podName)
+	if ns == "" || pod == "" {
+		return PodLogResponse{}, errors.New("namespace and podName are required")
+	}
+	ctr := strings.TrimSpace(container)
+	if ctr == "" {
+		ctr = "main"
+	}
+	tail, limit := normalizeLogLimits(tailLines, limitBytes)
+	rawLines := []string{
+		fmt.Sprintf("2026-12-19T03:00:01Z INFO [%s/%s:%s] initializing NVIDIA Dynamo runtime", ns, pod, ctr),
+		"2026-12-19T03:00:02Z INFO auth check env HF_TOKEN=hf_stubexample1234567890",
+		"2026-12-19T03:00:03Z INFO upstream probe Authorization: Bearer stub-bearer-token-9999",
+		"2026-12-19T03:00:04Z INFO cache sync endpoint https://svc:stubpass@models.internal/cache",
+		"2026-12-19T03:00:05Z INFO model engine warmup completed; KV cache pool ready",
+		"2026-12-19T03:00:06Z INFO serving OpenAI-compatible HTTP endpoint on :8000",
+	}
+	if int64(len(rawLines)) > tail {
+		rawLines = rawLines[len(rawLines)-int(tail):]
+	}
+	sanitized := redact.Sanitize(strings.Join(rawLines, "\n")) + "\n"
+	content, truncated := truncateUTF8(sanitized, int(limit))
+	return PodLogResponse{
+		PodName:       pod,
+		Container:     ctr,
+		Content:       content,
+		Bytes:         len(content),
+		Truncated:     truncated,
+		UntrustedText: true,
+	}, nil
 }
 
 func (c *StubClient) EnsureNamespace(_ context.Context, _ ClusterTarget, _ string, _ map[string]string) error {
 	return nil
 }
 
-func (c *StubClient) DeleteNamespace(_ context.Context, _ ClusterTarget, _ string) error {
+func (c *StubClient) DeleteNamespace(_ context.Context, _ ClusterTarget, namespace string) error {
+	prefix := strings.TrimSpace(namespace) + "/"
+	c.mu.Lock()
+	for k := range c.manifests {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.manifests, k)
+		}
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -818,4 +1120,30 @@ func (c *StubClient) EnsurePVC(_ context.Context, _ ClusterTarget, _ PVCRequest)
 
 func (c *StubClient) DeletePVC(_ context.Context, _ ClusterTarget, _, _ string) error {
 	return nil
+}
+
+func normalizeLogLimits(tailLines, limitBytes int64) (int64, int64) {
+	if tailLines <= 0 {
+		tailLines = DefaultPodLogTailLines
+	} else if tailLines > MaxPodLogTailLines {
+		tailLines = MaxPodLogTailLines
+	}
+	if limitBytes <= 0 || limitBytes > MaxPodLogBytes {
+		limitBytes = MaxPodLogBytes
+	}
+	return tailLines, limitBytes
+}
+
+func truncateUTF8(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
 }

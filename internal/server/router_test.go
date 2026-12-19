@@ -31,7 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -848,5 +850,311 @@ func TestCapacityPlansDuplicateLockAndAutoscalingGate(t *testing.T) {
 	}
 	if raceMatches != 1 {
 		t.Fatalf("expected exactly 1 persisted race-target deployment, got %d", raceMatches)
+	}
+}
+
+func TestRuntimeConfigDiagnoseAndLogsEndpoints(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("phase1-pr13-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+
+	// 1. Auth required on all four new endpoints.
+	unauthHandler := newTestHandler()
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/deployments/dep-x/runtime-config"},
+		{http.MethodPatch, "/api/v1/deployments/dep-x/runtime-config"},
+		{http.MethodGet, "/api/v1/deployments/dep-x/diagnose"},
+		{http.MethodGet, "/api/v1/deployments/dep-x/logs"},
+	} {
+		res := doJSON(t, unauthHandler, ep.method, ep.path, "", nil)
+		if res.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on %s %s, got %d", ep.method, ep.path, res.Code)
+		}
+	}
+
+	// 2. Live runtime-config, dryRun diff, apply patch with HF_TOKEN valueFrom preservation, and 422 guards.
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "h100-0"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	st := store.NewMemoryStore()
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "ops-cluster"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+	depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":      "live-ops",
+		"clusterId": cls.ID,
+		"model":     "Qwen/Qwen3-8B",
+		"preset":    "dynamo-kv-router",
+		"engine":    "vllm",
+		"replicas":  1,
+	})
+	if depRes.Code != http.StatusCreated {
+		t.Fatalf("create deployment: %d %s", depRes.Code, depRes.Body.String())
+	}
+	var dep store.DeploymentRecord
+	_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+
+	// GET runtime-config.
+	rcRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/runtime-config", tok.Token, nil)
+	if rcRes.Code != http.StatusOK {
+		t.Fatalf("GET runtime-config: %d %s", rcRes.Code, rcRes.Body.String())
+	}
+	if !strings.Contains(rcRes.Body.String(), `"protectedEnvKeys":["HF_TOKEN"]`) || !strings.Contains(rcRes.Body.String(), `"DYN_ROUTER_MODE":"kv"`) || !strings.Contains(rcRes.Body.String(), `"source":"live"`) {
+		t.Fatalf("unexpected runtime-config body: %s", rcRes.Body.String())
+	}
+
+	// PATCH dryRun=true returns unified diff without mutating store or K8s CR.
+	dryRes := doJSON(t, h, http.MethodPatch, "/api/v1/deployments/"+dep.ID+"/runtime-config?dryRun=true", tok.Token, map[string]any{
+		"components": map[string]any{
+			"worker": map[string]any{
+				"replicas": 2,
+				"env":      map[string]string{"VLLM_LOGGING_LEVEL": "DEBUG"},
+			},
+		},
+	})
+	if dryRes.Code != http.StatusOK {
+		t.Fatalf("PATCH dryRun: %d %s", dryRes.Code, dryRes.Body.String())
+	}
+	dryBody := dryRes.Body.String()
+	if !strings.Contains(dryBody, `"dryRun":true`) || !strings.Contains(dryBody, `"applied":false`) || !strings.Contains(dryBody, `"changed":true`) || !strings.Contains(dryBody, "@@") {
+		t.Fatalf("unexpected dryRun body: %s", dryBody)
+	}
+	storedAfterDry, _, _ := st.GetDeployment(ctx, dep.ID)
+	if storedAfterDry.Replicas != 1 {
+		t.Fatalf("dryRun must not mutate stored replicas, got %d", storedAfterDry.Replicas)
+	}
+
+	// 422 protected_env_immutable.
+	protOverwrite := doJSON(t, h, http.MethodPatch, "/api/v1/deployments/"+dep.ID+"/runtime-config", tok.Token, map[string]any{
+		"components": map[string]any{
+			"worker": map[string]any{"env": map[string]string{"HF_TOKEN": "plain"}},
+		},
+	})
+	if protOverwrite.Code != http.StatusUnprocessableEntity || !strings.Contains(protOverwrite.Body.String(), "protected_env_immutable") {
+		t.Fatalf("expected 422 protected_env_immutable overwrite, got %d: %s", protOverwrite.Code, protOverwrite.Body.String())
+	}
+	protUnset := doJSON(t, h, http.MethodPatch, "/api/v1/deployments/"+dep.ID+"/runtime-config", tok.Token, map[string]any{
+		"components": map[string]any{
+			"worker": map[string]any{"unsetEnv": []string{"HF_TOKEN"}},
+		},
+	})
+	if protUnset.Code != http.StatusUnprocessableEntity || !strings.Contains(protUnset.Body.String(), "protected_env_immutable") {
+		t.Fatalf("expected 422 protected_env_immutable unset, got %d: %s", protUnset.Code, protUnset.Body.String())
+	}
+
+	// 422 secret_in_runtime_config.
+	for _, secretVal := range []string{"hf_AbCdEf1234567890", "Bearer secret-tok-999", "https://u:p@reg.internal/m"} {
+		secRes := doJSON(t, h, http.MethodPatch, "/api/v1/deployments/"+dep.ID+"/runtime-config", tok.Token, map[string]any{
+			"components": map[string]any{
+				"worker": map[string]any{"env": map[string]string{"CUSTOM_CFG": secretVal}},
+			},
+		})
+		if secRes.Code != http.StatusUnprocessableEntity || !strings.Contains(secRes.Body.String(), "secret_in_runtime_config") {
+			t.Fatalf("expected 422 secret_in_runtime_config for %q, got %d: %s", secretVal, secRes.Code, secRes.Body.String())
+		}
+	}
+
+	// PATCH dryRun=false applies rolling update, updates store, and preserves gpuvortex-hf-token valueFrom.
+	applyRes := doJSON(t, h, http.MethodPatch, "/api/v1/deployments/"+dep.ID+"/runtime-config", tok.Token, map[string]any{
+		"dryRun": false,
+		"components": map[string]any{
+			"worker": map[string]any{
+				"replicas":    2,
+				"maxModelLen": 16384,
+				"env":         map[string]string{"VLLM_LOGGING_LEVEL": "DEBUG"},
+			},
+		},
+	})
+	if applyRes.Code != http.StatusOK {
+		t.Fatalf("PATCH apply: %d %s", applyRes.Code, applyRes.Body.String())
+	}
+	if !strings.Contains(applyRes.Body.String(), `"applied":true`) {
+		t.Fatalf("expected applied=true, got %s", applyRes.Body.String())
+	}
+	storedAfterApply, _, _ := st.GetDeployment(ctx, dep.ID)
+	if storedAfterApply.Replicas != 2 || !strings.Contains(storedAfterApply.Manifest, "gpuvortex-hf-token") || !strings.Contains(storedAfterApply.Manifest, "secretKeyRef") || !strings.Contains(storedAfterApply.Manifest, "VLLM_LOGGING_LEVEL") {
+		t.Fatalf("unexpected stored deployment after patch: replicas=%d manifest:\n%s", storedAfterApply.Replicas, storedAfterApply.Manifest)
+	}
+
+	// 3. Diagnose classifies all categories, redacts secrets, flags untrustedText, and degrades gracefully on 403.
+	_, _ = typed.CoreV1().Pods(dep.Namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "dynamo-worker-pending", Namespace: dep.Namespace, CreationTimestamp: metav1.NewTime(now)},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "insufficient GPUs"},
+			},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = typed.CoreV1().Events(dep.Namespace).Create(ctx, &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: "ev-mount", Namespace: dep.Namespace},
+		Type:           "Warning",
+		Reason:         "FailedMount",
+		Message:        "MountVolume failed https://u:pw@nas.internal/vol",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-worker-pending"},
+		Count:          2,
+		LastTimestamp:  metav1.NewTime(now),
+	}, metav1.CreateOptions{})
+	_, _ = typed.CoreV1().Events(dep.Namespace).Create(ctx, &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: "ev-dra", Namespace: dep.Namespace},
+		Type:           "Warning",
+		Reason:         "ClaimAllocationFailed",
+		Message:        "ResourceClaim gpu-0 unavailable",
+		InvolvedObject: corev1.ObjectReference{Kind: "ResourceClaim", Name: "gpu-0"},
+		Count:          1,
+		LastTimestamp:  metav1.NewTime(now),
+	}, metav1.CreateOptions{})
+	_, _ = typed.CoreV1().Events(dep.Namespace).Create(ctx, &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: "ev-pull", Namespace: dep.Namespace},
+		Type:           "Warning",
+		Reason:         "ImagePullBackOff",
+		Message:        "ErrImagePull hf_leaktoken123456",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-worker-pending"},
+		Count:          1,
+		LastTimestamp:  metav1.NewTime(now),
+	}, metav1.CreateOptions{})
+	_, _ = typed.CoreV1().Events(dep.Namespace).Create(ctx, &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: "ev-backoff", Namespace: dep.Namespace},
+		Type:           "Warning",
+		Reason:         "CrashLoopBackOff",
+		Message:        "Back-off restarting container main",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-worker-pending"},
+		Count:          3,
+		LastTimestamp:  metav1.NewTime(now),
+	}, metav1.CreateOptions{})
+	_, _ = typed.CoreV1().Events(dep.Namespace).Create(ctx, &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: "ev-other", Namespace: dep.Namespace},
+		Type:           "Warning",
+		Reason:         "NodePressureNotice",
+		Message:        "custom warning surfaced",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "dynamo-worker-pending"},
+		Count:          1,
+		LastTimestamp:  metav1.NewTime(now),
+	}, metav1.CreateOptions{})
+
+	diagRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/diagnose", tok.Token, nil)
+	if diagRes.Code != http.StatusOK {
+		t.Fatalf("GET diagnose: %d %s", diagRes.Code, diagRes.Body.String())
+	}
+	diagBody := diagRes.Body.String()
+	for _, want := range []string{`"untrustedText":true`, `"scheduling"`, `"volume_mount"`, `"resource_claim"`, `"image_pull"`, `"crash_backoff"`, `"warning"`, `[REDACTED_HF_TOKEN]`, `https://[REDACTED]@nas.internal/vol`} {
+		if !strings.Contains(diagBody, want) {
+			t.Fatalf("diagnose response missing %q: %s", want, diagBody)
+		}
+	}
+	if strings.Contains(diagBody, "hf_leaktoken123456") || strings.Contains(diagBody, "u:pw@") {
+		t.Fatalf("diagnose leaked credential: %s", diagBody)
+	}
+
+	// 403 Forbidden on pods and events degrades gracefully to 200 with warnings.
+	typed.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+	})
+	typed.PrependReactor("list", "events", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("denied"))
+	})
+	diag403 := doJSON(t, h, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/diagnose", tok.Token, nil)
+	if diag403.Code != http.StatusOK || !strings.Contains(diag403.Body.String(), "403 Forbidden") {
+		t.Fatalf("expected 200 degraded diagnose on 403, got %d: %s", diag403.Code, diag403.Body.String())
+	}
+
+	// 4. GET /logs via httptest.NewServer-backed KubeClient: auto-selects unhealthy pod, redacts, caps at 64 KiB, and returns 403 when forbidden.
+	var logMode string
+	logSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pods") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"kind":"PodList","apiVersion":"v1",
+				"items":[
+					{"metadata":{"name":"dynamo-frontend-0","namespace":"` + dep.Namespace + `"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"main","ready":true,"state":{"running":{}}}]}},
+					{"metadata":{"name":"dynamo-worker-bad","namespace":"` + dep.Namespace + `"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}],"containerStatuses":[{"name":"main","ready":false,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}
+				]
+			}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/log") {
+			if logMode == "forbidden" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"forbidden","reason":"Forbidden","code":403}`))
+				return
+			}
+			if !strings.Contains(r.URL.Path, "dynamo-worker-bad") {
+				http.Error(w, "expected auto-selected unhealthy pod, got "+r.URL.Path, http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("HF_TOKEN=hf_logsecret123456\nAuthorization: Bearer my-bearer-secret\nhttps://svc:pw99@cache.local/m\n" + strings.Repeat("z", 70000)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer logSrv.Close()
+
+	logCS, err := kubernetes.NewForConfig(&rest.Config{Host: logSrv.URL})
+	if err != nil {
+		t.Fatalf("NewForConfig logSrv: %v", err)
+	}
+	logKC := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: logCS, Dynamic: dyn}, nil
+	})
+	logHandler := NewRouter(cfg, authSvc, st, logKC, nil)
+
+	logRes := doJSON(t, logHandler, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/logs", tok.Token, nil)
+	if logRes.Code != http.StatusOK {
+		t.Fatalf("GET logs: %d %s", logRes.Code, logRes.Body.String())
+	}
+	var logPayload k8s.PodLogResponse
+	if err := json.Unmarshal(logRes.Body.Bytes(), &logPayload); err != nil {
+		t.Fatalf("unmarshal logs: %v", err)
+	}
+	if logPayload.PodName != "dynamo-worker-bad" || !logPayload.UntrustedText || !logPayload.Truncated || logPayload.Bytes <= 0 || logPayload.Bytes > int(k8s.MaxPodLogBytes) {
+		t.Fatalf("unexpected log payload metadata: pod=%s untrusted=%v truncated=%v bytes=%d", logPayload.PodName, logPayload.UntrustedText, logPayload.Truncated, logPayload.Bytes)
+	}
+	for _, secret := range []string{"hf_logsecret123456", "my-bearer-secret", "svc:pw99"} {
+		if strings.Contains(logPayload.Content, secret) {
+			t.Fatalf("GET /logs leaked %q", secret)
+		}
+	}
+	if !strings.Contains(logPayload.Content, "[REDACTED_HF_TOKEN]") || !strings.Contains(logPayload.Content, "Bearer [REDACTED]") {
+		t.Fatalf("expected redaction markers in log content")
+	}
+
+	logMode = "forbidden"
+	log403 := doJSON(t, logHandler, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/logs?pod=dynamo-worker-bad", tok.Token, nil)
+	if log403.Code != http.StatusForbidden || !strings.Contains(log403.Body.String(), "rbac_forbidden") {
+		t.Fatalf("expected 403 rbac_forbidden on forbidden logs, got %d: %s", log403.Code, log403.Body.String())
 	}
 }

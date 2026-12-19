@@ -10,18 +10,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
@@ -573,9 +577,224 @@ func (c *KubeClient) GetDynamoDeployment(ctx context.Context, target ClusterTarg
 	}
 	obj, err := bundle.Dynamic.Resource(DynamoGraphDeploymentGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return DynamoDeploymentStatus{}, fmt.Errorf("get DynamoGraphDeployment %s/%s: %w", namespace, name, err)
+		return DynamoDeploymentStatus{}, wrapKubeError("get DynamoGraphDeployment "+namespace+"/"+name, err)
 	}
-	return extractDynamoDeploymentStatus(obj), nil
+	st := extractDynamoDeploymentStatus(obj)
+	st.Manifest = canonicalManifestJSON(obj)
+	return st, nil
+}
+
+func (c *KubeClient) PatchDynamoDeployment(ctx context.Context, kubeconfig, namespace, name string, manifestJSON []byte) (string, error) {
+	nsName := strings.TrimSpace(namespace)
+	if err := c.validateWorkloadNamespace(nsName); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "dynamo"
+	}
+	obj, err := decodeDynamoManifest(string(manifestJSON))
+	if err != nil {
+		return "", err
+	}
+	obj.SetNamespace(nsName)
+	obj.SetName(name)
+	canonicalBytes := []byte(canonicalManifestJSON(obj))
+
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return "", err
+	}
+	updated, err := bundle.Dynamic.Resource(DynamoGraphDeploymentGVR).Namespace(nsName).Patch(
+		ctx,
+		name,
+		types.MergePatchType,
+		canonicalBytes,
+		metav1.PatchOptions{},
+	)
+	if err != nil {
+		return "", wrapKubeError("patch DynamoGraphDeployment "+nsName+"/"+name, err)
+	}
+	return canonicalManifestJSON(updated), nil
+}
+
+func (c *KubeClient) ListPods(ctx context.Context, kubeconfig, namespace string) ([]PodDiagnostic, error) {
+	nsName := strings.TrimSpace(namespace)
+	if nsName == "" {
+		return nil, errors.New("namespace is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	podList, err := bundle.Typed.CoreV1().Pods(nsName).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, wrapKubeError("list pods", err)
+	}
+
+	items := make([]corev1.Pod, len(podList.Items))
+	copy(items, podList.Items)
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Name < items[j].Name
+	})
+
+	out := make([]PodDiagnostic, 0, len(items))
+	for _, pod := range items {
+		containers := make([]ContainerDiagnostic, 0, len(pod.Status.InitContainerStatuses)+len(pod.Status.ContainerStatuses))
+		var restarts int32
+		for _, cs := range pod.Status.InitContainerStatuses {
+			cd := convertContainerStatus(cs)
+			restarts += cd.RestartCount
+			containers = append(containers, cd)
+		}
+		for _, cs := range pod.Status.ContainerStatuses {
+			cd := convertContainerStatus(cs)
+			restarts += cd.RestartCount
+			containers = append(containers, cd)
+		}
+
+		conditions := make([]PodCondition, 0, len(pod.Status.Conditions))
+		ready := false
+		for _, cond := range pod.Status.Conditions {
+			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+				ready = true
+			}
+			conditions = append(conditions, PodCondition{
+				Type:    string(cond.Type),
+				Status:  string(cond.Status),
+				Reason:  cond.Reason,
+				Message: redact.Sanitize(cond.Message),
+			})
+		}
+
+		out = append(out, PodDiagnostic{
+			Name:         pod.Name,
+			Namespace:    pod.Namespace,
+			Role:         inferPodRole(pod),
+			Phase:        string(pod.Status.Phase),
+			Ready:        ready,
+			RestartCount: restarts,
+			NodeName:     pod.Spec.NodeName,
+			Containers:   containers,
+			Conditions:   conditions,
+			CreatedAt:    pod.CreationTimestamp.Time.UTC(),
+		})
+	}
+	return out, nil
+}
+
+func (c *KubeClient) ListEvents(ctx context.Context, kubeconfig, namespace string) ([]ClusterEvent, error) {
+	nsName := strings.TrimSpace(namespace)
+	if nsName == "" {
+		return nil, errors.New("namespace is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	evList, err := bundle.Typed.CoreV1().Events(nsName).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, wrapKubeError("list events", err)
+	}
+
+	out := make([]ClusterEvent, 0, len(evList.Items))
+	for _, ev := range evList.Items {
+		evType := strings.TrimSpace(ev.Type)
+		if evType == "" {
+			evType = "Normal"
+		}
+		count := ev.Count
+		if count == 0 && ev.Series != nil && ev.Series.Count > 0 {
+			count = ev.Series.Count
+		}
+		if count <= 0 {
+			count = 1
+		}
+		firstSeen := resolveEventFirstTime(ev)
+		lastSeen := resolveEventLastTime(ev, firstSeen)
+		out = append(out, ClusterEvent{
+			Type:         evType,
+			Reason:       ev.Reason,
+			Message:      redact.Sanitize(ev.Message),
+			InvolvedKind: ev.InvolvedObject.Kind,
+			InvolvedName: ev.InvolvedObject.Name,
+			Count:        count,
+			FirstSeen:    firstSeen,
+			LastSeen:     lastSeen,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastSeen.Equal(out[j].LastSeen) {
+			return out[i].LastSeen.After(out[j].LastSeen)
+		}
+		wi := strings.EqualFold(out[i].Type, "Warning")
+		wj := strings.EqualFold(out[j].Type, "Warning")
+		if wi != wj {
+			return wi
+		}
+		if out[i].Reason != out[j].Reason {
+			return out[i].Reason < out[j].Reason
+		}
+		if out[i].InvolvedName != out[j].InvolvedName {
+			return out[i].InvolvedName < out[j].InvolvedName
+		}
+		return out[i].Message < out[j].Message
+	})
+	return out, nil
+}
+
+func (c *KubeClient) GetPodLogs(ctx context.Context, kubeconfig, namespace, podName, container string, tailLines, limitBytes int64) (PodLogResponse, error) {
+	nsName := strings.TrimSpace(namespace)
+	pod := strings.TrimSpace(podName)
+	if nsName == "" || pod == "" {
+		return PodLogResponse{}, errors.New("namespace and podName are required")
+	}
+	ctr := strings.TrimSpace(container)
+	tail, limit := normalizeLogLimits(tailLines, limitBytes)
+
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return PodLogResponse{}, err
+	}
+
+	opts := &corev1.PodLogOptions{
+		Container:  ctr,
+		TailLines:  &tail,
+		LimitBytes: &limit,
+	}
+	stream, err := bundle.Typed.CoreV1().Pods(nsName).GetLogs(pod, opts).Stream(ctx)
+	if err != nil {
+		return PodLogResponse{}, wrapKubeError("get pod logs", err)
+	}
+	defer stream.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(stream, limit+1))
+	if err != nil {
+		return PodLogResponse{}, wrapKubeError("read pod logs", err)
+	}
+
+	truncated := false
+	if int64(len(raw)) > limit {
+		raw = raw[:limit]
+		truncated = true
+	} else if int64(len(raw)) == limit {
+		truncated = true
+	}
+
+	sanitized := redact.Sanitize(string(raw))
+	content, cutPostRedact := truncateUTF8(sanitized, int(limit))
+	if cutPostRedact {
+		truncated = true
+	}
+
+	return PodLogResponse{
+		PodName:       pod,
+		Container:     ctr,
+		Content:       content,
+		Bytes:         len(content),
+		Truncated:     truncated,
+		UntrustedText: true,
+	}, nil
 }
 
 func (c *KubeClient) WatchDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (<-chan DynamoDeploymentStatus, error) {
@@ -915,4 +1134,113 @@ func extractImageTag(image string) string {
 		return "v" + tag
 	}
 	return tag
+}
+
+func canonicalManifestJSON(obj *unstructured.Unstructured) string {
+	if obj == nil || obj.Object == nil {
+		return ""
+	}
+	cp := obj.DeepCopy()
+	delete(cp.Object, "status")
+	if meta, ok := cp.Object["metadata"].(map[string]any); ok {
+		for _, k := range []string{"managedFields", "resourceVersion", "uid", "creationTimestamp", "generation", "selfLink"} {
+			delete(meta, k)
+		}
+	}
+	raw, err := json.MarshalIndent(cp.Object, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(raw) + "\n"
+}
+
+func inferPodRole(pod corev1.Pod) string {
+	labelKeys := []string{
+		"nvidia.com/dynamo-component-type",
+		"nvidia.com/dynamo-component",
+		"dynamo.nvidia.com/component",
+		"app.kubernetes.io/component",
+		"gpuvortex.ai/role",
+		"role",
+	}
+	for _, key := range labelKeys {
+		if val := strings.ToLower(strings.TrimSpace(pod.Labels[key])); val != "" {
+			return val
+		}
+	}
+	name := strings.ToLower(pod.Name)
+	for _, candidate := range []string{"prefill", "decode", "frontend", "worker"} {
+		if strings.Contains(name, candidate) {
+			return candidate
+		}
+	}
+	return "workload"
+}
+
+func convertContainerStatus(cs corev1.ContainerStatus) ContainerDiagnostic {
+	cd := ContainerDiagnostic{
+		Name:         cs.Name,
+		Ready:        cs.Ready,
+		State:        "waiting",
+		RestartCount: cs.RestartCount,
+	}
+	switch {
+	case cs.State.Running != nil:
+		cd.State = "running"
+	case cs.State.Terminated != nil:
+		cd.State = "terminated"
+		cd.Reason = cs.State.Terminated.Reason
+		cd.Message = redact.Sanitize(cs.State.Terminated.Message)
+		cd.ExitCode = cs.State.Terminated.ExitCode
+	case cs.State.Waiting != nil:
+		cd.State = "waiting"
+		cd.Reason = cs.State.Waiting.Reason
+		cd.Message = redact.Sanitize(cs.State.Waiting.Message)
+		if cs.LastTerminationState.Terminated != nil {
+			last := cs.LastTerminationState.Terminated
+			if cd.ExitCode == 0 && last.ExitCode != 0 {
+				cd.ExitCode = last.ExitCode
+			}
+			if cd.Message == "" && last.Reason != "" {
+				cd.Message = redact.Sanitize(fmt.Sprintf("last termination: %s (exit code %d)", last.Reason, last.ExitCode))
+			} else if last.Reason != "" && !strings.Contains(strings.ToLower(cd.Reason), strings.ToLower(last.Reason)) && !strings.Contains(strings.ToLower(cd.Message), strings.ToLower(last.Reason)) {
+				cd.Message = redact.Sanitize(fmt.Sprintf("%s (last termination: %s, exit code %d)", cd.Message, last.Reason, last.ExitCode))
+			}
+		}
+	}
+	return cd
+}
+
+func resolveEventFirstTime(ev corev1.Event) time.Time {
+	switch {
+	case !ev.FirstTimestamp.IsZero():
+		return ev.FirstTimestamp.Time.UTC()
+	case !ev.EventTime.IsZero():
+		return ev.EventTime.Time.UTC()
+	case !ev.LastTimestamp.IsZero():
+		return ev.LastTimestamp.Time.UTC()
+	case ev.Series != nil && !ev.Series.LastObservedTime.IsZero():
+		return ev.Series.LastObservedTime.Time.UTC()
+	case !ev.CreationTimestamp.IsZero():
+		return ev.CreationTimestamp.Time.UTC()
+	default:
+		return time.Time{}
+	}
+}
+
+func resolveEventLastTime(ev corev1.Event, fallback time.Time) time.Time {
+	switch {
+	case !ev.LastTimestamp.IsZero():
+		return ev.LastTimestamp.Time.UTC()
+	case ev.Series != nil && !ev.Series.LastObservedTime.IsZero():
+		return ev.Series.LastObservedTime.Time.UTC()
+	case !ev.EventTime.IsZero():
+		return ev.EventTime.Time.UTC()
+	case !fallback.IsZero():
+		return fallback
+	case !ev.CreationTimestamp.IsZero():
+		return ev.CreationTimestamp.Time.UTC()
+	default:
+		return time.Time{}
+	}
 }

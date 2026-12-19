@@ -287,3 +287,76 @@ test('disaggregated P/D roles, live capacity validation, autoscaling default-off
 
   assertCleanRuntime(tracker);
 });
+
+test('runtime config dry-run diff, live patch, and pod/event/log diagnostics drawers', async ({ page }) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // Register cluster and deploy a KV-router workload.
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('diag-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('diag-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await page.locator('#dep-name').fill('qwen-live-ops');
+  await page.locator('#dep-preset').selectOption('dynamo-kv-router');
+  await page.getByRole('button', { name: 'Deploy Dynamo Graph' }).click();
+  await expect(page.getByText('qwen-live-ops', { exact: true })).toBeVisible();
+
+  // Open Runtime Config drawer, preview unified diff, and apply live update.
+  await page.getByRole('button', { name: 'Runtime Config for qwen-live-ops' }).click();
+  const rcDialog = page.getByRole('dialog', { name: 'Runtime Config — qwen-live-ops' });
+  await expect(rcDialog).toBeVisible();
+  await expect(rcDialog.getByText('Protected Env: HF_TOKEN')).toBeVisible();
+
+  await rcDialog.locator('#rc-worker-replicas').fill('2');
+  await rcDialog.locator('#rc-worker-env').fill('VLLM_LOGGING_LEVEL=DEBUG');
+  await rcDialog.getByRole('button', { name: 'Preview Diff (Dry Run)' }).click();
+
+  const diffPre = rcDialog.getByTestId('runtime-config-diff');
+  await expect(diffPre).toBeVisible();
+  await expect(diffPre).toContainText('@@');
+  await expect(diffPre).toContainText('-      "replicas": 1');
+  await expect(diffPre).toContainText('+      "replicas": 2');
+  await expect(diffPre).toContainText('VLLM_LOGGING_LEVEL');
+
+  await rcDialog.getByRole('button', { name: 'Apply Live Update' }).click();
+  await expect(rcDialog.getByText('Live update applied to DynamoGraphDeployment.')).toBeVisible();
+  await rcDialog.getByRole('button', { name: 'Close runtime config drawer' }).click();
+  await expect(rcDialog).toHaveCount(0);
+  await expect(page.getByText('replicas=2, TP=1')).toBeVisible();
+
+  // Open Diagnostics & Logs drawer and verify untrusted banner, pods, warning highlights, and redacted logs.
+  await page.getByRole('button', { name: 'Diagnostics & Logs for qwen-live-ops' }).click();
+  const diagDialog = page.getByRole('dialog', { name: 'Diagnostics & Logs — qwen-live-ops' });
+  await expect(diagDialog).toBeVisible();
+  await expect(diagDialog.getByText('Untrusted Cluster Output')).toBeVisible();
+  await expect(diagDialog.getByText('dynamo-frontend-0').first()).toBeVisible();
+  await expect(diagDialog.getByText('dynamo-worker-0').first()).toBeVisible();
+  await expect(diagDialog.getByText('Crash / BackOff').first()).toBeVisible();
+  await expect(diagDialog.getByText('BackOff').first()).toBeVisible();
+  await expect(diagDialog.getByText('https://[REDACTED]@models.internal/cache').first()).toBeVisible();
+
+  const logPre = diagDialog.getByTestId('diagnostics-log-output');
+  await expect(logPre).toContainText('[REDACTED_HF_TOKEN]');
+  await expect(logPre).toContainText('Bearer [REDACTED]');
+  await expect(logPre).not.toContainText('hf_stub');
+
+  await diagDialog.locator('#diag-log-tail').selectOption('50');
+  await diagDialog.getByRole('button', { name: 'Refresh Logs' }).click();
+  await expect(logPre).toContainText('[REDACTED_HF_TOKEN]');
+
+  await diagDialog.getByRole('button', { name: 'Close diagnostics drawer' }).click();
+  await expect(diagDialog).toHaveCount(0);
+
+  // Clean teardown.
+  await page.getByRole('button', { name: 'Delete deployment qwen-live-ops' }).click();
+  await expect(page.getByText('No deployments running yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster diag-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});
