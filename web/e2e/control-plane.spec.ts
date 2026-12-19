@@ -435,3 +435,137 @@ test('storage volume scan, model cache job status, model delete, and volume tear
 
   assertCleanRuntime(tracker);
 });
+
+test('AISimulate estimator support, gated offload replay, recommend, run history, and apply to Dynamo deploy', async ({ page }) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Navigate to Estimator tab via AdminShell.
+  await page.getByRole('button', { name: 'Estimator' }).click();
+  await expect(page.getByRole('heading', { name: 'AISimulate Estimator & Topology Advisor' })).toBeVisible();
+
+  // 2. Assert status bar shows stub / available and simulated-estimate disclaimer.
+  await expect(page.getByTestId('estimate-status-mode')).toHaveText('stub');
+  await expect(page.getByTestId('estimate-status-availability')).toHaveText('Available');
+  await expect(page.getByTestId('estimate-status-profile')).toHaveText('aisimulate-engine-replay-v1');
+  await expect(page.getByTestId('estimate-disclaimer')).toContainText(
+    'AISimulate Simulated Estimates — Not Live Cluster Telemetry',
+  );
+
+  // 3. Run Support Check and verify supported result renders.
+  await page.locator('#est-support-model').fill('Qwen/Qwen3-8B');
+  await page.locator('#est-support-engine').selectOption('vllm');
+  await page.locator('#est-support-preset').selectOption('dynamo-agg');
+  await page.getByRole('button', { name: 'Check Support' }).click();
+
+  const supportResult = page.getByTestId('estimate-support-result');
+  await expect(supportResult).toBeVisible();
+  await expect(supportResult.getByText('Supported', { exact: true })).toBeVisible();
+  await expect(supportResult.getByText('vllm', { exact: true })).toBeVisible();
+  await expect(supportResult.getByText('dynamo-agg', { exact: true })).toBeVisible();
+
+  // 4. Switch to Fixed Replay and verify strict CPU KV offload gating.
+  await page.getByRole('tab', { name: 'Fixed Replay' }).click();
+  const prefixCachingBox = page.locator('#est-replay-prefix-caching');
+  const offloadBox = page.locator('#est-replay-offload-enabled');
+  const offloadGiB = page.locator('#est-replay-offload-gib');
+
+  await expect(prefixCachingBox).not.toBeChecked();
+  await expect(offloadBox).toBeDisabled();
+  await expect(page.getByText('CPU KV offload requires prefix caching enabled.')).toBeVisible();
+
+  // Non-vllm engine stays gated even with prefix caching enabled.
+  await page.locator('#est-replay-engine').selectOption('sglang');
+  await prefixCachingBox.check();
+  await expect(offloadBox).toBeDisabled();
+  await expect(page.getByText('CPU KV offload requires engine vllm.')).toBeVisible();
+
+  // Switching back to vllm with prefix caching unlocks CPU KV offload.
+  await page.locator('#est-replay-engine').selectOption('vllm');
+  await expect(offloadBox).toBeEnabled();
+  await offloadBox.check();
+  await expect(offloadGiB).toBeEnabled();
+  await offloadGiB.fill('32');
+
+  // Verify mutually exclusive load selector (request rate XOR concurrency).
+  await page.locator('#est-replay-load-rate').check();
+  await expect(page.locator('#est-replay-request-rate')).toBeVisible();
+  await expect(page.locator('#est-replay-concurrency')).toHaveCount(0);
+  await page.locator('#est-replay-load-concurrency').check();
+  await expect(page.locator('#est-replay-concurrency')).toBeVisible();
+  await expect(page.locator('#est-replay-request-rate')).toHaveCount(0);
+  await page.locator('#est-replay-concurrency').fill('16');
+
+  await page.getByRole('button', { name: 'Run Fixed Replay' }).click();
+  const replayResult = page.getByTestId('estimate-replay-result');
+  await expect(replayResult).toBeVisible();
+  await expect(replayResult.getByRole('button', { name: 'Apply to Dynamo Deploy' })).toBeVisible();
+  await expect(replayResult.getByText('TTFT (ms)', { exact: true })).toBeVisible();
+  await expect(replayResult.getByText('TPOT (ms)', { exact: true })).toBeVisible();
+  await expect(replayResult.getByText('ITL (ms)', { exact: true })).toBeVisible();
+  await expect(replayResult.getByText('E2E Latency (ms)', { exact: true })).toBeVisible();
+  await expect(replayResult.getByText('Throughput (tok/s)', { exact: true })).toBeVisible();
+
+  const cacheReuseCard = replayResult
+    .locator('div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.locator('div.text-xs', { hasText: /^Prefix Cache Reuse$/ }) })
+    .first();
+  const cacheReuseText = await cacheReuseCard.locator('div.tabular-nums').innerText();
+  expect(parseFloat(cacheReuseText)).toBeGreaterThan(0);
+
+  // 5. Switch to Topology Recommend and run recommendation.
+  await page.getByRole('tab', { name: 'Topology Recommend' }).click();
+  await page.locator('#est-rec-model').fill('Qwen/Qwen3-14B');
+  await page.locator('#est-rec-engine').selectOption('sglang');
+  await page.getByRole('button', { name: 'Recommend Topologies' }).click();
+
+  const recResult = page.getByTestId('estimate-recommend-result');
+  await expect(recResult).toBeVisible();
+  await expect(recResult.getByText('SLA Met').first()).toBeVisible();
+  const disaggRow = recResult.locator('tr[data-preset="dynamo-disagg"]').first();
+  await expect(disaggRow).toBeVisible();
+  await expect(disaggRow.getByRole('button', { name: 'Apply to Dynamo Deploy' })).toBeVisible();
+
+  const disaggText = await disaggRow.innerText();
+  const roleMatch = disaggText.match(/Prefill:\s*(\d+)xTP(\d+).*Decode:\s*(\d+)xTP(\d+)/);
+  expect(roleMatch, `expected P/D role summary in "${disaggText}"`).not.toBeNull();
+  const [, expectedPrefillRep, expectedPrefillTP, expectedDecodeRep, expectedDecodeTP] = roleMatch!;
+
+  // 6. Verify persisted Run History displays all three kinds and row click loads detail drawer.
+  const historyPanel = page.getByTestId('estimate-run-history');
+  await expect(historyPanel).toBeVisible();
+  await expect(historyPanel.getByText('support', { exact: true }).first()).toBeVisible();
+  await expect(historyPanel.getByText('replay', { exact: true }).first()).toBeVisible();
+  await expect(historyPanel.getByText('recommend', { exact: true }).first()).toBeVisible();
+
+  await historyPanel.locator('button').first().click();
+  const detailDialog = page.getByRole('dialog');
+  await expect(detailDialog).toBeVisible();
+  await expect(detailDialog.getByTestId('estimate-run-request-json')).toContainText('Qwen/Qwen3-14B');
+  await expect(detailDialog.getByTestId('estimate-run-result-json')).toContainText('candidates');
+  await detailDialog.getByRole('button', { name: 'Close run detail drawer' }).click();
+  await expect(detailDialog).toHaveCount(0);
+
+  // 7. Click Apply to Dynamo Deploy on the recommended dynamo-disagg candidate.
+  await disaggRow.getByRole('button', { name: 'Apply to Dynamo Deploy' }).click();
+  await expect(page.getByRole('heading', { name: 'NVIDIA Dynamo Deployments' })).toBeVisible();
+  await expect(page.getByTestId('deploy-estimate-prefill-banner')).toBeVisible();
+  await expect(page.locator('#dep-model')).toHaveValue('Qwen/Qwen3-14B');
+  await expect(page.locator('#dep-preset')).toHaveValue('dynamo-disagg');
+  await expect(page.locator('#dep-engine')).toHaveValue('sglang');
+  await expect(page.locator('#dep-prefill-replicas')).toHaveValue(expectedPrefillRep);
+  await expect(page.locator('#dep-prefill-tp')).toHaveValue(expectedPrefillTP);
+  await expect(page.locator('#dep-decode-replicas')).toHaveValue(expectedDecodeRep);
+  await expect(page.locator('#dep-decode-tp')).toHaveValue(expectedDecodeTP);
+
+  // Verify prefill is consumed once and does not leak onto subsequent manual visits.
+  await page.getByRole('button', { name: 'Telemetry' }).click();
+  await expect(page.getByRole('heading', { name: 'Telemetry Overview' })).toBeVisible();
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await expect(page.getByRole('heading', { name: 'NVIDIA Dynamo Deployments' })).toBeVisible();
+  await expect(page.getByTestId('deploy-estimate-prefill-banner')).toHaveCount(0);
+  await expect(page.locator('#dep-model')).toHaveValue('Qwen/Qwen3-8B');
+
+  assertCleanRuntime(tracker);
+});

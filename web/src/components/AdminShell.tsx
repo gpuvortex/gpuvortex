@@ -4,6 +4,7 @@
 import { useState, type ReactNode } from 'react';
 import {
   Activity,
+  Gauge,
   HardDrive,
   LogOut,
   Menu,
@@ -17,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, VortexMark, cx } from '../ui';
 
-export type AdminView = 'telemetry' | 'clusters' | 'deployments' | 'storage';
+export type AdminView = 'telemetry' | 'clusters' | 'estimate' | 'deployments' | 'storage';
 export type ThemeMode = 'light' | 'dark';
 
 interface AdminShellProps {
@@ -52,6 +53,13 @@ const NAV_ITEMS: Array<{
     title: 'Clusters',
     subtitle: 'Register Kubernetes clusters and verify NVIDIA Dynamo readiness',
     icon: Server,
+  },
+  {
+    id: 'estimate',
+    label: 'Estimator',
+    title: 'AISimulate Estimator & Topology Advisor',
+    subtitle: 'Simulated NVIDIA Dynamo performance replay and topology recommendations',
+    icon: Gauge,
   },
   {
     id: 'deployments',
