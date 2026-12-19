@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/cluster"
@@ -30,9 +31,16 @@ func NewRouter(
 	logger *slog.Logger,
 ) http.Handler {
 	clusters := cluster.NewHandler(st, k8sClient)
-	deployments := deployment.NewHandler(st, k8sClient, cfg.NamespacePrefix)
+	deployments := deployment.NewHandlerWithOptions(st, k8sClient, deployment.Options{
+		NamespacePrefix:   cfg.NamespacePrefix,
+		PoolMode:          cfg.NamespacePoolMode,
+		PoolPrefix:        cfg.NamespacePoolPrefix,
+		StorageNamespace:  cfg.StorageNamespace,
+		InstanceID:        cfg.InstanceID,
+		DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
+	})
 	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
-	telemetryHandler := telemetry.NewHandler(st)
+	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
@@ -51,6 +59,8 @@ func NewRouter(
 	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)
 	protected.HandleFunc("POST /api/v1/deployments/preview", deployments.Preview)
 	protected.HandleFunc("POST /api/v1/deployments/plan", deployments.Plan)
+	protected.HandleFunc("GET /api/v1/deployments/orphans", deployments.ListOrphans)
+	protected.HandleFunc("POST /api/v1/deployments/orphans/clean", deployments.CleanOrphans)
 	protected.HandleFunc("GET /api/v1/deployments/{id}/status", deployments.Status)
 	protected.HandleFunc("GET /api/v1/deployments/{id}/runtime-config", deployments.GetRuntimeConfig)
 	protected.HandleFunc("PATCH /api/v1/deployments/{id}/runtime-config", deployments.PatchRuntimeConfig)

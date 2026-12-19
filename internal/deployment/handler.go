@@ -4,6 +4,7 @@
 package deployment
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,28 +17,151 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
-// Handler serves Dynamo deployment endpoints.
-type Handler struct {
-	store           store.Store
-	k8s             k8s.ClusterClient
-	namespacePrefix string
-	clusterLocksMu  sync.Mutex
-	clusterLocks    map[string]*sync.Mutex
+// Options configures deployment handler behavior for dynamic vs Lease-pooled namespaces and async teardown.
+type Options struct {
+	NamespacePrefix   string
+	PoolMode          string
+	PoolPrefix        string
+	StorageNamespace  string
+	InstanceID        string
+	DeleteSyncTimeout time.Duration
 }
 
-// NewHandler creates a deployment Handler.
+// Handler serves Dynamo deployment endpoints.
+type Handler struct {
+	store             store.Store
+	k8s               k8s.ClusterClient
+	namespacePrefix   string
+	poolMode          string
+	poolPrefix        string
+	storageNamespace  string
+	instanceID        string
+	deleteSyncTimeout time.Duration
+
+	clusterLocksMu sync.Mutex
+	clusterLocks   map[string]*sync.Mutex
+
+	stateMu      sync.RWMutex
+	claims       map[string]k8s.NamespaceClaim
+	deleteErrors map[string]string
+}
+
+// NewHandler creates a deployment Handler with default dynamic namespace mode and 45s delete sync timeout.
 func NewHandler(st store.Store, client k8s.ClusterClient, namespacePrefix string) *Handler {
-	return &Handler{
-		store:           st,
-		k8s:             client,
-		namespacePrefix: namespacePrefix,
-		clusterLocks:    make(map[string]*sync.Mutex),
+	return NewHandlerWithOptions(st, client, Options{
+		NamespacePrefix: namespacePrefix,
+	})
+}
+
+// NewHandlerWithOptions creates a deployment Handler with explicit namespace pool and teardown settings.
+func NewHandlerWithOptions(st store.Store, client k8s.ClusterClient, opts Options) *Handler {
+	nsPrefix := strings.TrimSpace(opts.NamespacePrefix)
+	if nsPrefix == "" {
+		nsPrefix = "gpuvortex-run-"
 	}
+	poolMode := strings.ToLower(strings.TrimSpace(opts.PoolMode))
+	if poolMode == "" {
+		poolMode = config.NamespacePoolModeDynamic
+	}
+	poolPrefix := strings.TrimSpace(opts.PoolPrefix)
+	if poolPrefix == "" {
+		poolPrefix = k8s.DefaultPoolNamespacePrefix
+	}
+	storageNS := strings.TrimSpace(opts.StorageNamespace)
+	if storageNS == "" {
+		storageNS = "gpuvortex-storage"
+	}
+	instanceID := strings.TrimSpace(opts.InstanceID)
+	if instanceID == "" {
+		instanceID = "gpuvortex-local"
+	}
+	deleteTimeout := opts.DeleteSyncTimeout
+	if deleteTimeout <= 0 {
+		deleteTimeout = config.DefaultDeleteSyncTimeoutSeconds * time.Second
+	}
+	return &Handler{
+		store:             st,
+		k8s:               client,
+		namespacePrefix:   nsPrefix,
+		poolMode:          poolMode,
+		poolPrefix:        poolPrefix,
+		storageNamespace:  storageNS,
+		instanceID:        instanceID,
+		deleteSyncTimeout: deleteTimeout,
+		clusterLocks:      make(map[string]*sync.Mutex),
+		claims:            make(map[string]k8s.NamespaceClaim),
+		deleteErrors:      make(map[string]string),
+	}
+}
+
+// SetDeleteSyncTimeout overrides the synchronous wait window for DELETE /api/v1/deployments/{id}.
+func (h *Handler) SetDeleteSyncTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	h.stateMu.Lock()
+	h.deleteSyncTimeout = d
+	h.stateMu.Unlock()
+}
+
+func (h *Handler) currentDeleteSyncTimeout() time.Duration {
+	h.stateMu.RLock()
+	d := h.deleteSyncTimeout
+	h.stateMu.RUnlock()
+	if d <= 0 {
+		return config.DefaultDeleteSyncTimeoutSeconds * time.Second
+	}
+	return d
+}
+
+func (h *Handler) isPoolNamespace(namespace string) bool {
+	ns := strings.TrimSpace(namespace)
+	return h.poolPrefix != "" && strings.HasPrefix(ns, h.poolPrefix)
+}
+
+func (h *Handler) setClaim(depID string, claim k8s.NamespaceClaim) {
+	h.stateMu.Lock()
+	h.claims[depID] = claim
+	h.stateMu.Unlock()
+}
+
+func (h *Handler) getClaim(depID string) (k8s.NamespaceClaim, bool) {
+	h.stateMu.RLock()
+	cl, ok := h.claims[depID]
+	h.stateMu.RUnlock()
+	return cl, ok
+}
+
+func (h *Handler) clearClaim(depID string) {
+	h.stateMu.Lock()
+	delete(h.claims, depID)
+	h.stateMu.Unlock()
+}
+
+func (h *Handler) setDeleteError(depID, msg string) {
+	h.stateMu.Lock()
+	h.deleteErrors[depID] = msg
+	h.stateMu.Unlock()
+}
+
+func (h *Handler) getDeleteError(depID string) string {
+	h.stateMu.RLock()
+	msg := h.deleteErrors[depID]
+	h.stateMu.RUnlock()
+	return msg
+}
+
+func (h *Handler) clearDeleteError(depID string) {
+	h.stateMu.Lock()
+	delete(h.deleteErrors, depID)
+	h.stateMu.Unlock()
 }
 
 func (h *Handler) lockCluster(clusterID string) func() {
@@ -273,9 +397,30 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	depID := newID("dep")
 	target := k8s.ClusterTarget{ID: cls.ID, Kubeconfig: cls.Kubeconfig}
+	var claimedPool *k8s.NamespaceClaim
+	if h.poolMode == config.NamespacePoolModePool {
+		claim, err := h.k8s.AcquirePoolNamespace(r.Context(), cls.Kubeconfig, h.poolPrefix, cls.ID, depID, h.instanceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, "namespace_pool_error", redact.Sanitize(err.Error()))
+			return
+		}
+		claimedPool = &claim
+		rendered, err = RenderDynamoGraphInNamespace(req, claim.Namespace)
+		if err != nil {
+			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, claim)
+			writeDeploymentError(w, err)
+			return
+		}
+	}
+
 	if err := h.k8s.ApplyManifest(r.Context(), target, rendered.Namespace, rendered.Manifest); err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "apply_failed", err.Error())
+		if claimedPool != nil {
+			_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo")
+			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, *claimedPool)
+		}
+		httpx.WriteError(w, http.StatusBadGateway, "apply_failed", redact.Sanitize(err.Error()))
 		return
 	}
 
@@ -285,7 +430,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	record := store.DeploymentRecord{
-		ID:                 newID("dep"),
+		ID:                 depID,
 		Name:               norm.name,
 		ClusterID:          cls.ID,
 		Namespace:          rendered.Namespace,
@@ -304,8 +449,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:          time.Now().UTC(),
 	}
 	if err := h.store.SaveDeployment(r.Context(), record); err != nil {
+		if claimedPool != nil {
+			_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo")
+			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, *claimedPool)
+		}
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
+	}
+	if claimedPool != nil {
+		h.setClaim(depID, *claimedPool)
 	}
 	resp := DeploymentCreateResponse{
 		DeploymentRecord: record,
@@ -336,6 +488,30 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
 		return
 	}
+	if rec.Status == "deleting" {
+		httpx.WriteJSON(w, http.StatusOK, k8s.DynamoDeploymentStatus{
+			Name:      "dynamo",
+			Namespace: rec.Namespace,
+			Phase:     "deleting",
+			Ready:     false,
+			Message:   "deployment teardown in progress",
+		})
+		return
+	}
+	if rec.Status == "delete_failed" {
+		msg := h.getDeleteError(rec.ID)
+		if msg == "" {
+			msg = "deployment teardown failed"
+		}
+		httpx.WriteJSON(w, http.StatusOK, k8s.DynamoDeploymentStatus{
+			Name:      "dynamo",
+			Namespace: rec.Namespace,
+			Phase:     "delete_failed",
+			Ready:     false,
+			Message:   msg,
+		})
+		return
+	}
 	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
@@ -356,7 +532,7 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+	initial, ok, err := h.store.GetDeployment(r.Context(), id)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
@@ -365,25 +541,146 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
 		return
 	}
-	unlock := h.lockCluster(rec.ClusterID)
-	defer unlock()
+
+	unlock := h.lockCluster(initial.ClusterID)
+	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+	if err != nil {
+		unlock()
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	if !ok {
+		unlock()
+		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
+		return
+	}
+	if rec.Status == "deleting" {
+		unlock()
+		httpx.WriteJSON(w, http.StatusAccepted, DeleteDeploymentResponse{
+			Deleted: false,
+			ID:      id,
+			Status:  "deleting",
+			Message: "deployment teardown continuing in background",
+		})
+		return
+	}
 
 	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
 	if err != nil {
+		unlock()
 		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
+	}
+
+	rec.Status = "deleting"
+	if err := h.store.SaveDeployment(r.Context(), rec); err != nil {
+		unlock()
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return
+	}
+	h.clearDeleteError(id)
+
+	var poolClaim *k8s.NamespaceClaim
+	if h.isPoolNamespace(rec.Namespace) {
+		if cached, found := h.getClaim(rec.ID); found {
+			cp := cached
+			poolClaim = &cp
+		} else {
+			poolClaim = &k8s.NamespaceClaim{
+				Namespace:      rec.Namespace,
+				LeaseName:      k8s.DefaultNamespaceClaimLeaseName,
+				HolderIdentity: k8s.FormatHolderIdentity(h.instanceID, rec.ClusterID, rec.ID),
+				ClusterID:      rec.ClusterID,
+				DeploymentID:   rec.ID,
+			}
+		}
+	}
+	unlock()
+
+	syncTimeout := h.currentDeleteSyncTimeout()
+	bgTimeout := syncTimeout * 4
+	if bgTimeout < 5*time.Minute {
+		bgTimeout = 5 * time.Minute
 	}
 	target := k8s.ClusterTarget{ID: rec.ClusterID, Kubeconfig: cls.Kubeconfig}
-	_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rec.Namespace, "dynamo")
-	if err := h.k8s.DeleteNamespace(r.Context(), target, rec.Namespace); err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "cleanup_failed", err.Error())
-		return
+	doneCh := make(chan error, 1)
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), bgTimeout)
+		defer cancel()
+
+		var teardownErr error
+		if err := h.k8s.DeleteDynamoDeployment(bgCtx, target, rec.Namespace, "dynamo"); err != nil {
+			teardownErr = fmt.Errorf("delete DynamoGraphDeployment %s/dynamo: %w", rec.Namespace, err)
+		} else if poolClaim != nil {
+			if err := h.k8s.ReleasePoolNamespace(bgCtx, cls.Kubeconfig, *poolClaim); err != nil {
+				teardownErr = fmt.Errorf("release pool namespace %s: %w", rec.Namespace, err)
+			}
+		} else {
+			if err := h.k8s.DeleteNamespace(bgCtx, target, rec.Namespace); err != nil {
+				teardownErr = fmt.Errorf("delete namespace %s: %w", rec.Namespace, err)
+			}
+		}
+
+		unlockDone := h.lockCluster(rec.ClusterID)
+		defer unlockDone()
+
+		if teardownErr != nil {
+			redacted := redact.Sanitize(teardownErr.Error())
+			h.setDeleteError(rec.ID, redacted)
+			if cur, exists, getErr := h.store.GetDeployment(bgCtx, rec.ID); getErr == nil && exists {
+				cur.Status = "delete_failed"
+				_ = h.store.SaveDeployment(bgCtx, cur)
+			}
+			slog.Warn("deployment_teardown_failed",
+				"deploymentId", rec.ID,
+				"clusterId", rec.ClusterID,
+				"namespace", rec.Namespace,
+				"error", redacted,
+			)
+			doneCh <- errors.New(redacted)
+			return
+		}
+
+		if _, err := h.store.DeleteDeployment(bgCtx, rec.ID); err != nil {
+			redacted := redact.Sanitize(err.Error())
+			h.setDeleteError(rec.ID, redacted)
+			slog.Warn("deployment_store_delete_failed",
+				"deploymentId", rec.ID,
+				"error", redacted,
+			)
+			doneCh <- errors.New(redacted)
+			return
+		}
+		h.clearClaim(rec.ID)
+		h.clearDeleteError(rec.ID)
+		doneCh <- nil
+	}()
+
+	timer := time.NewTimer(syncTimeout)
+	defer timer.Stop()
+
+	select {
+	case teardownErr := <-doneCh:
+		if teardownErr != nil {
+			httpx.WriteError(w, http.StatusBadGateway, "cleanup_failed", teardownErr.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, DeleteDeploymentResponse{
+			Deleted: true,
+			ID:      id,
+			Status:  "deleted",
+		})
+	case <-timer.C:
+		httpx.WriteJSON(w, http.StatusAccepted, DeleteDeploymentResponse{
+			Deleted: false,
+			ID:      id,
+			Status:  "deleting",
+			Message: "deployment teardown continuing in background",
+		})
+	case <-r.Context().Done():
+		// Client disconnected; background goroutine continues to completion.
 	}
-	if _, err := h.store.DeleteDeployment(r.Context(), id); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func newID(prefix string) string {

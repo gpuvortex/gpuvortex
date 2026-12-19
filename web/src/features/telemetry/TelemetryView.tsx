@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState } from 'react';
-import { Cpu, Database, HardDrive, Rocket, Server } from 'lucide-react';
+import { Activity, Cpu, Database, HardDrive, Rocket, Server, TriangleAlert } from 'lucide-react';
 import { api, type TelemetryOverview } from '../../api/client';
 import { FormError, Panel, StatCard, StatusBadge, type StatTone } from '../../ui';
 
@@ -42,6 +42,9 @@ export function TelemetryView() {
     { label: 'Cached Models', value: data.cachedModels, tone: 'brand', icon: Database, hint: 'Pre-warmed weights' },
   ];
 
+  const prom = data.prometheus;
+  const nodeMetrics = prom?.nodeMetrics ?? [];
+
   return (
     <div className="space-y-6">
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -60,25 +63,101 @@ export function TelemetryView() {
         })}
       </div>
 
+      {data.warnings && data.warnings.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-lg border border-warning/30 bg-warning-bg px-4 py-3 text-xs text-warning space-y-1.5"
+        >
+          {data.warnings.map((w) => (
+            <div key={w} className="flex items-start gap-2">
+              <TriangleAlert className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{w}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       <Panel
         title="Monitoring Stack Components"
-        subtitle="Health and telemetry collection sources discovered across managed clusters."
+        subtitle="Live Service and Deployment discovery across registered Kubernetes clusters."
       >
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 md:grid-cols-3">
           {data.stackComponents.map((comp) => (
             <div
               key={comp.name}
-              className="rounded-lg border border-theme-border bg-theme-bg px-4 py-3 flex items-center justify-between gap-3 min-h-[52px]"
+              className="rounded-lg border border-theme-border bg-theme-bg px-4 py-3 flex flex-col justify-between gap-2.5 min-h-[76px]"
             >
-              <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-theme-text">{comp.name}</div>
-                <div className="text-xs font-mono text-theme-muted">source: {comp.source}</div>
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-theme-text">{comp.name}</div>
+                  <div className="text-xs font-mono text-theme-muted">source: {comp.source}</div>
+                </div>
+                <StatusBadge status={comp.status} />
               </div>
-              <StatusBadge status={comp.status} />
+              {(comp.namespace || comp.serviceName) && (
+                <div className="text-xs font-mono text-accent truncate">
+                  {comp.namespace ? `${comp.namespace}/` : ''}
+                  {comp.serviceName || comp.name}
+                </div>
+              )}
+              {comp.detail && <div className="text-xs text-theme-muted break-words">{comp.detail}</div>}
             </div>
           ))}
         </div>
       </Panel>
+
+      {prom && (
+        <Panel
+          title="Prometheus Metrics Probe"
+          subtitle="Instant PromQL reachability and matched DCGM accelerator telemetry per cluster node."
+          actions={<StatusBadge status={prom.status} />}
+        >
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-theme-muted">
+                <Activity className="h-4 w-4 text-accent shrink-0" aria-hidden="true" />
+                <span>{prom.detail || (prom.reachable ? 'Prometheus reachable' : 'Prometheus not configured')}</span>
+              </div>
+              {prom.endpoint && <span className="font-mono text-theme-text break-all">{prom.endpoint}</span>}
+            </div>
+
+            {nodeMetrics.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-theme-border">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-theme-bg text-theme-muted border-b border-theme-border">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Cluster</th>
+                      <th className="px-3 py-2 font-semibold">Node</th>
+                      <th className="px-3 py-2 font-semibold">Matched Label</th>
+                      <th className="px-3 py-2 font-semibold text-right">GPU Util %</th>
+                      <th className="px-3 py-2 font-semibold text-right">VRAM Used (MiB)</th>
+                      <th className="px-3 py-2 font-semibold text-right">VRAM Free (MiB)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-theme-border">
+                    {nodeMetrics.map((m) => (
+                      <tr key={`${m.clusterId}:${m.nodeName}`} className="bg-theme-card">
+                        <td className="px-3 py-2 text-theme-text">{m.clusterName}</td>
+                        <td className="px-3 py-2 font-mono text-theme-text">{m.nodeName}</td>
+                        <td className="px-3 py-2 font-mono text-theme-muted">{m.matchedLabel || '—'}</td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-right text-theme-text">
+                          {m.gpuUtilizationPct !== undefined ? `${m.gpuUtilizationPct.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-right text-theme-text">
+                          {m.memoryUsedMiB !== undefined ? m.memoryUsedMiB.toFixed(1) : '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-right text-theme-text">
+                          {m.memoryFreeMiB !== undefined ? m.memoryFreeMiB.toFixed(1) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }

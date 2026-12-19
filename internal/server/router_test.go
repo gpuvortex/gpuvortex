@@ -1340,3 +1340,166 @@ func TestModelCacheJobsScanDeleteAndStorageIsolation(t *testing.T) {
 		t.Fatalf("expected PVC preserved after deleting model cache: %v", err)
 	}
 }
+
+func TestNamespacePoolOrphansAsyncDeleteAndTelemetryRoutes(t *testing.T) {
+	ctx := context.Background()
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case q == "1":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1700000000,"1"]}}`))
+		case strings.Contains(q, "DCGM_FI_DEV_GPU_UTIL"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"instance":"POOL-NODE-0.prod.local:9400"},"value":[1700000000,"55.5"]}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}
+	}))
+	defer promSrv.Close()
+
+	var oneReplica int32 = 1
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-node-0"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-run-stale"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "prometheus", Namespace: "monitoring", Labels: map[string]string{"app.kubernetes.io/name": "prometheus"}},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 9090}}},
+		},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "grafana", Namespace: "monitoring", Labels: map[string]string{"app.kubernetes.io/name": "grafana"}},
+			Spec:       appsv1.DeploymentSpec{Replicas: &oneReplica},
+			Status:     appsv1.DeploymentStatus{AvailableReplicas: 1, ReadyReplicas: 1},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.5"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	kc.SetNamespacePoolPrefix("gpuvortex-run-pool-")
+
+	cfg := config.Config{
+		AdminUsername:            "admin",
+		AdminPassword:            "secret",
+		SessionSecret:            []byte("pr15-router-secret"),
+		NamespacePrefix:          "gpuvortex-run-",
+		NamespacePoolMode:        config.NamespacePoolModePool,
+		NamespacePoolPrefix:      "gpuvortex-run-pool-",
+		InstanceID:               "ctrl-router-1",
+		PrometheusURL:            promSrv.URL,
+		DeleteSyncTimeoutSeconds: 1,
+		StorageNamespace:         "gpuvortex-storage",
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+	st := store.NewMemoryStore()
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	// New orphan routes require admin auth.
+	if unauth := doJSON(t, h, http.MethodGet, "/api/v1/deployments/orphans", "", nil); unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on GET /orphans without auth, got %d", unauth.Code)
+	}
+	if unauth := doJSON(t, h, http.MethodPost, "/api/v1/deployments/orphans/clean", "", map[string]any{"clusterId": "x"}); unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on POST /orphans/clean without auth, got %d", unauth.Code)
+	}
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "pool-prod"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+	// Pool mode deployment claims gpuvortex-run-pool-01 with a Lease.
+	depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":      "pooled-qwen",
+		"clusterId": cls.ID,
+		"model":     "Qwen/Qwen3-8B",
+	})
+	if depRes.Code != http.StatusCreated {
+		t.Fatalf("pool create: %d %s", depRes.Code, depRes.Body.String())
+	}
+	var dep store.DeploymentRecord
+	_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+	if dep.Namespace != "gpuvortex-run-pool-01" {
+		t.Fatalf("expected pooled namespace gpuvortex-run-pool-01, got %q", dep.Namespace)
+	}
+
+	// Orphan scan sees only gpuvortex-run-stale (skips active pool lease & gpuvortex-storage).
+	orphansRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/orphans?clusterId="+cls.ID, tok.Token, nil)
+	if orphansRes.Code != http.StatusOK || !strings.Contains(orphansRes.Body.String(), "gpuvortex-run-stale") || strings.Contains(orphansRes.Body.String(), "gpuvortex-run-pool-01") || strings.Contains(orphansRes.Body.String(), "gpuvortex-storage") {
+		t.Fatalf("unexpected orphan list: %d %s", orphansRes.Code, orphansRes.Body.String())
+	}
+
+	// Safe clean removes only gpuvortex-run-stale.
+	cleanRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments/orphans/clean", tok.Token, map[string]any{
+		"clusterId":  cls.ID,
+		"namespaces": []string{"gpuvortex-storage", "gpuvortex-run-pool-01", "gpuvortex-run-stale"},
+	})
+	if cleanRes.Code != http.StatusOK || !strings.Contains(cleanRes.Body.String(), `"deleted":["gpuvortex-run-stale"]`) {
+		t.Fatalf("unexpected orphan clean: %d %s", cleanRes.Code, cleanRes.Body.String())
+	}
+
+	// Telemetry overview returns real probed stack + matched Prometheus metric.
+	telRes := doJSON(t, h, http.MethodGet, "/api/v1/telemetry/overview", tok.Token, nil)
+	if telRes.Code != http.StatusOK {
+		t.Fatalf("telemetry overview: %d %s", telRes.Code, telRes.Body.String())
+	}
+	telBody := telRes.Body.String()
+	if !strings.Contains(telBody, `"serviceName":"prometheus"`) || !strings.Contains(telBody, `"gpuUtilizationPct":55.5`) || !strings.Contains(telBody, `"status":"not_found"`) {
+		t.Fatalf("expected live probed stack and Prometheus GPU metric in overview: %s", telBody)
+	}
+
+	// Deleting deployment releases Lease cleanly and keeps pool namespace intact.
+	delRes := doJSON(t, h, http.MethodDelete, "/api/v1/deployments/"+dep.ID, tok.Token, nil)
+	if delRes.Code != http.StatusOK || !strings.Contains(delRes.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete pooled deployment: %d %s", delRes.Code, delRes.Body.String())
+	}
+	if _, err := typed.CoreV1().Namespaces().Get(ctx, "gpuvortex-run-pool-01", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected pooled namespace preserved after release: %v", err)
+	}
+
+	// Verify async 202 Accepted on slow delete via StubClient through router.
+	stub := k8s.NewStubClient()
+	stub.SetDeleteDelay(1150 * time.Millisecond)
+	stubStore := store.NewMemoryStore()
+	stubRouter := NewRouter(cfg, authSvc, stubStore, stub, nil)
+	stubClsRes := doJSON(t, stubRouter, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "stub-slow"})
+	var stubCls store.ClusterRecord
+	_ = json.Unmarshal(stubClsRes.Body.Bytes(), &stubCls)
+	stubDepRes := doJSON(t, stubRouter, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":      "slow-router-dep",
+		"clusterId": stubCls.ID,
+		"model":     "Qwen/Qwen3-8B",
+	})
+	var stubDep store.DeploymentRecord
+	_ = json.Unmarshal(stubDepRes.Body.Bytes(), &stubDep)
+	slowDel := doJSON(t, stubRouter, http.MethodDelete, "/api/v1/deployments/"+stubDep.ID, tok.Token, nil)
+	if slowDel.Code != http.StatusAccepted || !strings.Contains(slowDel.Body.String(), `"status":"deleting"`) {
+		t.Fatalf("expected 202 Accepted on slow router delete, got %d: %s", slowDel.Code, slowDel.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, found, _ := stubStore.GetDeployment(ctx, stubDep.ID); !found {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, found, _ := stubStore.GetDeployment(ctx, stubDep.ID); found {
+		t.Fatal("expected async router delete to finish in background")
+	}
+}

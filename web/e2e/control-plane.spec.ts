@@ -169,17 +169,33 @@ test('end-to-end cluster, Dynamo deployment, storage, model cache, telemetry, an
   await page.getByRole('button', { name: 'Download to Cache' }).click();
   await expect(page.getByText('Qwen/Qwen3-8B@main')).toBeVisible();
 
-  // 4. Verify live KPI counts and monitoring stack on Telemetry Overview.
+  // 4. Verify live KPI counts and real probed monitoring stack on Telemetry Overview.
   await page.getByRole('button', { name: 'Telemetry' }).click();
   await expectKpi(page, 'Clusters', '1');
   await expectKpi(page, 'Total GPUs', '8');
   await expectKpi(page, 'Dynamo Deployments', '1');
   await expectKpi(page, 'Storage Volumes', '1');
   await expectKpi(page, 'Cached Models', '1');
-  await expect(page.getByRole('heading', { name: 'Monitoring Stack Components' })).toBeVisible();
+  const monitoringPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Monitoring Stack Components' }) });
+  await expect(monitoringPanel).toBeVisible();
+  await expect(monitoringPanel.getByText('monitoring/prometheus-operated', { exact: true })).toBeVisible();
+  await expect(monitoringPanel.getByText('gpu-operator/nvidia-dcgm-exporter', { exact: true })).toBeVisible();
+  await expect(monitoringPanel.getByText('monitoring/grafana', { exact: true })).toBeVisible();
+  await expect(monitoringPanel.getByText('Ready', { exact: true })).toHaveCount(3);
+  await expect(page.getByRole('heading', { name: 'Prometheus Metrics Probe' })).toBeVisible();
+  await expect(page.getByText('Not Configured', { exact: true })).toBeVisible();
 
-  // 5. Clean teardown across deployment, volume, and cluster.
+  // 5. Inspect orphan namespaces (must report 0 while protecting active deployment & gpuvortex-storage), then tear down.
   await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  const orphansPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Orphan Namespaces' }) });
+  await expect(orphansPanel).toBeVisible();
+  await orphansPanel.getByRole('button', { name: 'Inspect Orphans' }).click();
+  await expect(orphansPanel.getByText(/No orphan namespaces detected/)).toBeVisible();
+
   await page.getByRole('button', { name: 'Delete deployment qwen3-8b' }).click();
   await expect(page.getByText('No deployments running yet')).toBeVisible();
 
@@ -196,6 +212,10 @@ test('end-to-end cluster, Dynamo deployment, storage, model cache, telemetry, an
   await expectKpi(page, 'Total GPUs', '0');
   await expectKpi(page, 'Dynamo Deployments', '0');
   await expectKpi(page, 'Storage Volumes', '0');
+  const monitoringPanelAfter = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Monitoring Stack Components' }) });
+  await expect(monitoringPanelAfter.getByText('Not Found', { exact: true })).toHaveCount(3);
 
   assertCleanRuntime(tracker);
 });

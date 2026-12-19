@@ -94,3 +94,11 @@ type DeploymentCreateResponse struct {
 	Preflight *k8s.PlacementPreflightResult `json:"preflight,omitempty"`
 	Capacity  *CapacityEstimateResponse     `json:"capacity,omitempty"`
 }
+
+// DeleteDeploymentResponse reports synchronous (200 OK) or asynchronous (202 Accepted) deployment teardown state.
+type DeleteDeploymentResponse struct {
+	Deleted bool   `json:"deleted"`
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+}

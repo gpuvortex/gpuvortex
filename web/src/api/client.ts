@@ -272,13 +272,94 @@ export interface VolumeScanResponse {
   items: ModelCacheRecord[];
 }
 
+export interface DeleteDeploymentResponse {
+  deleted: boolean;
+  id: string;
+  status: 'deleted' | 'deleting' | string;
+  message?: string;
+}
+
+export interface NamespaceClaim {
+  namespace: string;
+  leaseName: string;
+  holderIdentity: string;
+  clusterId: string;
+  deploymentId: string;
+  state: string;
+  leaseDurationSeconds: number;
+  renewedAt: string;
+  resourceVersion?: string;
+}
+
+export interface OrphanNamespace {
+  clusterId: string;
+  clusterName: string;
+  namespace: string;
+  poolManaged: boolean;
+  phase: string;
+  reason: string;
+  activeLease?: NamespaceClaim;
+  protected: boolean;
+}
+
+export interface OrphanListResponse {
+  items: OrphanNamespace[];
+  warnings?: string[];
+}
+
+export interface OrphanCleanResult {
+  namespace: string;
+  action: 'deleted' | 'would_delete' | 'skipped' | string;
+  reason: string;
+}
+
+export interface CleanOrphansResponse {
+  clusterId: string;
+  dryRun: boolean;
+  deleted: string[];
+  skipped: string[];
+  results: OrphanCleanResult[];
+}
+
+export interface StackComponent {
+  name: string;
+  status: string;
+  source: string;
+  detected?: boolean;
+  namespace?: string;
+  serviceName?: string;
+  endpoint?: string;
+  detail?: string;
+}
+
+export interface NodeGPUMetrics {
+  clusterId: string;
+  clusterName: string;
+  nodeName: string;
+  matchedLabel?: string;
+  gpuUtilizationPct?: number;
+  memoryUsedMiB?: number;
+  memoryFreeMiB?: number;
+}
+
+export interface PrometheusStatus {
+  configured: boolean;
+  reachable: boolean;
+  status: string;
+  endpoint?: string;
+  detail?: string;
+  nodeMetrics?: NodeGPUMetrics[];
+}
+
 export interface TelemetryOverview {
   clusters: number;
   totalGpus: number;
   deployments: number;
   storageVolumes: number;
   cachedModels: number;
-  stackComponents: Array<{ name: string; status: string; source: string }>;
+  stackComponents: StackComponent[];
+  prometheus?: PrometheusStatus;
+  warnings?: string[];
 }
 
 export interface ComponentRuntimeConfig {
@@ -501,7 +582,16 @@ export const api = {
       }
     >('/api/v1/deployments', { method: 'POST', body: JSON.stringify(payload) }),
   deleteDeployment: (id: string) =>
-    request<{ deleted: string }>(`/api/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    request<DeleteDeploymentResponse>(`/api/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listOrphanNamespaces: (clusterId?: string) => {
+    const qs = clusterId ? `?clusterId=${encodeURIComponent(clusterId)}` : '';
+    return request<OrphanListResponse>(`/api/v1/deployments/orphans${qs}`);
+  },
+  cleanOrphanNamespaces: (payload: { clusterId: string; namespaces?: string[]; dryRun?: boolean }) =>
+    request<CleanOrphansResponse>('/api/v1/deployments/orphans/clean', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getDeploymentRuntimeConfig: (id: string) =>
     request<RuntimeConfigResponse>(`/api/v1/deployments/${encodeURIComponent(id)}/runtime-config`),
   patchDeploymentRuntimeConfig: (id: string, payload: RuntimeConfigPatchRequest) =>

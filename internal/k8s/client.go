@@ -283,26 +283,115 @@ type ClusterClient interface {
 	GetJobStatus(ctx context.Context, kubeconfig, namespace, jobName string) (JobStatus, error)
 	DeleteJob(ctx context.Context, kubeconfig, namespace, jobName string) error
 	ScanStorageVolume(ctx context.Context, kubeconfig, namespace, volumeName, volumeKind, volumePath string) ([]VolumeScanArtifact, []string, error)
+	AcquirePoolNamespace(ctx context.Context, kubeconfig, poolPrefix, clusterID, deploymentID, instanceID string) (NamespaceClaim, error)
+	ReleasePoolNamespace(ctx context.Context, kubeconfig string, claim NamespaceClaim) error
+	ListManagedNamespaces(ctx context.Context, kubeconfig, dynamicPrefix, poolPrefix string) ([]ManagedNamespace, error)
+	ProbeMonitoringStack(ctx context.Context, kubeconfig string) ([]MonitoringComponentStatus, []string, error)
 }
 
 // StubClient provides a deterministic in-memory ClusterClient for local dev and tests.
 type StubClient struct {
-	mu              sync.RWMutex
-	manifests       map[string]string
-	jobs            map[string]JobStatus
-	jobRequests     []ModelCacheJobRequest
-	volumeArtifacts map[string]map[string]VolumeScanArtifact
-	scanNodes       []string
-	jobHandler      func(req ModelCacheJobRequest) (JobStatus, bool)
+	mu                   sync.RWMutex
+	manifests            map[string]string
+	jobs                 map[string]JobStatus
+	jobRequests          []ModelCacheJobRequest
+	volumeArtifacts      map[string]map[string]VolumeScanArtifact
+	scanNodes            []string
+	jobHandler           func(req ModelCacheJobRequest) (JobStatus, bool)
+	namespaces           map[string]ManagedNamespace
+	leases               map[string]NamespaceClaim
+	poolConflictOnce     map[string]bool
+	poolLocksMu          sync.Mutex
+	poolLocks            map[string]*sync.Mutex
+	deleteDelay          time.Duration
+	deleteDeploymentHook func(ctx context.Context, target ClusterTarget, namespace, name string) error
+	deleteNamespaceHook  func(ctx context.Context, target ClusterTarget, namespace string) error
+	monitoringComponents []MonitoringComponentStatus
+	monitoringWarnings   []string
+	monitoringErr        error
+	monitoringSet        bool
 }
 
 // NewStubClient returns a StubClient ready for local development and tests.
 func NewStubClient() *StubClient {
 	return &StubClient{
-		manifests:       make(map[string]string),
-		jobs:            make(map[string]JobStatus),
-		volumeArtifacts: make(map[string]map[string]VolumeScanArtifact),
+		manifests:        make(map[string]string),
+		jobs:             make(map[string]JobStatus),
+		volumeArtifacts:  make(map[string]map[string]VolumeScanArtifact),
+		namespaces:       make(map[string]ManagedNamespace),
+		leases:           make(map[string]NamespaceClaim),
+		poolConflictOnce: make(map[string]bool),
+		poolLocks:        make(map[string]*sync.Mutex),
 	}
+}
+
+// InjectPoolConflictSlot causes the next AcquirePoolNamespace attempt on namespace to simulate a 409 Conflict.
+func (c *StubClient) InjectPoolConflictSlot(namespace string) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.poolConflictOnce == nil {
+		c.poolConflictOnce = make(map[string]bool)
+	}
+	c.poolConflictOnce[ns] = true
+	c.mu.Unlock()
+}
+
+// SeedManagedNamespace registers a managed namespace (and optional Lease) inside StubClient for tests.
+func (c *StubClient) SeedManagedNamespace(ns ManagedNamespace) {
+	name := strings.TrimSpace(ns.Name)
+	if name == "" {
+		return
+	}
+	cp := cloneManagedNamespace(ns)
+	if cp.Phase == "" {
+		cp.Phase = "Active"
+	}
+	c.mu.Lock()
+	if c.namespaces == nil {
+		c.namespaces = make(map[string]ManagedNamespace)
+	}
+	if c.leases == nil {
+		c.leases = make(map[string]NamespaceClaim)
+	}
+	c.namespaces[name] = cp
+	if cp.ActiveLease != nil {
+		c.leases[name] = *cp.ActiveLease
+	}
+	c.mu.Unlock()
+}
+
+// SetDeleteDelay configures an artificial teardown delay for testing async 202 Accepted deletion.
+func (c *StubClient) SetDeleteDelay(d time.Duration) {
+	c.mu.Lock()
+	c.deleteDelay = d
+	c.mu.Unlock()
+}
+
+// SetDeleteDeploymentHook overrides DeleteDynamoDeployment behavior in StubClient tests.
+func (c *StubClient) SetDeleteDeploymentHook(fn func(ctx context.Context, target ClusterTarget, namespace, name string) error) {
+	c.mu.Lock()
+	c.deleteDeploymentHook = fn
+	c.mu.Unlock()
+}
+
+// SetDeleteNamespaceHook overrides DeleteNamespace behavior in StubClient tests.
+func (c *StubClient) SetDeleteNamespaceHook(fn func(ctx context.Context, target ClusterTarget, namespace string) error) {
+	c.mu.Lock()
+	c.deleteNamespaceHook = fn
+	c.mu.Unlock()
+}
+
+// SetMonitoringProbeResult overrides ProbeMonitoringStack output in StubClient tests.
+func (c *StubClient) SetMonitoringProbeResult(components []MonitoringComponentStatus, warnings []string, err error) {
+	c.mu.Lock()
+	c.monitoringComponents = cloneMonitoringComponents(components)
+	c.monitoringWarnings = cloneStrings(warnings)
+	c.monitoringErr = err
+	c.monitoringSet = true
+	c.mu.Unlock()
 }
 
 // SetModelCacheJobHandler configures an optional hook to control StubClient.RunModelCacheJob outcomes in tests.
@@ -978,7 +1067,19 @@ func (c *StubClient) ApplyManifest(_ context.Context, _ ClusterTarget, namespace
 	if c.manifests == nil {
 		c.manifests = make(map[string]string)
 	}
+	if c.namespaces == nil {
+		c.namespaces = make(map[string]ManagedNamespace)
+	}
 	c.manifests[ns+"/"+name] = canonical
+	if _, exists := c.namespaces[ns]; !exists {
+		c.namespaces[ns] = ManagedNamespace{
+			Name:              ns,
+			PoolManaged:       strings.HasPrefix(ns, DefaultPoolNamespacePrefix),
+			Phase:             "Active",
+			ActiveDeployments: []string{},
+			Protected:         IsProtectedNamespace(ns, defaultStorageNamespace),
+		}
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -1034,9 +1135,28 @@ func (c *StubClient) WatchDynamoDeployment(ctx context.Context, target ClusterTa
 	return ch, nil
 }
 
-func (c *StubClient) DeleteDynamoDeployment(_ context.Context, _ ClusterTarget, namespace, name string) error {
+func (c *StubClient) DeleteDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) error {
 	if name == "" {
 		name = "dynamo"
+	}
+	c.mu.RLock()
+	delay := c.deleteDelay
+	hook := c.deleteDeploymentHook
+	c.mu.RUnlock()
+
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+	if hook != nil {
+		if err := hook(ctx, target, namespace, name); err != nil {
+			return err
+		}
 	}
 	c.mu.Lock()
 	delete(c.manifests, namespace+"/"+name)
@@ -1207,20 +1327,364 @@ func (c *StubClient) GetPodLogs(_ context.Context, _ string, namespace, podName,
 	}, nil
 }
 
-func (c *StubClient) EnsureNamespace(_ context.Context, _ ClusterTarget, _ string, _ map[string]string) error {
+func (c *StubClient) EnsureNamespace(_ context.Context, _ ClusterTarget, namespace string, labels map[string]string) error {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return errors.New("namespace is required")
+	}
+	c.mu.Lock()
+	if c.namespaces == nil {
+		c.namespaces = make(map[string]ManagedNamespace)
+	}
+	if _, exists := c.namespaces[ns]; !exists {
+		c.namespaces[ns] = ManagedNamespace{
+			Name:              ns,
+			PoolManaged:       strings.HasPrefix(ns, DefaultPoolNamespacePrefix) || labels[LabelNamespacePool] == "true",
+			Phase:             "Active",
+			ActiveDeployments: []string{},
+			Protected:         IsProtectedNamespace(ns, defaultStorageNamespace),
+		}
+	}
+	c.mu.Unlock()
 	return nil
 }
 
-func (c *StubClient) DeleteNamespace(_ context.Context, _ ClusterTarget, namespace string) error {
-	prefix := strings.TrimSpace(namespace) + "/"
+func (c *StubClient) DeleteNamespace(ctx context.Context, target ClusterTarget, namespace string) error {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return errors.New("namespace is required")
+	}
+	if IsProtectedNamespace(ns, defaultStorageNamespace) {
+		return fmt.Errorf("refusing to mutate protected namespace %q", ns)
+	}
+	c.mu.RLock()
+	hook := c.deleteNamespaceHook
+	c.mu.RUnlock()
+	if hook != nil {
+		if err := hook(ctx, target, ns); err != nil {
+			return err
+		}
+	}
+	prefix := ns + "/"
 	c.mu.Lock()
 	for k := range c.manifests {
 		if strings.HasPrefix(k, prefix) {
 			delete(c.manifests, k)
 		}
 	}
+	delete(c.namespaces, ns)
+	delete(c.leases, ns)
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *StubClient) lockPoolCluster(clusterKey string) func() {
+	key := strings.TrimSpace(clusterKey)
+	if key == "" {
+		key = "_default"
+	}
+	c.poolLocksMu.Lock()
+	if c.poolLocks == nil {
+		c.poolLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.poolLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.poolLocks[key] = mu
+	}
+	c.poolLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (c *StubClient) AcquirePoolNamespace(_ context.Context, _, poolPrefix, clusterID, deploymentID, instanceID string) (NamespaceClaim, error) {
+	cid := strings.TrimSpace(clusterID)
+	depID := strings.TrimSpace(deploymentID)
+	if cid == "" {
+		return NamespaceClaim{}, errors.New("clusterID is required to acquire pool namespace")
+	}
+	if depID == "" {
+		return NamespaceClaim{}, errors.New("deploymentID is required to acquire pool namespace")
+	}
+	instID := strings.TrimSpace(instanceID)
+	if instID == "" {
+		instID = "gpuvortex-local"
+	}
+	prefix := strings.TrimSpace(poolPrefix)
+	if prefix == "" {
+		prefix = DefaultPoolNamespacePrefix
+	}
+	if IsProtectedNamespace(prefix+"01", defaultStorageNamespace) {
+		return NamespaceClaim{}, fmt.Errorf("pool namespace prefix %q targets a protected namespace", prefix)
+	}
+
+	unlock := c.lockPoolCluster(cid)
+	defer unlock()
+
+	holder := FormatHolderIdentity(instID, cid, depID)
+	now := time.Now().UTC()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.namespaces == nil {
+		c.namespaces = make(map[string]ManagedNamespace)
+	}
+	if c.leases == nil {
+		c.leases = make(map[string]NamespaceClaim)
+	}
+	if c.poolConflictOnce == nil {
+		c.poolConflictOnce = make(map[string]bool)
+	}
+
+	for slot := 1; slot <= maxPoolSlots; slot++ {
+		nsName := fmt.Sprintf("%s%02d", prefix, slot)
+		if IsProtectedNamespace(nsName, defaultStorageNamespace) {
+			continue
+		}
+		if existingNS, ok := c.namespaces[nsName]; ok {
+			if strings.EqualFold(existingNS.Phase, "Terminating") {
+				continue
+			}
+			if existingNS.ActiveLease != nil && existingNS.ActiveLease.ClusterID != "" && existingNS.ActiveLease.ClusterID != cid {
+				continue
+			}
+		}
+		if c.stubHasManifestInNSLocked(nsName) {
+			continue
+		}
+		if existingLease, ok := c.leases[nsName]; ok {
+			if existingLease.ClusterID != "" && existingLease.ClusterID != cid {
+				continue
+			}
+			expired := isLeaseExpired(existingLease.RenewedAt, existingLease.LeaseDurationSeconds, now)
+			if existingLease.State != NamespaceClaimStateReleased && existingLease.HolderIdentity != "" && !expired {
+				continue
+			}
+		}
+		if c.poolConflictOnce[nsName] {
+			delete(c.poolConflictOnce, nsName)
+			continue
+		}
+
+		rv := fmt.Sprintf("%d", now.UnixNano())
+		claim := NamespaceClaim{
+			Namespace:            nsName,
+			LeaseName:            DefaultNamespaceClaimLeaseName,
+			HolderIdentity:       holder,
+			ClusterID:            cid,
+			DeploymentID:         depID,
+			State:                NamespaceClaimStateOccupied,
+			LeaseDurationSeconds: DefaultLeaseDurationSeconds,
+			RenewedAt:            now,
+			ResourceVersion:      rv,
+		}
+		c.leases[nsName] = claim
+		leaseCopy := claim
+		c.namespaces[nsName] = ManagedNamespace{
+			Name:              nsName,
+			PoolManaged:       true,
+			Phase:             "Active",
+			ActiveDeployments: []string{},
+			ActiveLease:       &leaseCopy,
+			LeaseExpired:      false,
+			Protected:         false,
+		}
+		return claim, nil
+	}
+	return NamespaceClaim{}, fmt.Errorf("no available pool namespaces under prefix %q (checked %d slots)", prefix, maxPoolSlots)
+}
+
+func (c *StubClient) ReleasePoolNamespace(_ context.Context, _ string, claim NamespaceClaim) error {
+	nsName := strings.TrimSpace(claim.Namespace)
+	if nsName == "" {
+		return errors.New("pool namespace is required to release lease")
+	}
+	if IsProtectedNamespace(nsName, defaultStorageNamespace) {
+		return fmt.Errorf("refusing to release protected namespace %q", nsName)
+	}
+	expectedHolder := strings.TrimSpace(claim.HolderIdentity)
+	if expectedHolder == "" {
+		return errors.New("holderIdentity is required to verify lease ownership")
+	}
+
+	unlock := c.lockPoolCluster(claim.ClusterID)
+	defer unlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, ok := c.leases[nsName]
+	if !ok {
+		return fmt.Errorf("verify namespace lease ownership %s/%s: not found", nsName, DefaultNamespaceClaimLeaseName)
+	}
+	now := time.Now().UTC()
+	if current.State == NamespaceClaimStateReleased || current.HolderIdentity == "" {
+		return fmt.Errorf("cannot release pool namespace %q: lease is already released or unowned", nsName)
+	}
+	if current.HolderIdentity != expectedHolder {
+		return fmt.Errorf("cannot release pool namespace %q: lease holder mismatch (held by %q, expected %q)", nsName, current.HolderIdentity, expectedHolder)
+	}
+	if claim.ClusterID != "" && current.ClusterID != "" && current.ClusterID != claim.ClusterID {
+		return fmt.Errorf("cannot release pool namespace %q: cluster ownership mismatch", nsName)
+	}
+	if isLeaseExpired(current.RenewedAt, current.LeaseDurationSeconds, now) {
+		return fmt.Errorf("cannot release pool namespace %q: lease has expired and ownership is no longer valid", nsName)
+	}
+	if c.stubHasManifestInNSLocked(nsName) {
+		return fmt.Errorf("cannot release pool namespace %q: active DynamoGraphDeployment resource(s) still exist", nsName)
+	}
+	current.HolderIdentity = ""
+	current.DeploymentID = ""
+	current.State = NamespaceClaimStateReleased
+	current.RenewedAt = now
+	c.leases[nsName] = current
+	if ns, exists := c.namespaces[nsName]; exists {
+		ns.ActiveLease = nil
+		ns.LeaseExpired = false
+		c.namespaces[nsName] = ns
+	}
+	return nil
+}
+
+func (c *StubClient) ListManagedNamespaces(_ context.Context, _, dynamicPrefix, poolPrefix string) ([]ManagedNamespace, error) {
+	dynPrefix := strings.TrimSpace(dynamicPrefix)
+	if dynPrefix == "" {
+		dynPrefix = "gpuvortex-run-"
+	}
+	pPrefix := strings.TrimSpace(poolPrefix)
+	if pPrefix == "" {
+		pPrefix = DefaultPoolNamespacePrefix
+	}
+	now := time.Now().UTC()
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	names := make(map[string]struct{}, len(c.namespaces)+len(c.manifests))
+	for ns := range c.namespaces {
+		names[ns] = struct{}{}
+	}
+	for k := range c.manifests {
+		if idx := strings.Index(k, "/"); idx > 0 {
+			names[k[:idx]] = struct{}{}
+		}
+	}
+
+	out := make([]ManagedNamespace, 0, len(names))
+	for nsName := range names {
+		isDyn := dynPrefix != "" && strings.HasPrefix(nsName, dynPrefix)
+		isPool := pPrefix != "" && strings.HasPrefix(nsName, pPrefix)
+		base, exists := c.namespaces[nsName]
+		if !isDyn && !isPool && !exists {
+			continue
+		}
+		item := ManagedNamespace{
+			Name:              nsName,
+			PoolManaged:       isPool || base.PoolManaged,
+			Phase:             base.Phase,
+			ActiveDeployments: c.stubManifestNamesInNSLocked(nsName),
+			Protected:         IsProtectedNamespace(nsName, defaultStorageNamespace) || base.Protected,
+		}
+		if item.Phase == "" {
+			item.Phase = "Active"
+		}
+		if len(base.ActiveDeployments) > 0 {
+			item.ActiveDeployments = uniqueSortedStrings(append(item.ActiveDeployments, base.ActiveDeployments...))
+		}
+		if lease, ok := c.leases[nsName]; ok && lease.State != NamespaceClaimStateReleased && lease.HolderIdentity != "" {
+			cp := lease
+			item.ActiveLease = &cp
+			item.LeaseExpired = isLeaseExpired(lease.RenewedAt, lease.LeaseDurationSeconds, now)
+		} else if base.ActiveLease != nil && base.ActiveLease.State != NamespaceClaimStateReleased && base.ActiveLease.HolderIdentity != "" {
+			cp := *base.ActiveLease
+			item.ActiveLease = &cp
+			item.LeaseExpired = base.LeaseExpired || isLeaseExpired(cp.RenewedAt, cp.LeaseDurationSeconds, now)
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+func (c *StubClient) ProbeMonitoringStack(_ context.Context, _ string) ([]MonitoringComponentStatus, []string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.monitoringSet {
+		return cloneMonitoringComponents(c.monitoringComponents), cloneStrings(c.monitoringWarnings), c.monitoringErr
+	}
+	return []MonitoringComponentStatus{
+		{
+			Name:        "prometheus",
+			Detected:    true,
+			Status:      "ready",
+			Namespace:   "monitoring",
+			ServiceName: "prometheus-operated",
+			Endpoint:    "http://prometheus-operated.monitoring.svc.cluster.local:9090",
+			Detail:      "service monitoring/prometheus-operated detected (stub)",
+		},
+		{
+			Name:        "dcgm-exporter",
+			Detected:    true,
+			Status:      "ready",
+			Namespace:   "gpu-operator",
+			ServiceName: "nvidia-dcgm-exporter",
+			Endpoint:    "http://nvidia-dcgm-exporter.gpu-operator.svc.cluster.local:9400",
+			Detail:      "service gpu-operator/nvidia-dcgm-exporter detected (stub)",
+		},
+		{
+			Name:        "grafana",
+			Detected:    true,
+			Status:      "ready",
+			Namespace:   "monitoring",
+			ServiceName: "grafana",
+			Endpoint:    "http://grafana.monitoring.svc.cluster.local:3000",
+			Detail:      "deployment monitoring/grafana ready (1/1 available) (stub)",
+		},
+	}, []string{}, nil
+}
+
+func (c *StubClient) stubHasManifestInNSLocked(ns string) bool {
+	prefix := ns + "/"
+	for k := range c.manifests {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	if rec, ok := c.namespaces[ns]; ok && len(rec.ActiveDeployments) > 0 {
+		return true
+	}
+	return false
+}
+
+func (c *StubClient) stubManifestNamesInNSLocked(ns string) []string {
+	prefix := ns + "/"
+	out := make([]string, 0)
+	for k := range c.manifests {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, strings.TrimPrefix(k, prefix))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cloneManagedNamespace(ns ManagedNamespace) ManagedNamespace {
+	ns.ActiveDeployments = uniqueSortedStrings(ns.ActiveDeployments)
+	if ns.ActiveLease != nil {
+		cp := *ns.ActiveLease
+		ns.ActiveLease = &cp
+	}
+	return ns
+}
+
+func cloneMonitoringComponents(in []MonitoringComponentStatus) []MonitoringComponentStatus {
+	if len(in) == 0 {
+		return []MonitoringComponentStatus{}
+	}
+	out := make([]MonitoringComponentStatus, len(in))
+	copy(out, in)
+	return out
 }
 
 func (c *StubClient) EnsurePVC(_ context.Context, _ ClusterTarget, _ PVCRequest) error {

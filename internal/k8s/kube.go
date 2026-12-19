@@ -70,13 +70,16 @@ type ClientFactory func(kubeconfig string) (ClientBundle, error)
 
 // KubeClient implements ClusterClient against live Kubernetes clusters via client-go.
 type KubeClient struct {
-	defaultKubeconfig string
-	namespacePrefix   string
-	storageNamespace  string
-	factory           ClientFactory
+	defaultKubeconfig   string
+	namespacePrefix     string
+	poolNamespacePrefix string
+	storageNamespace    string
+	factory             ClientFactory
 
-	mu      sync.RWMutex
-	bundles map[string]ClientBundle
+	mu          sync.RWMutex
+	bundles     map[string]ClientBundle
+	poolLocksMu sync.Mutex
+	poolLocks   map[string]*sync.Mutex
 }
 
 // NewKubeClient creates a live ClusterClient using defaultKubeconfig, KUBECONFIG, ~/.kube/config, or in-cluster config.
@@ -88,10 +91,12 @@ func NewKubeClient(defaultKubeconfig, namespacePrefix, storageNamespace string) 
 		storageNamespace = "gpuvortex-storage"
 	}
 	c := &KubeClient{
-		defaultKubeconfig: strings.TrimSpace(defaultKubeconfig),
-		namespacePrefix:   namespacePrefix,
-		storageNamespace:  storageNamespace,
-		bundles:           make(map[string]ClientBundle),
+		defaultKubeconfig:   strings.TrimSpace(defaultKubeconfig),
+		namespacePrefix:     namespacePrefix,
+		poolNamespacePrefix: DefaultPoolNamespacePrefix,
+		storageNamespace:    storageNamespace,
+		bundles:             make(map[string]ClientBundle),
+		poolLocks:           make(map[string]*sync.Mutex),
 	}
 	c.factory = c.buildClientBundle
 	return c
@@ -106,11 +111,24 @@ func NewKubeClientWithFactory(namespacePrefix, storageNamespace string, factory 
 		storageNamespace = "gpuvortex-storage"
 	}
 	return &KubeClient{
-		namespacePrefix:  namespacePrefix,
-		storageNamespace: storageNamespace,
-		factory:          factory,
-		bundles:          make(map[string]ClientBundle),
+		namespacePrefix:     namespacePrefix,
+		poolNamespacePrefix: DefaultPoolNamespacePrefix,
+		storageNamespace:    storageNamespace,
+		factory:             factory,
+		bundles:             make(map[string]ClientBundle),
+		poolLocks:           make(map[string]*sync.Mutex),
 	}
+}
+
+// SetNamespacePoolPrefix configures the prefix recognized for pooled workload namespaces.
+func (c *KubeClient) SetNamespacePoolPrefix(prefix string) {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		p = DefaultPoolNamespacePrefix
+	}
+	c.mu.Lock()
+	c.poolNamespacePrefix = p
+	c.mu.Unlock()
 }
 
 func (c *KubeClient) clientsFor(kubeconfig string) (ClientBundle, error) {
@@ -1627,17 +1645,262 @@ func sanitizeLabelValue(raw string) string {
 	return out
 }
 
+var preferredMonitoringNamespaces = map[string]int{
+	"monitoring":             0,
+	"prometheus":             1,
+	"observability":          2,
+	"kube-prometheus-stack":  3,
+	"metrics":                4,
+	"gpu-operator":           5,
+	"gpu-operator-resources": 6,
+	"nvidia-gpu-operator":    7,
+	"dynamo-system":          8,
+	"gpuvortex-system":       9,
+}
+
+func (c *KubeClient) ProbeMonitoringStack(ctx context.Context, kubeconfig string) ([]MonitoringComponentStatus, []string, error) {
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		warnings             []string
+		servicesForbidden    bool
+		deploymentsForbidden bool
+		services             []corev1.Service
+		deployments          []struct {
+			namespace string
+			name      string
+			labels    map[string]string
+			ready     bool
+			replicas  int32
+			avail     int32
+		}
+	)
+
+	svcList, svcErr := bundle.Typed.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if svcErr != nil {
+		if IsForbiddenError(svcErr) {
+			servicesForbidden = true
+			warnings = append(warnings, "Service discovery restricted by Kubernetes RBAC (403 Forbidden); monitoring endpoints are unverified")
+		} else {
+			return nil, nil, wrapKubeError("list services for monitoring probe", svcErr)
+		}
+	} else if svcList != nil {
+		services = svcList.Items
+	}
+
+	depList, depErr := bundle.Typed.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if depErr != nil {
+		if IsForbiddenError(depErr) {
+			deploymentsForbidden = true
+			warnings = append(warnings, "Deployment discovery restricted by Kubernetes RBAC (403 Forbidden); monitoring readiness is unverified")
+		} else {
+			return nil, nil, wrapKubeError("list deployments for monitoring probe", depErr)
+		}
+	} else if depList != nil {
+		for _, d := range depList.Items {
+			var desired int32 = 1
+			if d.Spec.Replicas != nil {
+				desired = *d.Spec.Replicas
+			}
+			avail := d.Status.AvailableReplicas
+			if d.Status.ReadyReplicas > avail {
+				avail = d.Status.ReadyReplicas
+			}
+			deployments = append(deployments, struct {
+				namespace string
+				name      string
+				labels    map[string]string
+				ready     bool
+				replicas  int32
+				avail     int32
+			}{
+				namespace: d.Namespace,
+				name:      d.Name,
+				labels:    d.Labels,
+				ready:     d.Status.AvailableReplicas > 0 || d.Status.ReadyReplicas > 0,
+				replicas:  desired,
+				avail:     avail,
+			})
+		}
+	}
+
+	// Deterministic namespace/name ordering for consistent selection.
+	sort.Slice(services, func(i, j int) bool {
+		pi, pj := monitoringNSPriority(services[i].Namespace), monitoringNSPriority(services[j].Namespace)
+		if pi != pj {
+			return pi < pj
+		}
+		if services[i].Namespace != services[j].Namespace {
+			return services[i].Namespace < services[j].Namespace
+		}
+		return services[i].Name < services[j].Name
+	})
+	sort.Slice(deployments, func(i, j int) bool {
+		pi, pj := monitoringNSPriority(deployments[i].namespace), monitoringNSPriority(deployments[j].namespace)
+		if pi != pj {
+			return pi < pj
+		}
+		if deployments[i].namespace != deployments[j].namespace {
+			return deployments[i].namespace < deployments[j].namespace
+		}
+		return deployments[i].name < deployments[j].name
+	})
+
+	targets := []string{"prometheus", "dcgm-exporter", "grafana"}
+	results := make([]MonitoringComponentStatus, 0, len(targets))
+
+	for _, comp := range targets {
+		if servicesForbidden && deploymentsForbidden {
+			results = append(results, MonitoringComponentStatus{
+				Name:     comp,
+				Detected: false,
+				Status:   "unverified",
+				Detail:   "RBAC 403 Forbidden prevented probing Services and Deployments",
+			})
+			continue
+		}
+
+		var matchedSvc *corev1.Service
+		for i := range services {
+			if matchesMonitoringComponent(comp, services[i].Name, services[i].Labels) {
+				matchedSvc = &services[i]
+				break
+			}
+		}
+
+		matchedDepIdx := -1
+		anyDepReady := false
+		for i := range deployments {
+			if matchesMonitoringComponent(comp, deployments[i].name, deployments[i].labels) {
+				if matchedDepIdx == -1 || (!deployments[matchedDepIdx].ready && deployments[i].ready) {
+					matchedDepIdx = i
+				}
+				if deployments[i].ready {
+					anyDepReady = true
+				}
+			}
+		}
+
+		switch {
+		case matchedDepIdx != -1:
+			dep := deployments[matchedDepIdx]
+			st := MonitoringComponentStatus{
+				Name:      comp,
+				Detected:  true,
+				Namespace: dep.namespace,
+			}
+			if anyDepReady {
+				st.Status = "ready"
+				st.Detail = fmt.Sprintf("deployment %s/%s ready (%d/%d available)", dep.namespace, dep.name, dep.avail, dep.replicas)
+			} else {
+				st.Status = "degraded"
+				st.Detail = fmt.Sprintf("deployment %s/%s not ready (%d/%d available)", dep.namespace, dep.name, dep.avail, dep.replicas)
+			}
+			if matchedSvc != nil {
+				st.ServiceName = matchedSvc.Name
+				st.Endpoint = formatServiceEndpoint(*matchedSvc)
+				if st.Namespace == "" {
+					st.Namespace = matchedSvc.Namespace
+				}
+			}
+			results = append(results, st)
+		case matchedSvc != nil:
+			results = append(results, MonitoringComponentStatus{
+				Name:        comp,
+				Detected:    true,
+				Status:      "ready",
+				Namespace:   matchedSvc.Namespace,
+				ServiceName: matchedSvc.Name,
+				Endpoint:    formatServiceEndpoint(*matchedSvc),
+				Detail:      fmt.Sprintf("service %s/%s detected", matchedSvc.Namespace, matchedSvc.Name),
+			})
+		case servicesForbidden || deploymentsForbidden:
+			results = append(results, MonitoringComponentStatus{
+				Name:     comp,
+				Detected: false,
+				Status:   "unverified",
+				Detail:   "monitoring discovery partially restricted by Kubernetes RBAC (403 Forbidden)",
+			})
+		default:
+			results = append(results, MonitoringComponentStatus{
+				Name:     comp,
+				Detected: false,
+				Status:   "not_found",
+				Detail:   fmt.Sprintf("no %s Service or Deployment detected in cluster", comp),
+			})
+		}
+	}
+
+	return results, uniqueStrings(warnings), nil
+}
+
+func monitoringNSPriority(ns string) int {
+	if p, ok := preferredMonitoringNamespaces[strings.ToLower(strings.TrimSpace(ns))]; ok {
+		return p
+	}
+	return 100
+}
+
+func matchesMonitoringComponent(component, name string, labels map[string]string) bool {
+	lowerName := strings.ToLower(strings.TrimSpace(name))
+	appName := strings.ToLower(strings.TrimSpace(labels["app.kubernetes.io/name"]))
+	appLabel := strings.ToLower(strings.TrimSpace(labels["app"]))
+	compLabel := strings.ToLower(strings.TrimSpace(labels["app.kubernetes.io/component"]))
+
+	switch component {
+	case "prometheus":
+		for _, excluded := range []string{"alertmanager", "operator", "node-exporter", "blackbox", "pushgateway", "adapter", "kube-state"} {
+			if strings.Contains(lowerName, excluded) || strings.Contains(appName, excluded) {
+				return false
+			}
+		}
+		if appName == "prometheus" || appLabel == "prometheus" || compLabel == "prometheus" {
+			return true
+		}
+		return strings.Contains(lowerName, "prometheus")
+	case "dcgm-exporter":
+		if appName == "dcgm-exporter" || appName == "nvidia-dcgm-exporter" || appLabel == "dcgm-exporter" || appLabel == "nvidia-dcgm-exporter" {
+			return true
+		}
+		return strings.Contains(lowerName, "dcgm-exporter") || strings.Contains(lowerName, "dcgm")
+	case "grafana":
+		for _, excluded := range []string{"operator", "agent", "alloy", "loki", "tempo"} {
+			if strings.Contains(lowerName, excluded) || strings.Contains(appName, excluded) {
+				return false
+			}
+		}
+		if appName == "grafana" || appLabel == "grafana" {
+			return true
+		}
+		return strings.Contains(lowerName, "grafana")
+	default:
+		return false
+	}
+}
+
+func formatServiceEndpoint(svc corev1.Service) string {
+	host := fmt.Sprintf("%s.%s.svc.cluster.local", svc.Name, svc.Namespace)
+	if len(svc.Spec.Ports) > 0 && svc.Spec.Ports[0].Port > 0 {
+		return fmt.Sprintf("http://%s:%d", host, svc.Spec.Ports[0].Port)
+	}
+	return "http://" + host
+}
+
 func (c *KubeClient) validateWorkloadNamespace(namespace string) error {
 	if namespace == "" {
 		return errors.New("namespace is required")
 	}
-	if _, protected := protectedNamespaces[namespace]; protected || namespace == c.storageNamespace {
+	if IsProtectedNamespace(namespace, c.storageNamespace) {
 		return fmt.Errorf("refusing to mutate protected namespace %q", namespace)
 	}
-	if !strings.HasPrefix(namespace, c.namespacePrefix) {
-		return fmt.Errorf("workload namespace %q must have prefix %q", namespace, c.namespacePrefix)
+	poolPrefix := c.effectivePoolPrefix("")
+	if strings.HasPrefix(namespace, c.namespacePrefix) || (poolPrefix != "" && strings.HasPrefix(namespace, poolPrefix)) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("workload namespace %q must have prefix %q or %q", namespace, c.namespacePrefix, poolPrefix)
 }
 
 func decodeDynamoManifest(manifest string) (*unstructured.Unstructured, error) {
