@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -19,22 +21,32 @@ const (
 
 	StoreModeMemory = "memory"
 	StoreModeSQLite = "sqlite"
+
+	NamespacePoolModeDynamic        = "dynamic"
+	NamespacePoolModePool           = "pool"
+	DefaultNamespacePoolPrefix      = "gpuvortex-run-pool-"
+	DefaultDeleteSyncTimeoutSeconds = 45
 )
 
 // Config holds runtime settings loaded from GPUVORTEX_* environment variables and CLI flags.
 type Config struct {
-	Addr             string
-	AdminUsername    string
-	AdminPassword    string
-	UsingDefaultPass bool
-	SessionSecret    []byte
-	NamespacePrefix  string
-	StorageNamespace string
-	StaticDir        string
-	K8sMode          string
-	Kubeconfig       string
-	StoreMode        string
-	SQLitePath       string
+	Addr                     string
+	AdminUsername            string
+	AdminPassword            string
+	UsingDefaultPass         bool
+	SessionSecret            []byte
+	NamespacePrefix          string
+	NamespacePoolMode        string
+	NamespacePoolPrefix      string
+	InstanceID               string
+	PrometheusURL            string
+	DeleteSyncTimeoutSeconds int
+	StorageNamespace         string
+	StaticDir                string
+	K8sMode                  string
+	Kubeconfig               string
+	StoreMode                string
+	SQLitePath               string
 }
 
 // Load reads Config from the process environment with safe development defaults.
@@ -75,19 +87,42 @@ func Load() Config {
 		kubeconfig = strings.TrimSpace(os.Getenv("KUBECONFIG"))
 	}
 
+	poolMode := strings.ToLower(strings.TrimSpace(envOr("GPUVORTEX_NAMESPACE_POOL_MODE", NamespacePoolModeDynamic)))
+	poolPrefix := strings.TrimSpace(envOr("GPUVORTEX_NAMESPACE_POOL_PREFIX", DefaultNamespacePoolPrefix))
+	instanceID := strings.TrimSpace(os.Getenv("GPUVORTEX_INSTANCE_ID"))
+	if instanceID == "" {
+		instanceID = defaultInstanceID()
+	}
+	prometheusURL := strings.TrimRight(strings.TrimSpace(os.Getenv("GPUVORTEX_PROMETHEUS_URL")), "/")
+
+	deleteSyncTimeout := DefaultDeleteSyncTimeoutSeconds
+	if raw := strings.TrimSpace(os.Getenv("GPUVORTEX_DELETE_SYNC_TIMEOUT_SECONDS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			deleteSyncTimeout = -1
+		} else {
+			deleteSyncTimeout = parsed
+		}
+	}
+
 	return Config{
-		Addr:             envOr("GPUVORTEX_ADDR", ":8080"),
-		AdminUsername:    envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
-		AdminPassword:    adminPass,
-		UsingDefaultPass: usingDefault,
-		SessionSecret:    secret,
-		NamespacePrefix:  envOr("GPUVORTEX_NAMESPACE_PREFIX", "gpuvortex-run-"),
-		StorageNamespace: envOr("GPUVORTEX_STORAGE_NAMESPACE", "gpuvortex-storage"),
-		StaticDir:        os.Getenv("GPUVORTEX_STATIC_DIR"),
-		K8sMode:          k8sMode,
-		Kubeconfig:       kubeconfig,
-		StoreMode:        storeMode,
-		SQLitePath:       sqlitePath,
+		Addr:                     envOr("GPUVORTEX_ADDR", ":8080"),
+		AdminUsername:            envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
+		AdminPassword:            adminPass,
+		UsingDefaultPass:         usingDefault,
+		SessionSecret:            secret,
+		NamespacePrefix:          envOr("GPUVORTEX_NAMESPACE_PREFIX", "gpuvortex-run-"),
+		NamespacePoolMode:        poolMode,
+		NamespacePoolPrefix:      poolPrefix,
+		InstanceID:               instanceID,
+		PrometheusURL:            prometheusURL,
+		DeleteSyncTimeoutSeconds: deleteSyncTimeout,
+		StorageNamespace:         envOr("GPUVORTEX_STORAGE_NAMESPACE", "gpuvortex-storage"),
+		StaticDir:                os.Getenv("GPUVORTEX_STATIC_DIR"),
+		K8sMode:                  k8sMode,
+		Kubeconfig:               kubeconfig,
+		StoreMode:                storeMode,
+		SQLitePath:               sqlitePath,
 	}
 }
 
@@ -101,6 +136,11 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username")
 	fs.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password")
 	fs.StringVar(&cfg.NamespacePrefix, "namespace-prefix", cfg.NamespacePrefix, "Workload namespace prefix")
+	fs.StringVar(&cfg.NamespacePoolMode, "namespace-pool-mode", cfg.NamespacePoolMode, "Namespace allocation mode: dynamic or pool")
+	fs.StringVar(&cfg.NamespacePoolPrefix, "namespace-pool-prefix", cfg.NamespacePoolPrefix, "Pooled namespace prefix")
+	fs.StringVar(&cfg.InstanceID, "instance-id", cfg.InstanceID, "Control-plane instance identifier for namespace Lease ownership")
+	fs.StringVar(&cfg.PrometheusURL, "prometheus-url", cfg.PrometheusURL, "Optional Prometheus base URL for live telemetry probing")
+	fs.IntVar(&cfg.DeleteSyncTimeoutSeconds, "delete-sync-timeout-seconds", cfg.DeleteSyncTimeoutSeconds, "Seconds to wait synchronously for deployment deletion before returning 202")
 	fs.StringVar(&cfg.StorageNamespace, "storage-namespace", cfg.StorageNamespace, "Storage namespace")
 	fs.StringVar(&cfg.StaticDir, "static-dir", cfg.StaticDir, "Built frontend static directory")
 	fs.StringVar(&cfg.K8sMode, "k8s-mode", cfg.K8sMode, "Kubernetes client mode: stub or kube")
@@ -135,7 +175,46 @@ func LoadFromArgs(args []string) (Config, error) {
 		return Config{}, fmt.Errorf("unsupported store mode %q (expected %q or %q)", cfg.StoreMode, StoreModeMemory, StoreModeSQLite)
 	}
 
+	cfg.NamespacePoolMode = strings.ToLower(strings.TrimSpace(cfg.NamespacePoolMode))
+	switch cfg.NamespacePoolMode {
+	case NamespacePoolModeDynamic, NamespacePoolModePool:
+	default:
+		return Config{}, fmt.Errorf("unsupported namespace pool mode %q (expected %q or %q)", cfg.NamespacePoolMode, NamespacePoolModeDynamic, NamespacePoolModePool)
+	}
+
+	cfg.NamespacePoolPrefix = strings.TrimSpace(cfg.NamespacePoolPrefix)
+	if cfg.NamespacePoolPrefix == "" {
+		cfg.NamespacePoolPrefix = DefaultNamespacePoolPrefix
+	}
+
+	cfg.InstanceID = strings.TrimSpace(cfg.InstanceID)
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = defaultInstanceID()
+	}
+
+	if cfg.DeleteSyncTimeoutSeconds < 1 {
+		return Config{}, fmt.Errorf("delete sync timeout seconds must be >= 1, got %d", cfg.DeleteSyncTimeoutSeconds)
+	}
+
+	cfg.PrometheusURL = strings.TrimRight(strings.TrimSpace(cfg.PrometheusURL), "/")
+	if cfg.PrometheusURL != "" {
+		u, err := url.Parse(cfg.PrometheusURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return Config{}, fmt.Errorf("invalid prometheus URL: must be an absolute http:// or https:// URL with host")
+		}
+	}
+
 	return cfg, nil
+}
+
+func defaultInstanceID() string {
+	host, err := os.Hostname()
+	if err == nil {
+		if trimmed := strings.TrimSpace(host); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "gpuvortex-local"
 }
 
 func envOr(key, fallback string) string {

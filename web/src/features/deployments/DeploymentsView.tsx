@@ -10,6 +10,8 @@ import {
   Minus,
   Rocket,
   Scale,
+  Search,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   TriangleAlert,
@@ -18,10 +20,12 @@ import {
   api,
   type AutoscalingConfig,
   type CapacityEstimateResponse,
+  type CleanOrphansResponse,
   type ClusterRecord,
   type DeploymentPlanResponse,
   type DeploymentRecord,
   type DeploymentRoles,
+  type OrphanNamespace,
   type RoleConfig,
   type VolumeRecord,
 } from '../../api/client';
@@ -202,6 +206,13 @@ export function DeploymentsView() {
   const [deploying, setDeploying] = useState(false);
   const [runtimeConfigDep, setRuntimeConfigDep] = useState<DeploymentRecord | null>(null);
   const [diagnosticsDep, setDiagnosticsDep] = useState<DeploymentRecord | null>(null);
+  const [deleteBanner, setDeleteBanner] = useState('');
+  const [orphans, setOrphans] = useState<OrphanNamespace[] | null>(null);
+  const [orphanWarnings, setOrphanWarnings] = useState<string[]>([]);
+  const [orphanCleanResult, setOrphanCleanResult] = useState<CleanOrphansResponse | null>(null);
+  const [orphanError, setOrphanError] = useState('');
+  const [scanningOrphans, setScanningOrphans] = useState(false);
+  const [cleaningOrphans, setCleaningOrphans] = useState(false);
   const estimateSeqRef = useRef(0);
 
   const clusterVolumes = useMemo(
@@ -261,6 +272,21 @@ export function DeploymentsView() {
   useEffect(() => {
     refresh().catch((err: unknown) => setError(err instanceof Error ? err.message : 'Load failed'));
   }, [refresh]);
+
+  const hasDeleting = useMemo(
+    () => deployments.some((d) => d.status.trim().toLowerCase() === 'deleting'),
+    [deployments],
+  );
+
+  useEffect(() => {
+    if (!hasDeleting) return;
+    const timer = window.setInterval(() => {
+      refresh().catch(() => {
+        // Keep polling gracefully while teardown continues in background.
+      });
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasDeleting, refresh]);
 
   useEffect(() => {
     if (modelCacheVolumeId && !clusterVolumes.some((v) => v.id === modelCacheVolumeId)) {
@@ -383,8 +409,61 @@ export function DeploymentsView() {
   }
 
   async function handleDelete(id: string) {
-    await api.deleteDeployment(id);
-    await refresh();
+    setError('');
+    setDeleteBanner('');
+    try {
+      const res = await api.deleteDeployment(id);
+      if (res.status === 'deleting' || !res.deleted) {
+        setDeleteBanner(res.message || `Deployment ${res.id} teardown continuing in background.`);
+      }
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed');
+    }
+  }
+
+  async function handleInspectOrphans() {
+    setOrphanError('');
+    setOrphanCleanResult(null);
+    setScanningOrphans(true);
+    try {
+      const res = await api.listOrphanNamespaces(clusterId || undefined);
+      setOrphans(res.items);
+      setOrphanWarnings(res.warnings ?? []);
+    } catch (err) {
+      setOrphanError(err instanceof Error ? err.message : 'Orphan scan failed');
+    } finally {
+      setScanningOrphans(false);
+    }
+  }
+
+  async function handleCleanOrphans(dryRun: boolean) {
+    if (!clusterId) {
+      setOrphanError('Select a target cluster before cleaning orphan namespaces.');
+      return;
+    }
+    setOrphanError('');
+    setCleaningOrphans(true);
+    try {
+      const candidateNames = (orphans ?? [])
+        .filter((o) => o.clusterId === clusterId)
+        .map((o) => o.namespace);
+      const res = await api.cleanOrphanNamespaces({
+        clusterId,
+        namespaces: candidateNames.length > 0 ? candidateNames : undefined,
+        dryRun,
+      });
+      setOrphanCleanResult(res);
+      if (!dryRun) {
+        const refreshed = await api.listOrphanNamespaces(clusterId);
+        setOrphans(refreshed.items);
+        setOrphanWarnings(refreshed.warnings ?? []);
+      }
+    } catch (err) {
+      setOrphanError(err instanceof Error ? err.message : 'Orphan cleanup failed');
+    } finally {
+      setCleaningOrphans(false);
+    }
   }
 
   const capacityBlocked = capacity !== null && !capacity.valid;
@@ -746,6 +825,15 @@ export function DeploymentsView() {
         subtitle={`${deployments.length} Dynamo workload${deployments.length === 1 ? '' : 's'} registered`}
         padding="none"
       >
+        {deleteBanner && (
+          <div
+            role="status"
+            className="mx-5 mt-4 rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning flex items-center gap-2"
+          >
+            <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{deleteBanner}</span>
+          </div>
+        )}
         {deployments.length === 0 ? (
           <EmptyState
             icon={<Rocket className="h-5 w-5" />}
@@ -820,7 +908,8 @@ export function DeploymentsView() {
                     variant="ghost"
                     size="icon"
                     onClick={() => handleDelete(dep.id)}
-                    title="Delete deployment"
+                    disabled={dep.status.trim().toLowerCase() === 'deleting'}
+                    title={dep.status.trim().toLowerCase() === 'deleting' ? 'Teardown in progress' : 'Delete deployment'}
                     aria-label={`Delete deployment ${dep.name}`}
                     className="hover:text-danger hover:bg-danger-bg shrink-0"
                   >
@@ -831,6 +920,108 @@ export function DeploymentsView() {
             ))}
           </div>
         )}
+      </Panel>
+
+      <Panel
+        title="Orphan Namespaces"
+        subtitle="Inspect unreferenced workload namespaces while strictly protecting active Leases, active deployments, gpuvortex-storage, and system namespaces."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={handleInspectOrphans}
+              isLoading={scanningOrphans}
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Inspect Orphans</span>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={() => handleCleanOrphans(true)}
+              disabled={!clusterId}
+              isLoading={cleaningOrphans}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Dry Run Cleanup</span>
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              size="xs"
+              onClick={() => handleCleanOrphans(false)}
+              disabled={!clusterId || !orphans || orphans.length === 0}
+              isLoading={cleaningOrphans}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Clean Orphans</span>
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          {orphanError && <FormError message={orphanError} />}
+          {orphanWarnings.length > 0 && (
+            <div className="rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning space-y-1">
+              {orphanWarnings.map((w) => (
+                <div key={w} className="flex items-start gap-1.5">
+                  <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {orphanCleanResult && (
+            <div
+              role="status"
+              className="rounded-lg border border-theme-border bg-theme-bg px-3 py-2 text-xs text-theme-text space-y-1"
+            >
+              <div className="font-semibold tabular-nums">
+                {orphanCleanResult.dryRun ? 'Dry run complete' : 'Cleanup complete'}: {orphanCleanResult.deleted.length} deleted,{' '}
+                {orphanCleanResult.skipped.length} protected/skipped ({orphanCleanResult.results.length} evaluated).
+              </div>
+              {orphanCleanResult.results.length > 0 && (
+                <div className="font-mono text-theme-muted">
+                  {orphanCleanResult.results.map((r) => `${r.namespace}: ${r.action} (${r.reason})`).join(' · ')}
+                </div>
+              )}
+            </div>
+          )}
+          {orphans === null ? (
+            <p className="text-xs text-theme-muted">
+              Run <span className="font-semibold text-theme-text">Inspect Orphans</span> to scan dynamic and Lease-pooled namespaces on the selected cluster.
+            </p>
+          ) : orphans.length === 0 ? (
+            <div className="flex items-center gap-2 text-xs text-ready">
+              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>No orphan namespaces detected. Active deployments, live Leases, gpuvortex-storage, and system namespaces remain protected.</span>
+            </div>
+          ) : (
+            <div className="divide-y divide-theme-border rounded-lg border border-theme-border">
+              {orphans.map((o) => (
+                <div
+                  key={`${o.clusterId}:${o.namespace}`}
+                  className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 bg-theme-bg text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-theme-text">{o.namespace}</span>
+                      <Badge tone={o.poolManaged ? 'info' : 'neutral'} size="xs">
+                        {o.poolManaged ? 'Pool Slot' : 'Dynamic'}
+                      </Badge>
+                      <span className="text-theme-muted">{o.clusterName}</span>
+                    </div>
+                    <div className="text-theme-muted">{o.reason}</div>
+                  </div>
+                  <StatusBadge status="warning" label="Orphan" />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </Panel>
 
       {runtimeConfigDep && (

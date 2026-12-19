@@ -55,7 +55,9 @@ func main() {
 	var k8sClient k8s.ClusterClient
 	switch cfg.K8sMode {
 	case config.K8sModeKube:
-		k8sClient = k8s.NewKubeClient(cfg.Kubeconfig, cfg.NamespacePrefix, cfg.StorageNamespace)
+		kc := k8s.NewKubeClient(cfg.Kubeconfig, cfg.NamespacePrefix, cfg.StorageNamespace)
+		kc.SetNamespacePoolPrefix(cfg.NamespacePoolPrefix)
+		k8sClient = kc
 	default:
 		k8sClient = k8s.NewStubClient()
 	}
@@ -75,6 +77,9 @@ func main() {
 			"k8sMode", cfg.K8sMode,
 			"storeMode", cfg.StoreMode,
 			"namespacePrefix", cfg.NamespacePrefix,
+			"namespacePoolMode", cfg.NamespacePoolMode,
+			"namespacePoolPrefix", cfg.NamespacePoolPrefix,
+			"instanceId", cfg.InstanceID,
 			"storageNamespace", cfg.StorageNamespace,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

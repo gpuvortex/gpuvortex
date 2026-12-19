@@ -71,8 +71,11 @@ const STATUS_MAP: Record<string, { tone: BadgeTone; label: string }> = {
   unverified: { tone: 'warning', label: 'Unverified' },
   pressured: { tone: 'warning', label: 'Pressured' },
   unschedulable: { tone: 'warning', label: 'Unschedulable' },
+  not_found: { tone: 'neutral', label: 'Not Found' },
+  not_configured: { tone: 'neutral', label: 'Not Configured' },
   offline: { tone: 'danger', label: 'Offline' },
   'not-ready': { tone: 'danger', label: 'Not Ready' },
+  delete_failed: { tone: 'danger', label: 'Delete Failed' },
   failed: { tone: 'danger', label: 'Failed' },
   error: { tone: 'danger', label: 'Error' },
 };

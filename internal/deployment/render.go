@@ -409,6 +409,23 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 		slug = sanitizeDNS(norm.model)
 	}
 	namespace := trimDNS(namespacePrefix+slug, 63)
+	return renderDynamoGraphNormalized(req, norm, namespace)
+}
+
+// RenderDynamoGraphInNamespace validates req and renders a DynamoGraphDeployment into an explicit namespace (e.g. a claimed pool slot).
+func RenderDynamoGraphInNamespace(req CreateDeploymentRequest, namespace string) (RenderedManifest, error) {
+	norm, err := normalizeDeploymentRequest(req)
+	if err != nil {
+		return RenderedManifest{}, err
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return RenderedManifest{}, fmt.Errorf("namespace is required")
+	}
+	return renderDynamoGraphNormalized(req, norm, trimDNS(ns, 63))
+}
+
+func renderDynamoGraphNormalized(req CreateDeploymentRequest, norm normalizedDeployment, namespace string) (RenderedManifest, error) {
 
 	safeTaints := k8s.FilterSafeStaticTolerations(req.Tolerations)
 	tolerations := buildPodTolerations(safeTaints)

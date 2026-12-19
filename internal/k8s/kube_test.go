@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1492,5 +1494,346 @@ func TestStubClientModelCacheJobParity(t *testing.T) {
 	afterDel, _, err := stub.ScanStorageVolume(ctx, "", "gpuvortex-storage", "vol-1", "nfs", "/mnt/nfs")
 	if err != nil || len(afterDel) != 0 {
 		t.Fatalf("expected 0 artifacts after delete job, got %+v err=%v", afterDel, err)
+	}
+}
+
+func TestKubeClientLeasePoolAcquireCASConflictIsolationAndRelease(t *testing.T) {
+	ctx := context.Background()
+	client, typed, _ := newFakeKubeClient()
+
+	// Seed slot 01 owned by a different cluster -> must be skipped.
+	foreignClusterNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpuvortex-run-pool-01",
+			Labels: map[string]string{
+				managedByLabelKey:  managedByLabelValue,
+				LabelNamespacePool: "true",
+				LabelPoolClusterID: "cls-foreign",
+			},
+			Annotations: map[string]string{
+				AnnotationClaimClusterID: "cls-foreign",
+			},
+		},
+	}
+	if _, err := typed.CoreV1().Namespaces().Create(ctx, foreignClusterNS, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed foreign ns: %v", err)
+	}
+
+	// Simulate 409 Conflict on Lease create for slot 02 -> must automatically advance to slot 03.
+	conflictFired := false
+	typed.PrependReactor("create", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "gpuvortex-run-pool-02" && !conflictFired {
+			conflictFired = true
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, DefaultNamespaceClaimLeaseName, errors.New("slot busy"))
+		}
+		return false, nil, nil
+	})
+
+	claim1, err := client.AcquirePoolNamespace(ctx, "", "gpuvortex-run-pool-", "cls-a", "dep-1", "inst-1")
+	if err != nil {
+		t.Fatalf("AcquirePoolNamespace claim1: %v", err)
+	}
+	if !conflictFired {
+		t.Fatal("expected CAS 409 reactor to fire on gpuvortex-run-pool-02")
+	}
+	if claim1.Namespace != "gpuvortex-run-pool-03" || claim1.HolderIdentity != "inst-1:cls-a:dep-1" || claim1.State != NamespaceClaimStateOccupied {
+		t.Fatalf("unexpected claim1: %+v", claim1)
+	}
+
+	// Apply a DynamoGraphDeployment into slot 03; release MUST fail while CR exists.
+	manifest := `{"apiVersion":"nvidia.com/v1beta1","kind":"DynamoGraphDeployment","metadata":{"name":"dynamo","namespace":"gpuvortex-run-pool-03"},"spec":{"backendFramework":"vllm"}}`
+	if err := client.ApplyManifest(ctx, ClusterTarget{ID: "cls-a"}, claim1.Namespace, manifest); err != nil {
+		t.Fatalf("ApplyManifest into pool ns: %v", err)
+	}
+	if err := client.ReleasePoolNamespace(ctx, "", claim1); err == nil || !strings.Contains(err.Error(), "still exist") {
+		t.Fatalf("expected ReleasePoolNamespace to refuse while CR exists, got %v", err)
+	}
+
+	// Wrong holder or wrong cluster MUST be rejected on release even after CR deletion.
+	if err := client.DeleteDynamoDeployment(ctx, ClusterTarget{ID: "cls-a"}, claim1.Namespace, "dynamo"); err != nil {
+		t.Fatalf("DeleteDynamoDeployment: %v", err)
+	}
+	wrongHolder := claim1
+	wrongHolder.HolderIdentity = "inst-2:cls-a:dep-other"
+	if err := client.ReleasePoolNamespace(ctx, "", wrongHolder); err == nil || !strings.Contains(err.Error(), "holder mismatch") {
+		t.Fatalf("expected holder mismatch error, got %v", err)
+	}
+	wrongCluster := claim1
+	wrongCluster.ClusterID = "cls-b"
+	if err := client.ReleasePoolNamespace(ctx, "", wrongCluster); err == nil || !strings.Contains(err.Error(), "cluster ownership mismatch") {
+		t.Fatalf("expected cluster ownership mismatch error, got %v", err)
+	}
+
+	// Valid release succeeds once CR is gone and caller still owns valid Lease.
+	if err := client.ReleasePoolNamespace(ctx, "", claim1); err != nil {
+		t.Fatalf("ReleasePoolNamespace valid: %v", err)
+	}
+
+	// Releasing again fails because Lease is now released.
+	if err := client.ReleasePoolNamespace(ctx, "", claim1); err == nil {
+		t.Fatal("expected error releasing an already-released lease")
+	}
+
+	// Re-acquire reuses slot 02 (released/no lease now) or slot 03 via CAS update; test CAS 409 on Lease Update too.
+	updateConflictFired := false
+	// Occupy slot 02 with an expired lease for cls-a so Acquire attempts an Update CAS on slot 02.
+	expiredTime := metav1.NewMicroTime(time.Now().UTC().Add(-10 * time.Minute))
+	var dur int32 = 60
+	expiredHolder := "inst-old:cls-a:dep-old"
+	_, err = typed.CoordinationV1().Leases("gpuvortex-run-pool-02").Create(ctx, &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      DefaultNamespaceClaimLeaseName,
+			Namespace: "gpuvortex-run-pool-02",
+			Annotations: map[string]string{
+				AnnotationClaimClusterID: "cls-a",
+				AnnotationClaimState:     NamespaceClaimStateOccupied,
+			},
+		},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &expiredHolder,
+			LeaseDurationSeconds: &dur,
+			RenewTime:            &expiredTime,
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("seed expired lease on slot 02: %v", err)
+	}
+	typed.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "gpuvortex-run-pool-02" && !updateConflictFired {
+			updateConflictFired = true
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, DefaultNamespaceClaimLeaseName, errors.New("rv mismatch"))
+		}
+		return false, nil, nil
+	})
+
+	claim2, err := client.AcquirePoolNamespace(ctx, "", "gpuvortex-run-pool-", "cls-a", "dep-2", "inst-1")
+	if err != nil {
+		t.Fatalf("AcquirePoolNamespace claim2: %v", err)
+	}
+	if !updateConflictFired {
+		t.Fatal("expected CAS update 409 reactor to fire on gpuvortex-run-pool-02")
+	}
+	if claim2.Namespace != "gpuvortex-run-pool-03" {
+		t.Fatalf("expected claim2 to fall back to released slot gpuvortex-run-pool-03, got %s", claim2.Namespace)
+	}
+
+	// Concurrent acquisitions on same cluster must yield distinct namespaces (serialized, zero race).
+	var wg sync.WaitGroup
+	results := make(chan NamespaceClaim, 4)
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cl, acqErr := client.AcquirePoolNamespace(ctx, "", "gpuvortex-run-pool-", "cls-c", fmt.Sprintf("dep-c-%d", idx), "inst-1")
+			if acqErr != nil {
+				errs <- acqErr
+				return
+			}
+			results <- cl
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent AcquirePoolNamespace error: %v", e)
+	}
+	seenNS := make(map[string]bool)
+	for cl := range results {
+		if seenNS[cl.Namespace] {
+			t.Fatalf("duplicate namespace claimed concurrently: %s", cl.Namespace)
+		}
+		seenNS[cl.Namespace] = true
+	}
+}
+
+func TestKubeClientListManagedNamespaces(t *testing.T) {
+	ctx := context.Background()
+	client, typed, _ := newFakeKubeClient(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-run-orphan"}},
+	)
+	claim, err := client.AcquirePoolNamespace(ctx, "", "gpuvortex-run-pool-", "cls-1", "dep-1", "inst-1")
+	if err != nil {
+		t.Fatalf("AcquirePoolNamespace: %v", err)
+	}
+	// Seed a CR inside a dynamic namespace.
+	manifest := `{"apiVersion":"nvidia.com/v1beta1","kind":"DynamoGraphDeployment","metadata":{"name":"dynamo","namespace":"gpuvortex-run-active"},"spec":{"backendFramework":"vllm"}}`
+	if err := client.ApplyManifest(ctx, ClusterTarget{ID: "cls-1"}, "gpuvortex-run-active", manifest); err != nil {
+		t.Fatalf("ApplyManifest active: %v", err)
+	}
+	// Mark another namespace protected-check only via non-matching name; ensure kube-system & storage are excluded.
+	_ = typed
+
+	managed, err := client.ListManagedNamespaces(ctx, "", "gpuvortex-run-", "gpuvortex-run-pool-")
+	if err != nil {
+		t.Fatalf("ListManagedNamespaces: %v", err)
+	}
+	byName := make(map[string]ManagedNamespace, len(managed))
+	for _, m := range managed {
+		byName[m.Name] = m
+	}
+	if _, found := byName["kube-system"]; found {
+		t.Fatal("kube-system must not appear in managed workload namespaces")
+	}
+	if _, found := byName["gpuvortex-storage"]; found {
+		t.Fatal("gpuvortex-storage must not appear in managed workload namespaces")
+	}
+	if got := byName[claim.Namespace]; !got.PoolManaged || got.ActiveLease == nil || got.LeaseExpired {
+		t.Fatalf("expected active pool lease on %s, got %+v", claim.Namespace, got)
+	}
+	if got := byName["gpuvortex-run-active"]; len(got.ActiveDeployments) != 1 || got.ActiveDeployments[0] != "dynamo" {
+		t.Fatalf("expected active CR on gpuvortex-run-active, got %+v", got)
+	}
+	if got := byName["gpuvortex-run-orphan"]; got.ActiveLease != nil || len(got.ActiveDeployments) != 0 || got.Protected {
+		t.Fatalf("expected clean orphan candidate, got %+v", got)
+	}
+}
+
+func TestKubeClientProbeMonitoringStackAnd403(t *testing.T) {
+	ctx := context.Background()
+	var zeroReplicas int32
+	var oneReplica int32 = 1
+
+	client, _, _ := newFakeKubeClient(
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kube-prometheus-stack-prometheus",
+				Namespace: "monitoring",
+				Labels:    map[string]string{"app.kubernetes.io/name": "prometheus"},
+			},
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http-web", Port: 9090}}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "prometheus-operator",
+				Namespace: "monitoring",
+				Labels:    map[string]string{"app.kubernetes.io/name": "prometheus-operator"},
+			},
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 443}}},
+		},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "grafana",
+				Namespace: "monitoring",
+				Labels:    map[string]string{"app.kubernetes.io/name": "grafana"},
+			},
+			Spec:   appsv1.DeploymentSpec{Replicas: &oneReplica},
+			Status: appsv1.DeploymentStatus{AvailableReplicas: 0, ReadyReplicas: 0},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "nvidia-dcgm-exporter",
+				Namespace: "gpu-operator",
+			},
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 9400}}},
+		},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "unused-grafana-operator",
+				Namespace: "default",
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: &zeroReplicas},
+		},
+	)
+
+	comps, warns, err := client.ProbeMonitoringStack(ctx, "")
+	if err != nil {
+		t.Fatalf("ProbeMonitoringStack: %v", err)
+	}
+	if len(warns) != 0 {
+		t.Fatalf("expected no warnings, got %v", warns)
+	}
+	byName := make(map[string]MonitoringComponentStatus, len(comps))
+	for _, c := range comps {
+		byName[c.Name] = c
+	}
+	if p := byName["prometheus"]; !p.Detected || p.Status != "ready" || p.ServiceName != "kube-prometheus-stack-prometheus" || !strings.Contains(p.Endpoint, ":9090") {
+		t.Fatalf("unexpected prometheus probe result: %+v", p)
+	}
+	if d := byName["dcgm-exporter"]; !d.Detected || d.Status != "ready" || d.Namespace != "gpu-operator" || !strings.Contains(d.Endpoint, ":9400") {
+		t.Fatalf("unexpected dcgm-exporter probe result: %+v", d)
+	}
+	if g := byName["grafana"]; !g.Detected || g.Status != "degraded" || g.Namespace != "monitoring" {
+		t.Fatalf("expected degraded grafana deployment, got %+v", g)
+	}
+
+	// Empty cluster -> not_found for all three.
+	emptyClient, _, _ := newFakeKubeClient()
+	emptyComps, _, err := emptyClient.ProbeMonitoringStack(ctx, "")
+	if err != nil {
+		t.Fatalf("ProbeMonitoringStack empty: %v", err)
+	}
+	for _, c := range emptyComps {
+		if c.Detected || c.Status != "not_found" {
+			t.Fatalf("expected not_found on empty cluster, got %+v", c)
+		}
+	}
+
+	// 403 Forbidden on both Services and Deployments -> unverified with warnings, no error.
+	rbClient, rbTyped, _ := newFakeKubeClient()
+	rbTyped.PrependReactor("list", "services", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "services"}, "", errors.New("denied"))
+	})
+	rbTyped.PrependReactor("list", "deployments", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "", errors.New("denied"))
+	})
+	unvComps, unvWarns, err := rbClient.ProbeMonitoringStack(ctx, "")
+	if err != nil {
+		t.Fatalf("expected 403 monitoring probe to degrade without error, got %v", err)
+	}
+	if len(unvWarns) < 2 {
+		t.Fatalf("expected actionable RBAC warnings, got %v", unvWarns)
+	}
+	for _, c := range unvComps {
+		if c.Detected || c.Status != "unverified" {
+			t.Fatalf("expected unverified on 403, got %+v", c)
+		}
+	}
+}
+
+func TestStubClientLeasePoolAndMonitoringParity(t *testing.T) {
+	ctx := context.Background()
+	stub := NewStubClient()
+
+	stub.InjectPoolConflictSlot("gpuvortex-run-pool-01")
+	claim, err := stub.AcquirePoolNamespace(ctx, "", "gpuvortex-run-pool-", "cls-1", "dep-1", "inst-1")
+	if err != nil {
+		t.Fatalf("stub AcquirePoolNamespace: %v", err)
+	}
+	if claim.Namespace != "gpuvortex-run-pool-02" {
+		t.Fatalf("expected stub conflict fallback to gpuvortex-run-pool-02, got %s", claim.Namespace)
+	}
+
+	manifest := `{"apiVersion":"nvidia.com/v1beta1","kind":"DynamoGraphDeployment","metadata":{"name":"dynamo","namespace":"` + claim.Namespace + `"},"spec":{"backendFramework":"vllm"}}`
+	if err := stub.ApplyManifest(ctx, ClusterTarget{ID: "cls-1"}, claim.Namespace, manifest); err != nil {
+		t.Fatalf("stub ApplyManifest: %v", err)
+	}
+	if err := stub.ReleasePoolNamespace(ctx, "", claim); err == nil {
+		t.Fatal("expected stub ReleasePoolNamespace to refuse while CR exists")
+	}
+	if err := stub.DeleteDynamoDeployment(ctx, ClusterTarget{ID: "cls-1"}, claim.Namespace, "dynamo"); err != nil {
+		t.Fatalf("stub DeleteDynamoDeployment: %v", err)
+	}
+	if err := stub.ReleasePoolNamespace(ctx, "", claim); err != nil {
+		t.Fatalf("stub ReleasePoolNamespace valid: %v", err)
+	}
+
+	// Protected namespace delete rejected on StubClient too.
+	if err := stub.DeleteNamespace(ctx, ClusterTarget{ID: "cls-1"}, "gpuvortex-storage"); err == nil {
+		t.Fatal("expected stub DeleteNamespace(gpuvortex-storage) rejected")
+	}
+
+	// Default monitoring probe parity.
+	comps, _, err := stub.ProbeMonitoringStack(ctx, "")
+	if err != nil || len(comps) != 3 {
+		t.Fatalf("unexpected stub monitoring probe: comps=%+v err=%v", comps, err)
+	}
+	for _, c := range comps {
+		if !c.Detected || c.Status != "ready" {
+			t.Fatalf("expected ready default stub component, got %+v", c)
+		}
 	}
 }
