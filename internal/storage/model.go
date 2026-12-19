@@ -17,6 +17,19 @@ const (
 	StatusFailed      = "failed"
 )
 
+// APIError carries an explicit HTTP status code, machine-readable error code, optional field, and hint.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+	Field   string
+	Hint    string
+}
+
+func (e *APIError) Error() string {
+	return e.Message
+}
+
 // CreateVolumeRequest defines a storage volume registration request.
 type CreateVolumeRequest struct {
 	ClusterID string `json:"clusterId"`

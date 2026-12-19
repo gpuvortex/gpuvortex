@@ -134,11 +134,21 @@ type CallToolResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
+// ConflictState describes an existing resource that caused a conflict error.
+type ConflictState struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Namespace string `json:"namespace"`
+}
+
 // ToolErrorPayload is encoded as JSON text inside a CallToolResult when IsError is true.
 type ToolErrorPayload struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Hint    string `json:"hint,omitempty"`
+	Code          string         `json:"code"`
+	Message       string         `json:"message"`
+	Field         string         `json:"field,omitempty"`
+	Hint          string         `json:"hint,omitempty"`
+	ConflictState *ConflictState `json:"conflict_state,omitempty"`
 }
 
 // ToolResultJSON marshals v as JSON text and sanitizes any sensitive strings.
@@ -159,12 +169,40 @@ func ToolResultJSON(v any) CallToolResult {
 
 // ToolErrorResult returns a structured MCP tool error result with sanitized text.
 func ToolErrorResult(code, message, hint string) CallToolResult {
-	payload := ToolErrorPayload{
+	return ToolErrorResultPayload(ToolErrorPayload{
 		Code:    code,
-		Message: SanitizeOutput(message),
-		Hint:    SanitizeOutput(hint),
+		Message: message,
+		Hint:    hint,
+	})
+}
+
+// ToolErrorResultWithField returns a structured MCP tool error result referencing a specific input field.
+func ToolErrorResultWithField(code, message, field, hint string) CallToolResult {
+	return ToolErrorResultPayload(ToolErrorPayload{
+		Code:    code,
+		Message: message,
+		Field:   field,
+		Hint:    hint,
+	})
+}
+
+// ToolErrorResultPayload encodes a ToolErrorPayload with all string fields sanitized.
+func ToolErrorResultPayload(payload ToolErrorPayload) CallToolResult {
+	clean := ToolErrorPayload{
+		Code:    payload.Code,
+		Message: SanitizeOutput(payload.Message),
+		Field:   SanitizeOutput(payload.Field),
+		Hint:    SanitizeOutput(payload.Hint),
 	}
-	b, err := json.Marshal(payload)
+	if payload.ConflictState != nil {
+		clean.ConflictState = &ConflictState{
+			ID:        SanitizeOutput(payload.ConflictState.ID),
+			Name:      SanitizeOutput(payload.ConflictState.Name),
+			Status:    SanitizeOutput(payload.ConflictState.Status),
+			Namespace: SanitizeOutput(payload.ConflictState.Namespace),
+		}
+	}
+	b, err := json.Marshal(clean)
 	if err != nil {
 		b = []byte(`{"code":"internal_error","message":"failed to encode tool error"}`)
 	}

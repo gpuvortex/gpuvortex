@@ -4,8 +4,10 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -34,55 +36,96 @@ func NewHandler(st store.Store, client k8s.ClusterClient, defaultNamespace strin
 	return &Handler{store: st, k8s: client, defaultNamespace: defaultNamespace}
 }
 
-func (h *Handler) ListVolumes(w http.ResponseWriter, r *http.Request) {
-	items, err := h.store.ListVolumes(r.Context())
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+func writeStorageError(w http.ResponseWriter, err error) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
 		return
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
 }
 
-func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
-	var req CreateVolumeRequest
-	if !httpx.DecodeJSON(w, r, &req) {
-		return
+// Volumes returns all registered storage volumes sorted newest-first.
+func (h *Handler) Volumes(ctx context.Context) ([]store.VolumeRecord, error) {
+	items, err := h.store.ListVolumes(ctx)
+	if err != nil {
+		return nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
+	if items == nil {
+		items = []store.VolumeRecord{}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+	return items, nil
+}
+
+// CreateVolumeRecord validates, provisions PVC/NFS when needed, and persists a storage volume record.
+func (h *Handler) CreateVolumeRecord(ctx context.Context, req CreateVolumeRequest) (store.VolumeRecord, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_volume", "volume name is required")
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_volume",
+			Field:   "name",
+			Message: "volume name is required",
+			Hint:    "Provide a non-empty volume name.",
+		}
 	}
 	cleanPath, err := ValidateVolumePath(req.Path)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_path", err.Error())
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_path",
+			Field:   "path",
+			Message: err.Error(),
+			Hint:    "Provide a clean absolute path without traversal segments or shell characters.",
+		}
 	}
-	cls, ok, err := h.store.GetCluster(r.Context(), req.ClusterID)
+	cls, ok, err := h.store.GetCluster(ctx, strings.TrimSpace(req.ClusterID))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
 	}
 	kind := strings.TrimSpace(req.Kind)
 	if kind == "" {
 		kind = "local-disk"
 	}
 	if kind != "local-disk" && kind != "nfs" && kind != "pvc" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_kind", "kind must be local-disk, nfs, or pvc")
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_kind",
+			Field:   "kind",
+			Message: "kind must be local-disk, nfs, or pvc",
+			Hint:    "Set kind to one of: local-disk, nfs, pvc.",
+		}
 	}
 	ns := strings.TrimSpace(req.Namespace)
 	if ns == "" {
 		ns = h.defaultNamespace
 	}
 	if ns != h.defaultNamespace {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_namespace", "storage volumes must use "+h.defaultNamespace)
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_namespace",
+			Field:   "namespace",
+			Message: "storage volumes must use " + h.defaultNamespace,
+			Hint:    "Omit namespace or set it to " + h.defaultNamespace + ".",
+		}
 	}
 	capacity := strings.TrimSpace(req.Capacity)
 	if capacity == "" {
@@ -90,27 +133,33 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := k8s.ClusterTarget{ID: cls.ID, Kubeconfig: cls.Kubeconfig}
-	if err := h.k8s.EnsureNamespace(r.Context(), target, ns, map[string]string{
+	if err := h.k8s.EnsureNamespace(ctx, target, ns, map[string]string{
 		"gpuvortex.ai/domain": "storage",
 	}); err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "storage_namespace_failed", redact.Sanitize(err.Error()))
-		return
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "storage_namespace_failed",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if kind == "pvc" || kind == "nfs" {
-		if err := h.k8s.EnsurePVC(r.Context(), target, k8s.PVCRequest{
+		if err := h.k8s.EnsurePVC(ctx, target, k8s.PVCRequest{
 			Name:      name,
 			Namespace: ns,
 			Capacity:  capacity,
 			Kind:      kind,
 		}); err != nil {
-			httpx.WriteError(w, http.StatusBadGateway, "pvc_provision_failed", redact.Sanitize(err.Error()))
-			return
+			return store.VolumeRecord{}, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "pvc_provision_failed",
+				Message: redact.Sanitize(err.Error()),
+			}
 		}
 	}
 
 	record := store.VolumeRecord{
 		ID:        newID("vol"),
-		ClusterID: req.ClusterID,
+		ClusterID: cls.ID,
 		Name:      name,
 		Kind:      kind,
 		Namespace: ns,
@@ -120,10 +169,35 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 	h.mu.Lock()
-	err = h.store.SaveVolume(r.Context(), record)
+	err = h.store.SaveVolume(ctx, record)
 	h.mu.Unlock()
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return store.VolumeRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	return record, nil
+}
+
+func (h *Handler) ListVolumes(w http.ResponseWriter, r *http.Request) {
+	items, err := h.Volumes(r.Context())
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
+	var req CreateVolumeRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	record, err := h.CreateVolumeRecord(r.Context(), req)
+	if err != nil {
+		writeStorageError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, record)
@@ -220,38 +294,48 @@ func (h *Handler) DeleteVolume(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
-func (h *Handler) ScanVolume(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := r.PathValue("id")
+// ScanVolumeByID scans a storage volume and reconciles model cache entries (nfs self-heals, local-disk never self-heals).
+func (h *Handler) ScanVolumeByID(ctx context.Context, id string) (VolumeScanResponse, error) {
+	volID := strings.TrimSpace(id)
+	if volID == "" {
+		return VolumeScanResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "volume_id",
+			Message: "volume_id is required",
+			Hint:    "Call storage_volume_list to find a volume ID.",
+		}
+	}
 
 	h.mu.Lock()
-	vol, ok, err := h.store.GetVolume(ctx, id)
+	vol, ok, err := h.store.GetVolume(ctx, volID)
 	if err != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	if !ok {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusNotFound, "volume_not_found", "storage volume not found")
-		return
+		return VolumeScanResponse{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "volume_not_found",
+			Field:   "volume_id",
+			Message: "storage volume not found",
+			Hint:    "Call storage_volume_list to verify registered volume IDs.",
+		}
 	}
 	if vol.Status == StatusDeleting {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusConflict, "volume_deleting", "storage volume is currently being deleted")
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusConflict, Code: "volume_deleting", Field: "volume_id", Message: "storage volume is currently being deleted"}
 	}
 	cls, _, err := h.store.GetCluster(ctx, vol.ClusterID)
 	h.mu.Unlock()
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 
 	artifacts, scannedNodes, err := h.k8s.ScanStorageVolume(ctx, cls.Kubeconfig, vol.Namespace, vol.Name, vol.Kind, vol.Path)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "volume_scan_failed", redact.Sanitize(err.Error()))
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusBadGateway, Code: "volume_scan_failed", Message: redact.Sanitize(err.Error())}
 	}
 	if artifacts == nil {
 		artifacts = []k8s.VolumeScanArtifact{}
@@ -261,37 +345,37 @@ func (h *Handler) ScanVolume(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	currentVol, ok, err := h.store.GetVolume(ctx, id)
+	currentVol, ok, err := h.store.GetVolume(ctx, volID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "volume_not_found", "storage volume not found")
-		return
+		return VolumeScanResponse{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "volume_not_found",
+			Field:   "volume_id",
+			Message: "storage volume not found",
+			Hint:    "Call storage_volume_list to verify registered volume IDs.",
+		}
 	}
 	if currentVol.Status == StatusDeleting {
-		httpx.WriteError(w, http.StatusConflict, "volume_deleting", "storage volume is currently being deleted")
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusConflict, Code: "volume_deleting", Field: "volume_id", Message: "storage volume is currently being deleted"}
 	}
 	currentVol.LastScanAt = now
 	if _, err := h.store.UpdateVolume(ctx, currentVol); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 
 	allModels, err := h.store.ListModelCache(ctx)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	updates, healedCount, staleCount := reconcileVolumeScan(currentVol, allModels, artifacts, scannedNodes, now)
 	updatedEntries := 0
 	for _, m := range updates {
 		updated, err := h.store.UpdateModelCache(ctx, m)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-			return
+			return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 		}
 		if updated {
 			updatedEntries++
@@ -300,18 +384,17 @@ func (h *Handler) ScanVolume(w http.ResponseWriter, r *http.Request) {
 
 	refreshed, err := h.store.ListModelCache(ctx)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return VolumeScanResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	volumeItems := make([]store.ModelCacheRecord, 0)
 	for _, m := range refreshed {
-		if m.VolumeID == id {
+		if m.VolumeID == volID {
 			volumeItems = append(volumeItems, m)
 		}
 	}
 	sort.Slice(volumeItems, func(i, j int) bool { return volumeItems[i].CreatedAt.After(volumeItems[j].CreatedAt) })
 
-	httpx.WriteJSON(w, http.StatusOK, VolumeScanResponse{
+	return VolumeScanResponse{
 		Volume:         currentVol,
 		ScannedAt:      now,
 		ScannedNodes:   scannedNodes,
@@ -320,7 +403,16 @@ func (h *Handler) ScanVolume(w http.ResponseWriter, r *http.Request) {
 		HealedCount:    healedCount,
 		StaleCount:     staleCount,
 		Items:          volumeItems,
-	})
+	}, nil
+}
+
+func (h *Handler) ScanVolume(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.ScanVolumeByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) ListModels(w http.ResponseWriter, r *http.Request) {
@@ -402,42 +494,61 @@ func (h *Handler) ListModels(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": finalItems})
 }
 
-func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var req CreateModelCacheRequest
-	if !httpx.DecodeJSON(w, r, &req) {
-		return
-	}
+// CreateModelCache registers a model cache entry and launches a download Job in the storage namespace.
+func (h *Handler) CreateModelCache(ctx context.Context, req CreateModelCacheRequest) (store.ModelCacheRecord, error) {
 	repoID, err := ValidateRepoID(req.RepoID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_repo", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_repo",
+			Field:   "repo_id",
+			Message: err.Error(),
+			Hint:    "Provide a valid HuggingFace repository ID such as org/model-name.",
+		}
 	}
 	rev, err := ValidateRevision(req.Revision)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_revision", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_revision",
+			Field:   "revision",
+			Message: err.Error(),
+			Hint:    "Provide a valid branch, tag, or commit revision without traversal sequences.",
+		}
 	}
 	targetSubpath, err := CacheSubpathFor(repoID, rev)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_cache_path", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_cache_path",
+			Field:   "repo_id",
+			Message: err.Error(),
+		}
 	}
 
-	cls, ok, err := h.store.GetCluster(ctx, req.ClusterID)
+	cls, ok, err := h.store.GetCluster(ctx, strings.TrimSpace(req.ClusterID))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
 	}
 
 	volumeID := strings.TrimSpace(req.VolumeID)
 	if volumeID == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_volume", "volumeId is required")
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_volume",
+			Field:   "volume_id",
+			Message: "volumeId is required",
+			Hint:    "Call storage_volume_list to find a target volume ID.",
+		}
 	}
 
 	// Best-effort node inspection for safe static tolerations (gracefully degrades on 403/unavailable).
@@ -455,23 +566,31 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 	vol, volOK, volErr := h.store.GetVolume(ctx, volumeID)
 	if volErr != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", volErr.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: volErr.Error()}
 	}
 	if !volOK {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusNotFound, "volume_not_found", "storage volume not found")
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "volume_not_found",
+			Field:   "volume_id",
+			Message: "storage volume not found",
+			Hint:    "Call storage_volume_list to verify registered volume IDs.",
+		}
 	}
 	if vol.ClusterID != cls.ID {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusBadRequest, "volume_cluster_mismatch", "volume does not belong to target cluster")
-		return
+		return store.ModelCacheRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "volume_cluster_mismatch",
+			Field:   "volume_id",
+			Message: "volume does not belong to target cluster",
+			Hint:    "Choose a volume registered on the same cluster_id.",
+		}
 	}
 	if vol.Status == StatusDeleting {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusConflict, "volume_deleting", "storage volume is currently being deleted")
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusConflict, Code: "volume_deleting", Field: "volume_id", Message: "storage volume is currently being deleted"}
 	}
 
 	record := store.ModelCacheRecord{
@@ -488,8 +607,7 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.store.SaveModelCache(ctx, record); err != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	h.mu.Unlock()
 
@@ -511,17 +629,14 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 	curr, exists, err := h.store.GetModelCache(ctx, entryID)
 	if err != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	if !exists || curr.Status == StatusDeleting {
 		h.mu.Unlock()
 		if jobErr != nil {
-			httpx.WriteError(w, http.StatusBadGateway, "model_cache_job_failed", redact.Sanitize(jobErr.Error()))
-			return
+			return store.ModelCacheRecord{}, &APIError{Status: http.StatusBadGateway, Code: "model_cache_job_failed", Message: redact.Sanitize(jobErr.Error())}
 		}
-		httpx.WriteJSON(w, http.StatusCreated, record)
-		return
+		return record, nil
 	}
 	updatedNow := time.Now().UTC().Format(time.RFC3339Nano)
 	if jobErr != nil {
@@ -530,36 +645,58 @@ func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
 		curr.UpdatedAt = updatedNow
 		_, _ = h.store.UpdateModelCache(ctx, curr)
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusBadGateway, "model_cache_job_failed", curr.FailureDetail)
-		return
+		return store.ModelCacheRecord{}, &APIError{Status: http.StatusBadGateway, Code: "model_cache_job_failed", Message: curr.FailureDetail}
 	}
 	if reconcileEntryFromJobStatus(&curr, jobStatus, updatedNow) {
 		if _, err := h.store.UpdateModelCache(ctx, curr); err != nil {
 			h.mu.Unlock()
-			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-			return
+			return store.ModelCacheRecord{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 		}
 	}
 	h.mu.Unlock()
+	return curr, nil
+}
 
+func (h *Handler) CreateModel(w http.ResponseWriter, r *http.Request) {
+	var req CreateModelCacheRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	curr, err := h.CreateModelCache(r.Context(), req)
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, curr)
 }
 
-func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := r.PathValue("id")
+// DeleteModelCache deletes a model cache entry with shared-source preservation while never deleting the backing volume.
+func (h *Handler) DeleteModelCache(ctx context.Context, id string) (DeleteModelCacheResponse, error) {
+	modelCacheID := strings.TrimSpace(id)
+	if modelCacheID == "" {
+		return DeleteModelCacheResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "model_cache_id",
+			Message: "model_cache_id is required",
+			Hint:    "Provide the model cache entry ID returned by model_cache_create.",
+		}
+	}
 
 	h.mu.Lock()
-	entry, ok, err := h.store.GetModelCache(ctx, id)
+	entry, ok, err := h.store.GetModelCache(ctx, modelCacheID)
 	if err != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	if !ok {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusNotFound, "model_cache_not_found", "model cache entry not found")
-		return
+		return DeleteModelCacheResponse{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "model_cache_not_found",
+			Field:   "model_cache_id",
+			Message: "model cache entry not found",
+		}
 	}
 
 	alreadyDeleting := entry.Status == StatusDeleting
@@ -568,16 +705,14 @@ func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
 		entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		if _, err := h.store.UpdateModelCache(ctx, entry); err != nil {
 			h.mu.Unlock()
-			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-			return
+			return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 		}
 	}
 
 	allEntries, err := h.store.ListModelCache(ctx)
 	if err != nil {
 		h.mu.Unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 	sharedSourcePreserved := hasOtherSharedCacheRefs(allEntries, entry)
 	vol, volOK, volErr := h.store.GetVolume(ctx, entry.VolumeID)
@@ -585,12 +720,10 @@ func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 
 	if volErr != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", volErr.Error())
-		return
+		return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: volErr.Error()}
 	}
 	if clsErr != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", clsErr.Error())
-		return
+		return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: clsErr.Error()}
 	}
 
 	ns := h.defaultNamespace
@@ -605,8 +738,7 @@ func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
 	if !sharedSourcePreserved && !alreadyDeleting && volOK && vol.Status != StatusDeleting {
 		subpath, pathErr := CacheSubpathFor(entry.RepoID, entry.Revision)
 		if pathErr != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_cache_path", pathErr.Error())
-			return
+			return DeleteModelCacheResponse{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_cache_path", Message: pathErr.Error()}
 		}
 		var tolerations []k8s.NodeTaint
 		if _, summary, inspectErr := h.k8s.InspectNodes(ctx, cls.Kubeconfig); inspectErr == nil {
@@ -625,25 +757,32 @@ func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
 			TargetSubpath:     subpath,
 			StaticTolerations: tolerations,
 		}); err != nil {
-			httpx.WriteError(w, http.StatusBadGateway, "model_cache_delete_job_failed", redact.Sanitize(err.Error()))
-			return
+			return DeleteModelCacheResponse{}, &APIError{Status: http.StatusBadGateway, Code: "model_cache_delete_job_failed", Message: redact.Sanitize(err.Error())}
 		}
 	}
 
 	h.mu.Lock()
-	_, err = h.store.DeleteModelCache(ctx, id)
+	_, err = h.store.DeleteModelCache(ctx, modelCacheID)
 	h.mu.Unlock()
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteModelCacheResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "store_error", Message: err.Error()}
 	}
 
-	httpx.WriteJSON(w, http.StatusOK, DeleteModelCacheResponse{
+	return DeleteModelCacheResponse{
 		Deleted:               true,
-		ID:                    id,
+		ID:                    modelCacheID,
 		SharedSourcePreserved: sharedSourcePreserved,
 		JobName:               deleteJobName,
-	})
+	}, nil
+}
+
+func (h *Handler) DeleteModel(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.DeleteModelCache(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func newID(prefix string) string {

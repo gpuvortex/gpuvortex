@@ -56,12 +56,31 @@ func NewRouterWithOptions(
 	if authSvc != nil && !authSvc.HasStore() && st != nil {
 		authSvc = authSvc.WithStore(st)
 	}
+	clusters := cluster.NewHandler(st, k8sClient)
+	depOpts := deployment.Options{
+		NamespacePrefix:   cfg.NamespacePrefix,
+		PoolMode:          cfg.NamespacePoolMode,
+		PoolPrefix:        cfg.NamespacePoolPrefix,
+		StorageNamespace:  cfg.StorageNamespace,
+		InstanceID:        cfg.InstanceID,
+		DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
+	}
+	deployments := deployment.NewHandlerWithOptions(st, k8sClient, depOpts)
+	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
+	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
+
 	mcpSrv := opts.MCPServer
 	if mcpSrv == nil {
 		mcpSrv = mcp.NewServer(mcp.Options{
-			Store:    st,
-			K8s:      k8sClient,
-			Profiles: cfg.MCPProfiles,
+			Store:               st,
+			K8s:                 k8sClient,
+			Profiles:            cfg.MCPProfiles,
+			StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
+			StorageNamespace:    cfg.StorageNamespace,
+			DeploymentOptions:   depOpts,
+			Clusters:            clusters,
+			Deployments:         deployments,
+			Storage:             storageHandler,
 			BuildInfo: mcp.BuildInfo{
 				Version: opts.Version,
 				Commit:  opts.Commit,
@@ -70,17 +89,6 @@ func NewRouterWithOptions(
 		})
 	}
 
-	clusters := cluster.NewHandler(st, k8sClient)
-	deployments := deployment.NewHandlerWithOptions(st, k8sClient, deployment.Options{
-		NamespacePrefix:   cfg.NamespacePrefix,
-		PoolMode:          cfg.NamespacePoolMode,
-		PoolPrefix:        cfg.NamespacePoolPrefix,
-		StorageNamespace:  cfg.StorageNamespace,
-		InstanceID:        cfg.InstanceID,
-		DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
-	})
-	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
-	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
 	estimateProvider := estimate.NewProviderFromConfig(cfg)
 	estimateSvc := estimate.NewService(estimateProvider, st, estimate.ServiceOptions{
 		Mode:           cfg.AISimulateMode,

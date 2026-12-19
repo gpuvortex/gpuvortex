@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -29,13 +30,124 @@ func NewHandler(st store.Store, client k8s.ClusterClient) *Handler {
 	return &Handler{store: st, k8s: client}
 }
 
-func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	items, err := h.store.ListClusters(r.Context())
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+func writeClusterError(w http.ResponseWriter, err error) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
 		return
 	}
+	httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+}
+
+// ListClusters returns all registered clusters sorted newest-first.
+func (h *Handler) ListClusters(ctx context.Context) ([]store.ClusterRecord, error) {
+	items, err := h.store.ListClusters(ctx)
+	if err != nil {
+		return nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if items == nil {
+		items = []store.ClusterRecord{}
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+	return items, nil
+}
+
+// GetCluster fetches a single registered cluster by ID.
+func (h *Handler) GetCluster(ctx context.Context, id string) (store.ClusterRecord, error) {
+	clusterID := strings.TrimSpace(id)
+	if clusterID == "" {
+		return store.ClusterRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "cluster_id",
+			Message: "cluster_id is required",
+			Hint:    "Call cluster_list to find a registered cluster ID.",
+		}
+	}
+	c, ok, err := h.store.GetCluster(ctx, clusterID)
+	if err != nil {
+		return store.ClusterRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if !ok {
+		return store.ClusterRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
+	}
+	return c, nil
+}
+
+// GetClusterNodes inspects live node health, pressure conditions, taints, and RuntimeClasses with graceful 403 degradation.
+func (h *Handler) GetClusterNodes(ctx context.Context, id string) (ClusterNodesResponse, error) {
+	cls, err := h.GetCluster(ctx, id)
+	if err != nil {
+		return ClusterNodesResponse{}, err
+	}
+	nodes, summary, err := h.k8s.InspectNodes(ctx, cls.Kubeconfig)
+	if err != nil {
+		if k8s.IsForbiddenError(err) {
+			warnings := []string{"node health and taint discovery restricted by Kubernetes RBAC (403 Forbidden)"}
+			summary = h.unverifiedNodeSummary(ctx, cls.Kubeconfig, warnings)
+			return ClusterNodesResponse{
+				ClusterID:      cls.ID,
+				InventoryLevel: k8s.InventoryUnverified,
+				Summary:        summary,
+				Nodes:          []k8s.NodeInfo{},
+				Warnings:       summary.Warnings,
+			}, nil
+		}
+		return ClusterNodesResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "node_inspection_failed",
+			Message: err.Error(),
+		}
+	}
+	if nodes == nil {
+		nodes = []k8s.NodeInfo{}
+	}
+	return ClusterNodesResponse{
+		ClusterID:      cls.ID,
+		InventoryLevel: k8s.InventoryVerified,
+		Summary:        summary,
+		Nodes:          nodes,
+		Warnings:       summary.Warnings,
+	}, nil
+}
+
+// RunPlacementProbe executes placement preflight checks against a registered cluster.
+func (h *Handler) RunPlacementProbe(ctx context.Context, id string, req k8s.PlacementPreflightRequest) (k8s.PlacementPreflightResult, error) {
+	cls, err := h.GetCluster(ctx, id)
+	if err != nil {
+		return k8s.PlacementPreflightResult{}, err
+	}
+	result, err := h.k8s.CheckPlacementPreflight(ctx, cls.Kubeconfig, req)
+	if err != nil {
+		return k8s.PlacementPreflightResult{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "placement_probe_failed",
+			Message: err.Error(),
+		}
+	}
+	return result, nil
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	items, err := h.ListClusters(r.Context())
+	if err != nil {
+		writeClusterError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -109,14 +221,9 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	c, ok, err := h.store.GetCluster(r.Context(), id)
+	c, err := h.GetCluster(r.Context(), r.PathValue("id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
+		writeClusterError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, c)
@@ -159,63 +266,22 @@ func (h *Handler) DynamoStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Nodes(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	cls, ok, err := h.store.GetCluster(r.Context(), id)
+	resp, err := h.GetClusterNodes(r.Context(), r.PathValue("id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		writeClusterError(w, err)
 		return
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
-		return
-	}
-	nodes, summary, err := h.k8s.InspectNodes(r.Context(), cls.Kubeconfig)
-	if err != nil {
-		if k8s.IsForbiddenError(err) {
-			warnings := []string{"node health and taint discovery restricted by Kubernetes RBAC (403 Forbidden)"}
-			summary = h.unverifiedNodeSummary(r.Context(), cls.Kubeconfig, warnings)
-			httpx.WriteJSON(w, http.StatusOK, ClusterNodesResponse{
-				ClusterID:      cls.ID,
-				InventoryLevel: k8s.InventoryUnverified,
-				Summary:        summary,
-				Nodes:          []k8s.NodeInfo{},
-				Warnings:       summary.Warnings,
-			})
-			return
-		}
-		httpx.WriteError(w, http.StatusBadGateway, "node_inspection_failed", err.Error())
-		return
-	}
-	if nodes == nil {
-		nodes = []k8s.NodeInfo{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, ClusterNodesResponse{
-		ClusterID:      cls.ID,
-		InventoryLevel: k8s.InventoryVerified,
-		Summary:        summary,
-		Nodes:          nodes,
-		Warnings:       summary.Warnings,
-	})
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) PlacementProbe(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	cls, ok, err := h.store.GetCluster(r.Context(), id)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "cluster not found")
-		return
-	}
 	var req k8s.PlacementPreflightRequest
 	if !httpx.DecodeJSON(w, r, &req) {
 		return
 	}
-	result, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, req)
+	result, err := h.RunPlacementProbe(r.Context(), r.PathValue("id"), req)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "placement_probe_failed", err.Error())
+		writeClusterError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, result)

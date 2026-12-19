@@ -16,6 +16,7 @@ import (
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/config"
+	"github.com/gpuvortex/gpuvortex/internal/deployment"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/mcp"
 	"github.com/gpuvortex/gpuvortex/internal/server"
@@ -138,9 +139,19 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out, errOut i
 
 	k8sClient := newClusterClient(cfg)
 	mcpSrv := mcp.NewServer(mcp.Options{
-		Store:    st,
-		K8s:      k8sClient,
-		Profiles: cfg.MCPProfiles,
+		Store:               st,
+		K8s:                 k8sClient,
+		Profiles:            cfg.MCPProfiles,
+		StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
+		StorageNamespace:    cfg.StorageNamespace,
+		DeploymentOptions: deployment.Options{
+			NamespacePrefix:   cfg.NamespacePrefix,
+			PoolMode:          cfg.NamespacePoolMode,
+			PoolPrefix:        cfg.NamespacePoolPrefix,
+			StorageNamespace:  cfg.StorageNamespace,
+			InstanceID:        cfg.InstanceID,
+			DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
+		},
 		BuildInfo: mcp.BuildInfo{
 			Version: version,
 			Commit:  commit,
