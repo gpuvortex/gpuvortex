@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -119,6 +120,21 @@ type ModelCacheRecord struct {
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
+// EstimateRun persists a single AISimulate support, replay, or recommendation run.
+type EstimateRun struct {
+	ID             string    `json:"id"`
+	Kind           string    `json:"kind"`
+	ClusterID      string    `json:"clusterId,omitempty"`
+	Model          string    `json:"model"`
+	RequestJSON    string    `json:"requestJson"`
+	ResultJSON     string    `json:"resultJson"`
+	Status         string    `json:"status"`
+	RuntimeProfile string    `json:"runtimeProfile"`
+	EngineVersion  string    `json:"engineVersion,omitempty"`
+	ErrorDetail    string    `json:"errorDetail,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
 // Store defines the persistence contract for GPUVortex control-plane state.
 type Store interface {
 	ListClusters(ctx context.Context) ([]ClusterRecord, error)
@@ -146,27 +162,33 @@ type Store interface {
 	UpdateModelCache(ctx context.Context, m ModelCacheRecord) (bool, error)
 	DeleteModelCache(ctx context.Context, id string) (bool, error)
 
+	CreateEstimateRun(ctx context.Context, run EstimateRun) error
+	GetEstimateRun(ctx context.Context, id string) (EstimateRun, bool, error)
+	ListEstimateRuns(ctx context.Context) ([]EstimateRun, error)
+
 	Close() error
 }
 
 // MemoryStore is a thread-safe in-memory repository for local control-plane state.
 type MemoryStore struct {
-	mu          sync.RWMutex
-	clusters    map[string]ClusterRecord
-	deployments map[string]DeploymentRecord
-	plans       map[string]DeploymentPlan
-	volumes     map[string]VolumeRecord
-	models      map[string]ModelCacheRecord
+	mu           sync.RWMutex
+	clusters     map[string]ClusterRecord
+	deployments  map[string]DeploymentRecord
+	plans        map[string]DeploymentPlan
+	volumes      map[string]VolumeRecord
+	models       map[string]ModelCacheRecord
+	estimateRuns map[string]EstimateRun
 }
 
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		clusters:    make(map[string]ClusterRecord),
-		deployments: make(map[string]DeploymentRecord),
-		plans:       make(map[string]DeploymentPlan),
-		volumes:     make(map[string]VolumeRecord),
-		models:      make(map[string]ModelCacheRecord),
+		clusters:     make(map[string]ClusterRecord),
+		deployments:  make(map[string]DeploymentRecord),
+		plans:        make(map[string]DeploymentPlan),
+		volumes:      make(map[string]VolumeRecord),
+		models:       make(map[string]ModelCacheRecord),
+		estimateRuns: make(map[string]EstimateRun),
 	}
 }
 
@@ -352,6 +374,39 @@ func (s *MemoryStore) DeleteModelCache(_ context.Context, id string) (bool, erro
 	return ok, nil
 }
 
+func (s *MemoryStore) CreateEstimateRun(_ context.Context, run EstimateRun) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.estimateRuns[run.ID] = cloneEstimateRun(run)
+	return nil
+}
+
+func (s *MemoryStore) GetEstimateRun(_ context.Context, id string) (EstimateRun, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.estimateRuns[id]
+	if !ok {
+		return EstimateRun{}, false, nil
+	}
+	return cloneEstimateRun(r), true, nil
+}
+
+func (s *MemoryStore) ListEstimateRuns(_ context.Context) ([]EstimateRun, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]EstimateRun, 0, len(s.estimateRuns))
+	for _, r := range s.estimateRuns {
+		out = append(out, cloneEstimateRun(r))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
 func (s *MemoryStore) Close() error {
 	return nil
 }
@@ -447,4 +502,14 @@ func cloneModelCache(m ModelCacheRecord) ModelCacheRecord {
 		m.ScannedNodes = []string{}
 	}
 	return m
+}
+
+func cloneEstimateRun(r EstimateRun) EstimateRun {
+	if r.RequestJSON == "" {
+		r.RequestJSON = "{}"
+	}
+	if r.ResultJSON == "" {
+		r.ResultJSON = "{}"
+	}
+	return r
 }

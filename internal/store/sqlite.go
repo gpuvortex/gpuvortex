@@ -210,6 +210,25 @@ var sqliteMigrations = []migration{
 			},
 		},
 	},
+	{
+		version: 5,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS estimate_runs (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL,
+				cluster_id TEXT NOT NULL DEFAULT '',
+				model TEXT NOT NULL,
+				request_json TEXT NOT NULL,
+				result_json TEXT NOT NULL DEFAULT '{}',
+				status TEXT NOT NULL,
+				runtime_profile TEXT NOT NULL,
+				engine_version TEXT NOT NULL DEFAULT '',
+				error_detail TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_estimate_runs_created ON estimate_runs(created_at);`,
+		},
+	},
 }
 
 // NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
@@ -814,6 +833,76 @@ func (s *SQLiteStore) DeleteModelCache(ctx context.Context, id string) (bool, er
 	return n > 0, err
 }
 
+func (s *SQLiteStore) CreateEstimateRun(ctx context.Context, run EstimateRun) error {
+	norm := cloneEstimateRun(run)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO estimate_runs (id, kind, cluster_id, model, request_json, result_json, status, runtime_profile, engine_version, error_detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			kind = excluded.kind,
+			cluster_id = excluded.cluster_id,
+			model = excluded.model,
+			request_json = excluded.request_json,
+			result_json = excluded.result_json,
+			status = excluded.status,
+			runtime_profile = excluded.runtime_profile,
+			engine_version = excluded.engine_version,
+			error_detail = excluded.error_detail,
+			created_at = excluded.created_at
+	`,
+		norm.ID,
+		norm.Kind,
+		norm.ClusterID,
+		norm.Model,
+		norm.RequestJSON,
+		norm.ResultJSON,
+		norm.Status,
+		norm.RuntimeProfile,
+		norm.EngineVersion,
+		norm.ErrorDetail,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetEstimateRun(ctx context.Context, id string) (EstimateRun, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, kind, cluster_id, model, request_json, result_json, status, runtime_profile, engine_version, error_detail, created_at
+		FROM estimate_runs
+		WHERE id = ?
+	`, id)
+	r, err := scanEstimateRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EstimateRun{}, false, nil
+	}
+	if err != nil {
+		return EstimateRun{}, false, err
+	}
+	return r, true, nil
+}
+
+func (s *SQLiteStore) ListEstimateRuns(ctx context.Context) ([]EstimateRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, kind, cluster_id, model, request_json, result_json, status, runtime_profile, engine_version, error_detail, created_at
+		FROM estimate_runs
+		ORDER BY created_at DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]EstimateRun, 0)
+	for rows.Next() {
+		r, err := scanEstimateRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
@@ -988,6 +1077,32 @@ func scanModelCache(row rowScanner) (ModelCacheRecord, error) {
 	}
 	m.CreatedAt = t
 	return cloneModelCache(m), nil
+}
+
+func scanEstimateRun(row rowScanner) (EstimateRun, error) {
+	var r EstimateRun
+	var createdRaw string
+	if err := row.Scan(
+		&r.ID,
+		&r.Kind,
+		&r.ClusterID,
+		&r.Model,
+		&r.RequestJSON,
+		&r.ResultJSON,
+		&r.Status,
+		&r.RuntimeProfile,
+		&r.EngineVersion,
+		&r.ErrorDetail,
+		&createdRaw,
+	); err != nil {
+		return EstimateRun{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return EstimateRun{}, fmt.Errorf("parse estimate_run created_at: %w", err)
+	}
+	r.CreatedAt = t
+	return cloneEstimateRun(r), nil
 }
 
 func boolToInt(b bool) int {

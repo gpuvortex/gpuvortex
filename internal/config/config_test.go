@@ -16,6 +16,11 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	t.Setenv("GPUVORTEX_INSTANCE_ID", "")
 	t.Setenv("GPUVORTEX_PROMETHEUS_URL", "")
 	t.Setenv("GPUVORTEX_DELETE_SYNC_TIMEOUT_SECONDS", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_MODE", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_URL", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_BIN", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "")
 
 	cfg, err := LoadFromArgs(nil)
 	if err != nil {
@@ -33,6 +38,9 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	if cfg.PrometheusURL != "" || cfg.DeleteSyncTimeoutSeconds != DefaultDeleteSyncTimeoutSeconds {
 		t.Fatalf("unexpected default telemetry/delete settings: prom=%q timeout=%d", cfg.PrometheusURL, cfg.DeleteSyncTimeoutSeconds)
 	}
+	if cfg.AISimulateMode != AISimulateModeStub || cfg.AISimulateURL != "" || cfg.AISimulateBin != "" || cfg.AISimulateMaxConcurrency != DefaultAISimulateMaxConcurrency || cfg.AISimulateTimeoutSeconds != DefaultAISimulateTimeoutSeconds {
+		t.Fatalf("unexpected default aisimulate settings: %+v", cfg)
+	}
 
 	cfg, err = LoadFromArgs([]string{
 		"--k8s-mode=kube",
@@ -44,6 +52,11 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 		"--instance-id=ctrl-a",
 		"--prometheus-url=http://prom.monitoring.svc:9090/",
 		"--delete-sync-timeout-seconds=60",
+		"--aisimulate-mode=http",
+		"--aisimulate-url=http://aisim.internal:9001/",
+		"--aisimulate-bin=/usr/local/bin/aisimulate",
+		"--aisimulate-max-concurrency=4",
+		"--aisimulate-timeout-seconds=90",
 	})
 	if err != nil {
 		t.Fatalf("LoadFromArgs flags: %v", err)
@@ -59,6 +72,9 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	}
 	if cfg.PrometheusURL != "http://prom.monitoring.svc:9090" || cfg.DeleteSyncTimeoutSeconds != 60 {
 		t.Fatalf("unexpected prom/delete flag override: %+v", cfg)
+	}
+	if cfg.AISimulateMode != AISimulateModeHTTP || cfg.AISimulateURL != "http://aisim.internal:9001" || cfg.AISimulateBin != "/usr/local/bin/aisimulate" || cfg.AISimulateMaxConcurrency != 4 || cfg.AISimulateTimeoutSeconds != 90 {
+		t.Fatalf("unexpected aisimulate flag override: %+v", cfg)
 	}
 }
 
@@ -125,5 +141,64 @@ func TestLoadRejectsInvalidModes(t *testing.T) {
 	}
 	if _, err := LoadFromArgs([]string{"--store-mode=invalid"}); err == nil {
 		t.Fatal("expected error for invalid store mode")
+	}
+}
+
+func TestLoadAISimulateEnvAndValidation(t *testing.T) {
+	t.Setenv("GPUVORTEX_AISIMULATE_MODE", "SUBPROCESS")
+	t.Setenv("GPUVORTEX_AISIMULATE_URL", "https://sim.example.com/")
+	t.Setenv("GPUVORTEX_AISIMULATE_BIN", " /opt/sim/aisim ")
+	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "6")
+	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "45")
+
+	cfg, err := LoadFromArgs(nil)
+	if err != nil {
+		t.Fatalf("LoadFromArgs aisimulate env: %v", err)
+	}
+	if cfg.AISimulateMode != AISimulateModeSubprocess || cfg.AISimulateURL != "https://sim.example.com" || cfg.AISimulateBin != "/opt/sim/aisim" || cfg.AISimulateMaxConcurrency != 6 || cfg.AISimulateTimeoutSeconds != 45 {
+		t.Fatalf("unexpected aisimulate env config: %+v", cfg)
+	}
+
+	// Non-integer env values fail validation unless overridden by valid CLI flags.
+	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "bad")
+	if _, err := LoadFromArgs(nil); err == nil {
+		t.Fatal("expected error for non-integer GPUVORTEX_AISIMULATE_MAX_CONCURRENCY")
+	}
+	recovered, err := LoadFromArgs([]string{"--aisimulate-max-concurrency=3"})
+	if err != nil || recovered.AISimulateMaxConcurrency != 3 {
+		t.Fatalf("expected flag override to recover max concurrency, got cfg=%+v err=%v", recovered, err)
+	}
+	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "")
+
+	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "bad")
+	if _, err := LoadFromArgs(nil); err == nil {
+		t.Fatal("expected error for non-integer GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS")
+	}
+	recovered, err = LoadFromArgs([]string{"--aisimulate-timeout-seconds=15"})
+	if err != nil || recovered.AISimulateTimeoutSeconds != 15 {
+		t.Fatalf("expected flag override to recover timeout seconds, got cfg=%+v err=%v", recovered, err)
+	}
+	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "")
+
+	// Empty URL in http mode is permitted so UnavailableProvider can start and report available=false.
+	t.Setenv("GPUVORTEX_AISIMULATE_URL", "")
+	httpEmpty, err := LoadFromArgs([]string{"--aisimulate-mode=http"})
+	if err != nil || httpEmpty.AISimulateMode != AISimulateModeHTTP || httpEmpty.AISimulateURL != "" {
+		t.Fatalf("expected empty URL in http mode to succeed, got cfg=%+v err=%v", httpEmpty, err)
+	}
+
+	// Reject unknown modes, invalid bounds, and malformed URLs.
+	for _, args := range [][]string{
+		{"--aisimulate-mode=unknown"},
+		{"--aisimulate-max-concurrency=0"},
+		{"--aisimulate-max-concurrency=-1"},
+		{"--aisimulate-timeout-seconds=0"},
+		{"--aisimulate-timeout-seconds=4"},
+		{"--aisimulate-url=ftp://sim.local"},
+		{"--aisimulate-url=http://"},
+	} {
+		if _, err := LoadFromArgs(args); err == nil {
+			t.Fatalf("expected error for args %v", args)
+		}
 	}
 }

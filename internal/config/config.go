@@ -26,6 +26,14 @@ const (
 	NamespacePoolModePool           = "pool"
 	DefaultNamespacePoolPrefix      = "gpuvortex-run-pool-"
 	DefaultDeleteSyncTimeoutSeconds = 45
+
+	AISimulateModeStub       = "stub"
+	AISimulateModeHTTP       = "http"
+	AISimulateModeSubprocess = "subprocess"
+
+	DefaultAISimulateMaxConcurrency = 2
+	DefaultAISimulateTimeoutSeconds = 120
+	MinAISimulateTimeoutSeconds     = 5
 )
 
 // Config holds runtime settings loaded from GPUVORTEX_* environment variables and CLI flags.
@@ -47,6 +55,11 @@ type Config struct {
 	Kubeconfig               string
 	StoreMode                string
 	SQLitePath               string
+	AISimulateMode           string
+	AISimulateURL            string
+	AISimulateBin            string
+	AISimulateMaxConcurrency int
+	AISimulateTimeoutSeconds int
 }
 
 // Load reads Config from the process environment with safe development defaults.
@@ -105,6 +118,30 @@ func Load() Config {
 		}
 	}
 
+	aiSimMode := strings.ToLower(strings.TrimSpace(envOr("GPUVORTEX_AISIMULATE_MODE", AISimulateModeStub)))
+	aiSimURL := strings.TrimRight(strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_URL")), "/")
+	aiSimBin := strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_BIN"))
+
+	aiSimMaxConcurrency := DefaultAISimulateMaxConcurrency
+	if raw := strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			aiSimMaxConcurrency = -1
+		} else {
+			aiSimMaxConcurrency = parsed
+		}
+	}
+
+	aiSimTimeout := DefaultAISimulateTimeoutSeconds
+	if raw := strings.TrimSpace(os.Getenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			aiSimTimeout = -1
+		} else {
+			aiSimTimeout = parsed
+		}
+	}
+
 	return Config{
 		Addr:                     envOr("GPUVORTEX_ADDR", ":8080"),
 		AdminUsername:            envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
@@ -123,6 +160,11 @@ func Load() Config {
 		Kubeconfig:               kubeconfig,
 		StoreMode:                storeMode,
 		SQLitePath:               sqlitePath,
+		AISimulateMode:           aiSimMode,
+		AISimulateURL:            aiSimURL,
+		AISimulateBin:            aiSimBin,
+		AISimulateMaxConcurrency: aiSimMaxConcurrency,
+		AISimulateTimeoutSeconds: aiSimTimeout,
 	}
 }
 
@@ -147,6 +189,11 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.StringVar(&cfg.Kubeconfig, "kubeconfig", cfg.Kubeconfig, "Path to kubeconfig file")
 	fs.StringVar(&cfg.StoreMode, "store-mode", cfg.StoreMode, "Persistence backend: memory or sqlite")
 	fs.StringVar(&cfg.SQLitePath, "sqlite-path", cfg.SQLitePath, "SQLite database file path")
+	fs.StringVar(&cfg.AISimulateMode, "aisimulate-mode", cfg.AISimulateMode, "AISimulate provider mode: stub, http, or subprocess")
+	fs.StringVar(&cfg.AISimulateURL, "aisimulate-url", cfg.AISimulateURL, "AISimulate HTTP sidecar base URL")
+	fs.StringVar(&cfg.AISimulateBin, "aisimulate-bin", cfg.AISimulateBin, "AISimulate subprocess binary path")
+	fs.IntVar(&cfg.AISimulateMaxConcurrency, "aisimulate-max-concurrency", cfg.AISimulateMaxConcurrency, "Maximum concurrent AISimulate estimate executions")
+	fs.IntVar(&cfg.AISimulateTimeoutSeconds, "aisimulate-timeout-seconds", cfg.AISimulateTimeoutSeconds, "Hard deadline in seconds for AISimulate estimate executions")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -202,6 +249,31 @@ func LoadFromArgs(args []string) (Config, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return Config{}, fmt.Errorf("invalid prometheus URL: must be an absolute http:// or https:// URL with host")
 		}
+	}
+
+	cfg.AISimulateMode = strings.ToLower(strings.TrimSpace(cfg.AISimulateMode))
+	switch cfg.AISimulateMode {
+	case AISimulateModeStub, AISimulateModeHTTP, AISimulateModeSubprocess:
+	default:
+		return Config{}, fmt.Errorf("unsupported aisimulate mode %q (expected %q, %q, or %q)", cfg.AISimulateMode, AISimulateModeStub, AISimulateModeHTTP, AISimulateModeSubprocess)
+	}
+
+	cfg.AISimulateURL = strings.TrimRight(strings.TrimSpace(cfg.AISimulateURL), "/")
+	if cfg.AISimulateURL != "" {
+		u, err := url.Parse(cfg.AISimulateURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return Config{}, fmt.Errorf("invalid aisimulate URL: must be an absolute http:// or https:// URL with host")
+		}
+	}
+
+	cfg.AISimulateBin = strings.TrimSpace(cfg.AISimulateBin)
+
+	if cfg.AISimulateMaxConcurrency < 1 {
+		return Config{}, fmt.Errorf("aisimulate max concurrency must be >= 1, got %d", cfg.AISimulateMaxConcurrency)
+	}
+
+	if cfg.AISimulateTimeoutSeconds < MinAISimulateTimeoutSeconds {
+		return Config{}, fmt.Errorf("aisimulate timeout seconds must be >= %d, got %d", MinAISimulateTimeoutSeconds, cfg.AISimulateTimeoutSeconds)
 	}
 
 	return cfg, nil
