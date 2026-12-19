@@ -16,6 +16,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/deployment"
 	"github.com/gpuvortex/gpuvortex/internal/estimate"
+	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/simulation"
@@ -72,6 +73,9 @@ func NewRouter(
 		PrometheusURL:                cfg.PrometheusURL,
 		SimulationMode:               cfg.SimulationMode,
 	})
+	evalHandler := evaluation.NewHandler(st, evaluation.HandlerOptions{
+		PrometheusURL: cfg.PrometheusURL,
+	})
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
@@ -122,8 +126,11 @@ func NewRouter(
 	protected.HandleFunc("GET /api/v1/simulations/{id}", simHandler.Get)
 	protected.HandleFunc("GET /api/v1/simulations/{id}/telemetry/live", simHandler.TelemetryLive)
 	protected.HandleFunc("GET /api/v1/simulations/{id}/telemetry/post", simHandler.TelemetryPost)
+	protected.HandleFunc("GET /api/v1/simulations/{id}/forensics", simHandler.Forensics)
+	protected.HandleFunc("GET /api/v1/simulations/{id}/report.html", simHandler.ReportHTML)
 	protected.HandleFunc("POST /api/v1/simulations/{id}/stop", simHandler.Stop)
 	protected.HandleFunc("DELETE /api/v1/simulations/{id}", simHandler.Delete)
+	protected.HandleFunc("POST /api/v1/evaluations/compare", evalHandler.Compare)
 
 	root := http.NewServeMux()
 	root.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {

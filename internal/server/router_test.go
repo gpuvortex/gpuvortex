@@ -22,6 +22,7 @@ import (
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/config"
+	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/simulation"
@@ -2300,5 +2301,228 @@ func TestSimulationTelemetryRoutesAuthDRAAndClockSkew(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(postResp.Warnings, " "), "403 Forbidden") {
 		t.Fatalf("expected 403 Forbidden warning in post response, got %v", postResp.Warnings)
+	}
+}
+
+func TestForensicsCompareAndOfflineReportRoutes(t *testing.T) {
+	ctx := context.Background()
+	remoteNow := time.Now().UTC().Add(20 * time.Second)
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query().Get("query")
+		switch r.URL.Path {
+		case "/api/v1/query":
+			if q == "time()" {
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"scalar","result":[%d,"%d"]}}`, remoteNow.Unix(), remoteNow.Unix())))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		case "/api/v1/query_range":
+			ts := remoteNow.Unix()
+			switch {
+			case strings.Contains(q, "DCGM_FI_DEV_GPU_UTIL"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{"instance":"h100-node-0:9400","exported_pod":"dynamo-prefill-0"},"values":[[%d,"93"]]},
+					{"metric":{"instance":"h100-node-0:9400","exported_pod":"dynamo-prefill-1"},"values":[[%d,"45"]]},
+					{"metric":{"instance":"h100-node-1:9400","exported_pod":"dynamo-decode-0"},"values":[[%d,"68"]]}
+				]}}`, ts, ts, ts)))
+			case strings.Contains(q, "kv_transfer_duration"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{},"values":[[%d,"112"]]}
+				]}}`, ts)))
+			case strings.Contains(q, "num_requests_waiting"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{"pod":"dynamo-decode-0"},"values":[[%d,"5"]]}
+				]}}`, ts)))
+			case strings.Contains(q, "kv_cache_usage_perc"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{"pod":"dynamo-decode-0"},"values":[[%d,"86"]]}
+				]}}`, ts)))
+			default:
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer promSrv.Close()
+
+	cfg := config.Config{
+		AdminUsername:                   "admin",
+		AdminPassword:                   "secret",
+		SessionSecret:                   []byte("p33-router-secret"),
+		NamespacePrefix:                 "gpuvortex-run-",
+		StorageNamespace:                "gpuvortex-storage",
+		SimulationMode:                  config.SimulationModeStub,
+		SimulationStartupTimeoutSeconds: 30,
+		PrometheusURL:                   promSrv.URL,
+	}
+	st := store.NewMemoryStore()
+	stub := k8s.NewStubClient()
+	ns := "gpuvortex-run-p33"
+	stub.SetStubPods(ns, []k8s.PodDiagnostic{
+		{Name: "dynamo-frontend-0", Namespace: ns, Role: "frontend", Phase: "Running", NodeName: "h100-node-0"},
+		{Name: "dynamo-prefill-0", Namespace: ns, Role: "prefill", Phase: "Running", NodeName: "h100-node-0", RequestedGPUs: 2},
+		{Name: "dynamo-prefill-1", Namespace: ns, Role: "prefill", Phase: "Running", NodeName: "h100-node-0", RequestedGPUs: 2},
+		{Name: "dynamo-decode-0", Namespace: ns, Role: "decode", Phase: "Running", NodeName: "h100-node-1", RequestedGPUs: 2},
+	})
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+	router := NewRouter(cfg, authSvc, st, stub, nil)
+
+	// 1. Auth gates (401) across all 3 new routes.
+	if rec := doJSON(t, router, http.MethodGet, "/api/v1/simulations/sim-x/forensics", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /forensics, got %d", rec.Code)
+	}
+	if rec := doJSON(t, router, http.MethodGet, "/api/v1/simulations/sim-x/report.html", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /report.html, got %d", rec.Code)
+	}
+	if rec := doJSON(t, router, http.MethodPost, "/api/v1/evaluations/compare", "", map[string]any{"simulationIds": []string{"sim-x"}}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /evaluations/compare, got %d", rec.Code)
+	}
+
+	login := doJSON(t, router, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	// 2. 404 on unknown simulation IDs.
+	if rec := doJSON(t, router, http.MethodGet, "/api/v1/simulations/missing/forensics", tok.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown /forensics, got %d", rec.Code)
+	}
+	if rec := doJSON(t, router, http.MethodGet, "/api/v1/simulations/missing/report.html", tok.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown /report.html, got %d", rec.Code)
+	}
+	if rec := doJSON(t, router, http.MethodPost, "/api/v1/evaluations/compare", tok.Token, map[string]any{"simulationIds": []string{"missing"}}); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown /evaluations/compare, got %d", rec.Code)
+	}
+
+	// Seed cluster, deployment, and two simulation runs representing a load sweep.
+	_ = st.SaveCluster(ctx, store.ClusterRecord{ID: "cls-p33", Name: "p33-h100", Ready: true, CreatedAt: time.Now().UTC()})
+	_ = st.SaveDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-p33",
+		Name:      "qwen3-pd",
+		ClusterID: "cls-p33",
+		Namespace: ns,
+		Model:     "Qwen/Qwen3-8B",
+		Preset:    "dynamo-disagg",
+		Engine:    "vllm",
+		Replicas:  1,
+		TensorPar: 2,
+		Roles: &store.DeploymentRoles{
+			Prefill: &store.RoleConfig{Replicas: 2, TensorParallelSize: 2},
+			Decode:  &store.RoleConfig{Replicas: 1, TensorParallelSize: 2},
+		},
+		CreatedAt: time.Now().UTC(),
+	})
+	start := time.Now().UTC().Add(-3 * time.Minute)
+	end := time.Now().UTC()
+	_ = st.CreateSimulationRun(ctx, store.SimulationRun{
+		ID:           "sim-p33-low",
+		DeploymentID: "dep-p33",
+		ClusterID:    "cls-p33",
+		Namespace:    ns,
+		Status:       "succeeded",
+		Config:       store.SimulationConfig{TraceID: "rag-shared-prefix-4k", Concurrency: 4, RequestCount: 32, InputTokens: 4096, OutputTokens: 256},
+		ClientMetrics: &store.ClientMetrics{
+			TTFTAvgMs:              55,
+			TTFTP95Ms:              80,
+			TTFTP99Ms:              98,
+			TPOTAvgMs:              12,
+			TPOTP95Ms:              16,
+			TPOTP99Ms:              20,
+			E2EAvgMs:               650,
+			E2EP95Ms:               850,
+			E2EP99Ms:               990,
+			OutputThroughputTokSec: 520,
+			RequestRateRps:         2.5,
+			ErrorRate:              0,
+		},
+		StartedAt:  start.Format(time.RFC3339),
+		FinishedAt: end.Format(time.RFC3339),
+		CreatedAt:  start,
+	})
+	_ = st.CreateSimulationRun(ctx, store.SimulationRun{
+		ID:           "sim-p33-high",
+		DeploymentID: "dep-p33",
+		ClusterID:    "cls-p33",
+		Namespace:    ns,
+		Status:       "succeeded",
+		Config:       store.SimulationConfig{TraceID: "rag-shared-prefix-4k", Concurrency: 16, RequestCount: 64, InputTokens: 4096, OutputTokens: 256},
+		ClientMetrics: &store.ClientMetrics{
+			TTFTAvgMs:              140,
+			TTFTP95Ms:              210,
+			TTFTP99Ms:              260,
+			TPOTAvgMs:              19,
+			TPOTP95Ms:              26,
+			TPOTP99Ms:              33,
+			E2EAvgMs:               1150,
+			E2EP95Ms:               1500,
+			E2EP99Ms:               1750,
+			OutputThroughputTokSec: 940,
+			RequestRateRps:         4.6,
+			ErrorRate:              0.02,
+		},
+		StartedAt:  start.Format(time.RFC3339),
+		FinishedAt: end.Format(time.RFC3339),
+		CreatedAt:  start,
+	})
+
+	// 3. GET /forensics integrates Prometheus pod samples, KV transfer duration, and clock-skew finding.
+	frRes := doJSON(t, router, http.MethodGet, "/api/v1/simulations/sim-p33-high/forensics", tok.Token, nil)
+	if frRes.Code != http.StatusOK {
+		t.Fatalf("GET /forensics failed: %d %s", frRes.Code, frRes.Body.String())
+	}
+	var fr simulation.ForensicsReport
+	if err := json.Unmarshal(frRes.Body.Bytes(), &fr); err != nil {
+		t.Fatalf("decode forensics: %v", err)
+	}
+	if !fr.KVTransferSaturated || fr.PodSkewRatio == nil || *fr.PodSkewRatio <= 1.3 || fr.Scope != "graph" {
+		t.Fatalf("unexpected forensics report from live prom router: %+v", fr)
+	}
+
+	// 4. GET /report.html enforces CSP, nosniff, offline rules, whole-graph scope, inline SVG, and ?download=1.
+	repRes := doJSON(t, router, http.MethodGet, "/api/v1/simulations/sim-p33-high/report.html?download=1&p95TtftMs=150", tok.Token, nil)
+	if repRes.Code != http.StatusOK {
+		t.Fatalf("GET /report.html failed: %d %s", repRes.Code, repRes.Body.String())
+	}
+	if repRes.Header().Get("Content-Security-Policy") != simulation.ReportContentSecurityPolicy {
+		t.Fatalf("unexpected CSP header: %q", repRes.Header().Get("Content-Security-Policy"))
+	}
+	if repRes.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected nosniff header: %q", repRes.Header().Get("X-Content-Type-Options"))
+	}
+	if !strings.HasPrefix(repRes.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected attachment disposition, got %q", repRes.Header().Get("Content-Disposition"))
+	}
+	repHTML := repRes.Body.String()
+	if strings.Contains(strings.ToLower(repHTML), "<script") || !strings.Contains(repHTML, "<svg") || !strings.Contains(repHTML, "Overview (Whole-Graph Scope)") {
+		t.Fatalf("report HTML missing required offline SVG / whole-graph scope markers")
+	}
+
+	// 5. POST /evaluations/compare locates SLO knee boundary, computes deltas, and reports clock skew warning.
+	cmpRes := doJSON(t, router, http.MethodPost, "/api/v1/evaluations/compare", tok.Token, map[string]any{
+		"simulationIds": []string{"sim-p33-high", "sim-p33-low"},
+		"baselineId":    "sim-p33-low",
+		"sloTargets": map[string]any{
+			"p95TtftMs": 120,
+			"p95TpotMs": 22,
+		},
+	})
+	if cmpRes.Code != http.StatusOK {
+		t.Fatalf("POST /evaluations/compare failed: %d %s", cmpRes.Code, cmpRes.Body.String())
+	}
+	var cmp evaluation.CompareResponse
+	if err := json.Unmarshal(cmpRes.Body.Bytes(), &cmp); err != nil {
+		t.Fatalf("decode compare response: %v", err)
+	}
+	if cmp.BaselineID != "sim-p33-low" || !cmp.OperatingPoints.SLOBoundaryLocated || cmp.OperatingPoints.SLOMetLoad == nil || *cmp.OperatingPoints.SLOMetLoad != 4 {
+		t.Fatalf("unexpected compare operating points: %+v", cmp.OperatingPoints)
+	}
+	if cmp.Runs[0].DeltaVsBaseline == nil || cmp.Runs[0].DeltaVsBaseline.TTFTP95Ms == nil || cmp.Runs[0].DeltaVsBaseline.TTFTP95Ms.Absolute != 130 {
+		t.Fatalf("unexpected compare deltas: %+v", cmp.Runs[0].DeltaVsBaseline)
+	}
+	if !strings.Contains(strings.Join(cmp.Warnings, " "), "clock skew detected") {
+		t.Fatalf("expected clock skew warning in compare response, got %v", cmp.Warnings)
 	}
 }

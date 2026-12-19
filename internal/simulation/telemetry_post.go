@@ -23,6 +23,19 @@ func CollectPostRunTelemetry(
 	promClient *telemetry.PrometheusClient,
 	opts TelemetryCollectorOptions,
 ) SimulationTelemetryResponse {
+	resp, _ := collectPostRunTelemetryWithExtras(ctx, run, dep, cls, k8sClient, promClient, opts)
+	return resp
+}
+
+func collectPostRunTelemetryWithExtras(
+	ctx context.Context,
+	run SimulationRunRecord,
+	dep store.DeploymentRecord,
+	cls store.ClusterRecord,
+	k8sClient k8s.ClusterClient,
+	promClient *telemetry.PrometheusClient,
+	opts TelemetryCollectorOptions,
+) (SimulationTelemetryResponse, telemetryExtras) {
 	now := resolveNow(opts.NowFunc)
 	warnings := make([]string, 0, len(opts.InitialWarnings)+1)
 	warnings = append(warnings, opts.InitialWarnings...)
@@ -49,7 +62,7 @@ func CollectPostRunTelemetry(
 	nextOpts := opts
 	nextOpts.InitialWarnings = warnings
 
-	return collectSimulationTelemetry(ctx, run, dep, cls, k8sClient, promClient, nextOpts, telemetryModeConfig{
+	return collectSimulationTelemetryWithExtras(ctx, run, dep, cls, k8sClient, promClient, nextOpts, telemetryModeConfig{
 		mode:        "post",
 		aggregation: "mean",
 		windowStart: windowStart,
