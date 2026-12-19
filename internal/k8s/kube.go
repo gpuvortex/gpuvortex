@@ -23,6 +23,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,6 +49,20 @@ var DynamoGraphDeploymentGVR = schema.GroupVersionResource{
 	Group:    "nvidia.com",
 	Version:  "v1beta1",
 	Resource: "dynamographdeployments",
+}
+
+// ResourceClaimV1GVR is the GroupVersionResource for GA Kubernetes DRA ResourceClaim objects.
+var ResourceClaimV1GVR = schema.GroupVersionResource{
+	Group:    "resource.k8s.io",
+	Version:  "v1",
+	Resource: "resourceclaims",
+}
+
+// ResourceClaimV1Beta1GVR is the GroupVersionResource for beta Kubernetes DRA ResourceClaim objects.
+var ResourceClaimV1Beta1GVR = schema.GroupVersionResource{
+	Group:    "resource.k8s.io",
+	Version:  "v1beta1",
+	Resource: "resourceclaims",
 }
 
 var protectedNamespaces = map[string]struct{}{
@@ -708,19 +723,249 @@ func (c *KubeClient) ListPods(ctx context.Context, kubeconfig, namespace string)
 		}
 
 		out = append(out, PodDiagnostic{
-			Name:         pod.Name,
-			Namespace:    pod.Namespace,
-			Role:         inferPodRole(pod),
-			Phase:        string(pod.Status.Phase),
-			Ready:        ready,
-			RestartCount: restarts,
-			NodeName:     pod.Spec.NodeName,
-			Containers:   containers,
-			Conditions:   conditions,
-			CreatedAt:    pod.CreationTimestamp.Time.UTC(),
+			Name:          pod.Name,
+			Namespace:     pod.Namespace,
+			Role:          inferPodRole(pod),
+			Phase:         string(pod.Status.Phase),
+			Ready:         ready,
+			RestartCount:  restarts,
+			NodeName:      pod.Spec.NodeName,
+			RequestedGPUs: extractPodRequestedGPUs(pod),
+			DRAClaims:     extractPodDRAClaims(pod),
+			Containers:    containers,
+			Conditions:    conditions,
+			CreatedAt:     pod.CreationTimestamp.Time.UTC(),
 		})
 	}
 	return out, nil
+}
+
+// ListDRAAllocations lists DRA ResourceClaim allocations in namespace using resource.k8s.io/v1,
+// falling back to resource.k8s.io/v1beta1 when v1 is unavailable or empty on legacy clusters.
+// Returns wrapped ErrForbidden when RBAC denies listing ResourceClaims.
+func (c *KubeClient) ListDRAAllocations(ctx context.Context, kubeconfig, namespace string) ([]DRAClaimAllocation, string, error) {
+	nsName := strings.TrimSpace(namespace)
+	if nsName == "" {
+		return nil, "", errors.New("namespace is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, "", err
+	}
+	if bundle.Dynamic == nil {
+		return []DRAClaimAllocation{}, "", errors.New("dynamic kubernetes client is not configured")
+	}
+
+	v1List, v1Err := bundle.Dynamic.Resource(ResourceClaimV1GVR).Namespace(nsName).List(ctx, metav1.ListOptions{})
+	if v1Err == nil {
+		if len(v1List.Items) > 0 {
+			return parseDRAResourceClaimList(v1List.Items, "resource.k8s.io/v1"), "resource.k8s.io/v1", nil
+		}
+		betaList, betaErr := bundle.Dynamic.Resource(ResourceClaimV1Beta1GVR).Namespace(nsName).List(ctx, metav1.ListOptions{})
+		if betaErr == nil && len(betaList.Items) > 0 {
+			return parseDRAResourceClaimList(betaList.Items, "resource.k8s.io/v1beta1"), "resource.k8s.io/v1beta1", nil
+		}
+		return []DRAClaimAllocation{}, "resource.k8s.io/v1", nil
+	}
+	if apierrors.IsForbidden(v1Err) {
+		return nil, "", wrapKubeError("list resourceclaims (resource.k8s.io/v1)", v1Err)
+	}
+	if !isDRANotServedError(v1Err) {
+		return nil, "", wrapKubeError("list resourceclaims (resource.k8s.io/v1)", v1Err)
+	}
+
+	betaList, betaErr := bundle.Dynamic.Resource(ResourceClaimV1Beta1GVR).Namespace(nsName).List(ctx, metav1.ListOptions{})
+	if betaErr == nil {
+		return parseDRAResourceClaimList(betaList.Items, "resource.k8s.io/v1beta1"), "resource.k8s.io/v1beta1", nil
+	}
+	if apierrors.IsForbidden(betaErr) {
+		return nil, "", wrapKubeError("list resourceclaims (resource.k8s.io/v1beta1)", betaErr)
+	}
+	if isDRANotServedError(betaErr) {
+		return []DRAClaimAllocation{}, "", nil
+	}
+	return nil, "", wrapKubeError("list resourceclaims (resource.k8s.io/v1beta1)", betaErr)
+}
+
+func isDRANotServedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || apierrors.IsMethodNotSupported(err)
+}
+
+func parseDRAResourceClaimList(items []unstructured.Unstructured, fallbackAPIVersion string) []DRAClaimAllocation {
+	out := make([]DRAClaimAllocation, 0, len(items))
+	for _, item := range items {
+		apiVer := strings.TrimSpace(item.GetAPIVersion())
+		if apiVer == "" {
+			apiVer = fallbackAPIVersion
+		}
+		rec := DRAClaimAllocation{
+			Name:       item.GetName(),
+			Namespace:  item.GetNamespace(),
+			APIVersion: apiVer,
+		}
+		allocMap, found, err := unstructured.NestedMap(item.Object, "status", "allocation")
+		if err != nil || !found || allocMap == nil {
+			out = append(out, rec)
+			continue
+		}
+		rec.Allocated = true
+		rec.NodeName = extractDRANodeName(allocMap)
+
+		results, _, _ := unstructured.NestedSlice(allocMap, "devices", "results")
+		seenDevices := make(map[string]struct{}, len(results))
+		devices := make([]DRAClaimDevice, 0, len(results))
+		for _, entry := range results {
+			m, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			dev := DRAClaimDevice{
+				Request: stringField(m, "request"),
+				Driver:  stringField(m, "driver"),
+				Pool:    stringField(m, "pool"),
+				Device:  stringField(m, "device"),
+			}
+			if dev.Device != "" {
+				key := dev.Driver + "\x00" + dev.Pool + "\x00" + dev.Device
+				if _, dup := seenDevices[key]; dup {
+					continue
+				}
+				seenDevices[key] = struct{}{}
+			}
+			devices = append(devices, dev)
+		}
+		rec.Devices = devices
+		rec.DeviceCount = len(devices)
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Namespace < out[j].Namespace
+	})
+	return out
+}
+
+func extractDRANodeName(allocMap map[string]any) string {
+	terms, found, err := unstructured.NestedSlice(allocMap, "nodeSelector", "nodeSelectorTerms")
+	if err != nil || !found {
+		return ""
+	}
+	for _, rawTerm := range terms {
+		term, ok := rawTerm.(map[string]any)
+		if !ok {
+			continue
+		}
+		exprs, found, err := unstructured.NestedSlice(term, "matchExpressions")
+		if err != nil || !found {
+			continue
+		}
+		for _, rawExpr := range exprs {
+			expr, ok := rawExpr.(map[string]any)
+			if !ok {
+				continue
+			}
+			key := stringField(expr, "key")
+			op := stringField(expr, "operator")
+			if key != "kubernetes.io/hostname" || op != "In" {
+				continue
+			}
+			values, found, err := unstructured.NestedStringSlice(expr, "values")
+			if err == nil && found && len(values) == 1 && strings.TrimSpace(values[0]) != "" {
+				return strings.TrimSpace(values[0])
+			}
+		}
+	}
+	return ""
+}
+
+func stringField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractPodRequestedGPUs(pod corev1.Pod) int {
+	regularSum := 0
+	for _, ctr := range pod.Spec.Containers {
+		regularSum += containerRequestedGPUs(ctr)
+	}
+	maxInit := 0
+	for _, ctr := range pod.Spec.InitContainers {
+		gpus := containerRequestedGPUs(ctr)
+		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			regularSum += gpus
+		} else if gpus > maxInit {
+			maxInit = gpus
+		}
+	}
+	if maxInit > regularSum {
+		return maxInit
+	}
+	return regularSum
+}
+
+func containerRequestedGPUs(ctr corev1.Container) int {
+	reqQty := ctr.Resources.Requests[nvidiaGPUResource]
+	limQty := ctr.Resources.Limits[nvidiaGPUResource]
+	reqVal := int(reqQty.Value())
+	limVal := int(limQty.Value())
+	if reqVal < 0 {
+		reqVal = 0
+	}
+	if limVal < 0 {
+		limVal = 0
+	}
+	if limVal > reqVal {
+		return limVal
+	}
+	return reqVal
+}
+
+func extractPodDRAClaims(pod corev1.Pod) []string {
+	statusByRef := make(map[string]string, len(pod.Status.ResourceClaimStatuses))
+	for _, st := range pod.Status.ResourceClaimStatuses {
+		if st.ResourceClaimName == nil {
+			continue
+		}
+		resolved := strings.TrimSpace(*st.ResourceClaimName)
+		if resolved != "" {
+			statusByRef[strings.TrimSpace(st.Name)] = resolved
+		}
+	}
+	claims := make([]string, 0, len(pod.Spec.ResourceClaims)+len(statusByRef))
+	for _, rc := range pod.Spec.ResourceClaims {
+		switch {
+		case rc.ResourceClaimName != nil && strings.TrimSpace(*rc.ResourceClaimName) != "":
+			claims = append(claims, strings.TrimSpace(*rc.ResourceClaimName))
+		case statusByRef[strings.TrimSpace(rc.Name)] != "":
+			claims = append(claims, statusByRef[strings.TrimSpace(rc.Name)])
+		case rc.ResourceClaimTemplateName != nil && strings.TrimSpace(*rc.ResourceClaimTemplateName) != "":
+			claims = append(claims, strings.TrimSpace(*rc.ResourceClaimTemplateName))
+		}
+	}
+	for _, st := range pod.Status.ResourceClaimStatuses {
+		if st.ResourceClaimName == nil {
+			continue
+		}
+		if resolved := strings.TrimSpace(*st.ResourceClaimName); resolved != "" {
+			claims = append(claims, resolved)
+		}
+	}
+	if len(claims) == 0 {
+		return nil
+	}
+	return uniqueSortedStrings(claims)
 }
 
 func (c *KubeClient) ListEvents(ctx context.Context, kubeconfig, namespace string) ([]ClusterEvent, error) {

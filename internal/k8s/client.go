@@ -180,16 +180,37 @@ type PodCondition struct {
 
 // PodDiagnostic captures observed health, role, container states, and conditions for one workload pod.
 type PodDiagnostic struct {
-	Name         string                `json:"name"`
-	Namespace    string                `json:"namespace"`
-	Role         string                `json:"role"`
-	Phase        string                `json:"phase"`
-	Ready        bool                  `json:"ready"`
-	RestartCount int32                 `json:"restartCount"`
-	NodeName     string                `json:"nodeName,omitempty"`
-	Containers   []ContainerDiagnostic `json:"containers"`
-	Conditions   []PodCondition        `json:"conditions"`
-	CreatedAt    time.Time             `json:"createdAt"`
+	Name          string                `json:"name"`
+	Namespace     string                `json:"namespace"`
+	Role          string                `json:"role"`
+	Phase         string                `json:"phase"`
+	Ready         bool                  `json:"ready"`
+	RestartCount  int32                 `json:"restartCount"`
+	NodeName      string                `json:"nodeName,omitempty"`
+	RequestedGPUs int                   `json:"requestedGpus,omitempty"`
+	DRAClaims     []string              `json:"draClaims,omitempty"`
+	Containers    []ContainerDiagnostic `json:"containers"`
+	Conditions    []PodCondition        `json:"conditions"`
+	CreatedAt     time.Time             `json:"createdAt"`
+}
+
+// DRAClaimDevice describes a single allocated device entry from ResourceClaim.status.allocation.devices.results.
+type DRAClaimDevice struct {
+	Request string `json:"request,omitempty"`
+	Driver  string `json:"driver,omitempty"`
+	Pool    string `json:"pool,omitempty"`
+	Device  string `json:"device,omitempty"`
+}
+
+// DRAClaimAllocation captures allocated accelerator device counts from a Kubernetes DRA ResourceClaim.
+type DRAClaimAllocation struct {
+	Name        string           `json:"name"`
+	Namespace   string           `json:"namespace"`
+	APIVersion  string           `json:"apiVersion,omitempty"`
+	Allocated   bool             `json:"allocated"`
+	DeviceCount int              `json:"deviceCount"`
+	NodeName    string           `json:"nodeName,omitempty"`
+	Devices     []DRAClaimDevice `json:"devices,omitempty"`
 }
 
 // ClusterEvent represents a Kubernetes event with redacted message text.
@@ -303,6 +324,7 @@ type ClusterClient interface {
 	WatchDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) (<-chan DynamoDeploymentStatus, error)
 	DeleteDynamoDeployment(ctx context.Context, target ClusterTarget, namespace, name string) error
 	ListPods(ctx context.Context, kubeconfig, namespace string) ([]PodDiagnostic, error)
+	ListDRAAllocations(ctx context.Context, kubeconfig, namespace string) ([]DRAClaimAllocation, string, error)
 	ListEvents(ctx context.Context, kubeconfig, namespace string) ([]ClusterEvent, error)
 	GetPodLogs(ctx context.Context, kubeconfig, namespace, podName, container string, tailLines, limitBytes int64) (PodLogResponse, error)
 	EnsureNamespace(ctx context.Context, target ClusterTarget, namespace string, labels map[string]string) error
@@ -361,6 +383,11 @@ type StubClient struct {
 	waitRunnerStartedHook func(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error)
 	copyPodArtifactsHook  func(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error)
 	deletePodHook         func(ctx context.Context, kubeconfig, namespace, podName string) error
+
+	draAllocations map[string][]DRAClaimAllocation
+	draAPIVersions map[string]string
+	draErrors      map[string]error
+	stubPods       map[string][]PodDiagnostic
 }
 
 // NewStubClient returns a StubClient ready for local development and tests.
@@ -376,6 +403,10 @@ func NewStubClient() *StubClient {
 		runnerPods:            make(map[string]RunnerPodStatus),
 		runnerArtifacts:       make(map[string]map[string][]byte),
 		runnerInjectedFailure: make(map[string]stubRunnerFailure),
+		draAllocations:        make(map[string][]DRAClaimAllocation),
+		draAPIVersions:        make(map[string]string),
+		draErrors:             make(map[string]error),
+		stubPods:              make(map[string][]PodDiagnostic),
 	}
 }
 
@@ -1259,21 +1290,95 @@ func stubIsDisaggregated(manifest string) bool {
 	return hasPrefill && hasDecode
 }
 
+// SetDRAAllocations overrides ListDRAAllocations output for namespace (or "*" for default) in StubClient tests.
+func (c *StubClient) SetDRAAllocations(namespace, apiVersion string, allocs []DRAClaimAllocation, err error) {
+	key := strings.TrimSpace(namespace)
+	if key == "" {
+		key = "*"
+	}
+	c.mu.Lock()
+	if c.draAllocations == nil {
+		c.draAllocations = make(map[string][]DRAClaimAllocation)
+	}
+	if c.draAPIVersions == nil {
+		c.draAPIVersions = make(map[string]string)
+	}
+	if c.draErrors == nil {
+		c.draErrors = make(map[string]error)
+	}
+	c.draAllocations[key] = cloneDRAAllocations(allocs)
+	c.draAPIVersions[key] = strings.TrimSpace(apiVersion)
+	c.draErrors[key] = err
+	c.mu.Unlock()
+}
+
+// SetStubPods overrides the non-runner pods returned by ListPods for namespace in StubClient tests.
+func (c *StubClient) SetStubPods(namespace string, pods []PodDiagnostic) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.stubPods == nil {
+		c.stubPods = make(map[string][]PodDiagnostic)
+	}
+	c.stubPods[ns] = clonePodDiagnostics(pods)
+	c.mu.Unlock()
+}
+
+func (c *StubClient) ListDRAAllocations(_ context.Context, _, namespace string) ([]DRAClaimAllocation, string, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return nil, "", errors.New("namespace is required")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, key := range []string{ns, "*"} {
+		_, hasAlloc := c.draAllocations[key]
+		err, hasErr := c.draErrors[key]
+		ver, hasVer := c.draAPIVersions[key]
+		if hasAlloc || hasErr || hasVer {
+			if err != nil {
+				return nil, ver, err
+			}
+			return cloneDRAAllocations(c.draAllocations[key]), ver, nil
+		}
+	}
+	return []DRAClaimAllocation{}, "resource.k8s.io/v1", nil
+}
+
 func (c *StubClient) ListPods(_ context.Context, _ string, namespace string) ([]PodDiagnostic, error) {
 	ns := strings.TrimSpace(namespace)
 	if ns == "" {
 		return nil, errors.New("namespace is required")
 	}
+	c.mu.RLock()
+	customPods, hasCustom := c.stubPods[ns]
+	c.mu.RUnlock()
+	if hasCustom {
+		return append(clonePodDiagnostics(customPods), c.stubRunnerPodDiagnostics(ns)...), nil
+	}
+
+	manifest := c.stubManifestForNamespace(ns)
+	roleGPUs := parseManifestComponentGPUs(manifest)
 	baseTime := time.Now().UTC().Add(-12 * time.Minute)
 	makeHealthyPod := func(name, role, node string, offset time.Duration) PodDiagnostic {
+		reqGPUs := 0
+		if role != "frontend" {
+			reqGPUs = 2
+		}
+		if parsed, ok := roleGPUs[role]; ok {
+			reqGPUs = parsed
+		}
 		return PodDiagnostic{
-			Name:         name,
-			Namespace:    ns,
-			Role:         role,
-			Phase:        "Running",
-			Ready:        true,
-			RestartCount: 0,
-			NodeName:     node,
+			Name:          name,
+			Namespace:     ns,
+			Role:          role,
+			Phase:         "Running",
+			Ready:         true,
+			RestartCount:  0,
+			NodeName:      node,
+			RequestedGPUs: reqGPUs,
 			Containers: []ContainerDiagnostic{
 				{
 					Name:         "main",
@@ -1291,7 +1396,7 @@ func (c *StubClient) ListPods(_ context.Context, _ string, namespace string) ([]
 	}
 
 	var pods []PodDiagnostic
-	if stubIsDisaggregated(c.stubManifestForNamespace(ns)) {
+	if stubIsDisaggregated(manifest) {
 		pods = []PodDiagnostic{
 			makeHealthyPod("dynamo-decode-0", "decode", "stub-gpu-node-1", 30*time.Second),
 			makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
@@ -1304,6 +1409,104 @@ func (c *StubClient) ListPods(_ context.Context, _ string, namespace string) ([]
 		}
 	}
 	return append(pods, c.stubRunnerPodDiagnostics(ns)...), nil
+}
+
+func parseManifestComponentGPUs(manifest string) map[string]int {
+	out := make(map[string]int)
+	if strings.TrimSpace(manifest) == "" {
+		return out
+	}
+	var doc struct {
+		Spec struct {
+			Components []struct {
+				Type        string `json:"type"`
+				PodTemplate struct {
+					Spec struct {
+						Containers []struct {
+							Resources struct {
+								Requests map[string]string `json:"requests"`
+								Limits   map[string]string `json:"limits"`
+							} `json:"resources"`
+						} `json:"containers"`
+					} `json:"spec"`
+				} `json:"podTemplate"`
+			} `json:"components"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(manifest), &doc); err != nil {
+		return out
+	}
+	for _, comp := range doc.Spec.Components {
+		role := strings.ToLower(strings.TrimSpace(comp.Type))
+		if role == "" {
+			continue
+		}
+		sum := 0
+		hasExplicit := false
+		for _, ctr := range comp.PodTemplate.Spec.Containers {
+			raw := strings.TrimSpace(ctr.Resources.Requests["nvidia.com/gpu"])
+			if raw == "" {
+				raw = strings.TrimSpace(ctr.Resources.Limits["nvidia.com/gpu"])
+			}
+			if raw == "" {
+				continue
+			}
+			if qty, err := parseNonNegativeInt(raw); err == nil {
+				sum += qty
+				hasExplicit = true
+			}
+		}
+		if hasExplicit {
+			out[role] = sum
+		}
+	}
+	return out
+}
+
+func parseNonNegativeInt(raw string) (int, error) {
+	var n int
+	_, err := fmt.Sscanf(strings.TrimSpace(raw), "%d", &n)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid gpu count %q", raw)
+	}
+	return n, nil
+}
+
+func cloneDRAAllocations(in []DRAClaimAllocation) []DRAClaimAllocation {
+	if len(in) == 0 {
+		return []DRAClaimAllocation{}
+	}
+	out := make([]DRAClaimAllocation, len(in))
+	for i, a := range in {
+		cp := a
+		if len(a.Devices) > 0 {
+			cp.Devices = make([]DRAClaimDevice, len(a.Devices))
+			copy(cp.Devices, a.Devices)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func clonePodDiagnostics(in []PodDiagnostic) []PodDiagnostic {
+	if len(in) == 0 {
+		return []PodDiagnostic{}
+	}
+	out := make([]PodDiagnostic, len(in))
+	for i, p := range in {
+		cp := p
+		cp.DRAClaims = cloneStrings(p.DRAClaims)
+		if len(p.DRAClaims) == 0 {
+			cp.DRAClaims = nil
+		}
+		if p.Containers != nil {
+			cp.Containers = make([]ContainerDiagnostic, len(p.Containers))
+			copy(cp.Containers, p.Containers)
+		}
+		cp.Conditions = clonePodConditions(p.Conditions)
+		out[i] = cp
+	}
+	return out
 }
 
 func (c *StubClient) ListEvents(_ context.Context, _ string, namespace string) ([]ClusterEvent, error) {

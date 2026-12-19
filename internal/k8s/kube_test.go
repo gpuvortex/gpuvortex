@@ -50,6 +50,8 @@ func newFakeKubeClient(objects ...runtime.Object) (*KubeClient, *kubefake.Client
 	scheme := runtime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 		DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		ResourceClaimV1GVR:       "ResourceClaimList",
+		ResourceClaimV1Beta1GVR:  "ResourceClaimList",
 	})
 	client := NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (ClientBundle, error) {
 		return ClientBundle{Typed: typed, Dynamic: dyn}, nil
@@ -2434,5 +2436,210 @@ func TestStubClientRunnerPodParity(t *testing.T) {
 	_, err = stub.WaitRunnerStarted(ctx, "", ns, "gv-sim-to", time.Second)
 	if !errors.Is(err, ErrRunnerStartupTimeout) {
 		t.Fatalf("expected ErrRunnerStartupTimeout from stub, got %v", err)
+	}
+}
+
+func TestKubeClientListDRAAllocationsV1V1Beta1And403(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-dra"
+
+	makeClaim := func(apiVersion, name string, allocated bool, devices []any) *unstructured.Unstructured {
+		obj := map[string]any{
+			"apiVersion": apiVersion,
+			"kind":       "ResourceClaim",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+			},
+		}
+		if allocated {
+			obj["status"] = map[string]any{
+				"allocation": map[string]any{
+					"nodeSelector": map[string]any{
+						"nodeSelectorTerms": []any{
+							map[string]any{
+								"matchExpressions": []any{
+									map[string]any{
+										"key":      "kubernetes.io/hostname",
+										"operator": "In",
+										"values":   []any{"h100-node-0"},
+									},
+								},
+							},
+						},
+					},
+					"devices": map[string]any{
+						"results": devices,
+					},
+				},
+			}
+		}
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	// 1. resource.k8s.io/v1 returns exact counts (deduplicating duplicate device entries and tracking unallocated claims).
+	t.Run("v1 exact counts", func(t *testing.T) {
+		client, _, dyn := newFakeKubeClient()
+		_, err := dyn.Resource(ResourceClaimV1GVR).Namespace(ns).Create(ctx, makeClaim("resource.k8s.io/v1", "prefill-gpus", true, []any{
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-0"},
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-1"},
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-1"}, // duplicate
+		}), metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("seed v1 claim: %v", err)
+		}
+		_, err = dyn.Resource(ResourceClaimV1GVR).Namespace(ns).Create(ctx, makeClaim("resource.k8s.io/v1", "pending-gpus", false, nil), metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("seed unallocated v1 claim: %v", err)
+		}
+
+		allocs, apiVer, err := client.ListDRAAllocations(ctx, "", ns)
+		if err != nil {
+			t.Fatalf("ListDRAAllocations v1: %v", err)
+		}
+		if apiVer != "resource.k8s.io/v1" || len(allocs) != 2 {
+			t.Fatalf("expected 2 v1 allocations, got apiVer=%q allocs=%+v", apiVer, allocs)
+		}
+		if allocs[0].Name != "pending-gpus" || allocs[0].Allocated || allocs[0].DeviceCount != 0 {
+			t.Fatalf("unexpected pending claim: %+v", allocs[0])
+		}
+		if allocs[1].Name != "prefill-gpus" || !allocs[1].Allocated || allocs[1].DeviceCount != 2 || allocs[1].NodeName != "h100-node-0" {
+			t.Fatalf("unexpected allocated v1 claim: %+v", allocs[1])
+		}
+	})
+
+	// 2. Fallback to resource.k8s.io/v1beta1 when v1 returns 404 NotFound.
+	t.Run("v1beta1 fallback on v1 not found", func(t *testing.T) {
+		client, _, dyn := newFakeKubeClient()
+		dyn.PrependReactor("list", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource() == ResourceClaimV1GVR {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "")
+			}
+			return false, nil, nil
+		})
+		_, err := dyn.Resource(ResourceClaimV1Beta1GVR).Namespace(ns).Create(ctx, makeClaim("resource.k8s.io/v1beta1", "decode-gpus", true, []any{
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-2"},
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-3"},
+			map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-4"},
+		}), metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("seed v1beta1 claim: %v", err)
+		}
+
+		allocs, apiVer, err := client.ListDRAAllocations(ctx, "", ns)
+		if err != nil {
+			t.Fatalf("ListDRAAllocations v1beta1 fallback: %v", err)
+		}
+		if apiVer != "resource.k8s.io/v1beta1" || len(allocs) != 1 || allocs[0].DeviceCount != 3 || allocs[0].Name != "decode-gpus" {
+			t.Fatalf("unexpected v1beta1 fallback result: apiVer=%q allocs=%+v", apiVer, allocs)
+		}
+	})
+
+	// 3. 403 Forbidden on v1 returns wrapped ErrForbidden immediately.
+	t.Run("403 on v1", func(t *testing.T) {
+		client, _, dyn := newFakeKubeClient()
+		dyn.PrependReactor("list", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource() == ResourceClaimV1GVR {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "", errors.New("denied"))
+			}
+			return false, nil, nil
+		})
+		_, _, err := client.ListDRAAllocations(ctx, "", ns)
+		if !IsForbiddenError(err) {
+			t.Fatalf("expected ErrForbidden on v1 403, got %v", err)
+		}
+	})
+
+	// 4. 403 Forbidden on v1beta1 fallback returns wrapped ErrForbidden.
+	t.Run("403 on v1beta1 fallback", func(t *testing.T) {
+		client, _, dyn := newFakeKubeClient()
+		dyn.PrependReactor("list", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource() == ResourceClaimV1GVR {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "")
+			}
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "", errors.New("denied"))
+		})
+		_, _, err := client.ListDRAAllocations(ctx, "", ns)
+		if !IsForbiddenError(err) {
+			t.Fatalf("expected ErrForbidden on v1beta1 403, got %v", err)
+		}
+	})
+
+	// 5. Neither v1 nor v1beta1 served returns empty slice without error.
+	t.Run("DRA API absent", func(t *testing.T) {
+		client, _, dyn := newFakeKubeClient()
+		dyn.PrependReactor("list", "resourceclaims", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "")
+		})
+		allocs, apiVer, err := client.ListDRAAllocations(ctx, "", ns)
+		if err != nil || apiVer != "" || len(allocs) != 0 {
+			t.Fatalf("expected empty result when DRA API absent, got apiVer=%q allocs=%+v err=%v", apiVer, allocs, err)
+		}
+	})
+
+	// 6. StubClient parity for ListDRAAllocations and RequestedGPUs.
+	t.Run("stub parity", func(t *testing.T) {
+		stub := NewStubClient()
+		stub.SetDRAAllocations(ns, "resource.k8s.io/v1", []DRAClaimAllocation{
+			{Name: "stub-claim", Namespace: ns, APIVersion: "resource.k8s.io/v1", Allocated: true, DeviceCount: 4},
+		}, nil)
+		allocs, ver, err := stub.ListDRAAllocations(ctx, "", ns)
+		if err != nil || ver != "resource.k8s.io/v1" || len(allocs) != 1 || allocs[0].DeviceCount != 4 {
+			t.Fatalf("unexpected stub DRA result: ver=%q allocs=%+v err=%v", ver, allocs, err)
+		}
+		pods, err := stub.ListPods(ctx, "", ns)
+		if err != nil || len(pods) != 2 || pods[0].RequestedGPUs != 0 || pods[1].RequestedGPUs != 2 {
+			t.Fatalf("expected default stub RequestedGPUs (frontend=0, worker=2), got %+v err=%v", pods, err)
+		}
+	})
+}
+
+func TestKubeClientListPodsRequestedGPUsAndDRAClaims(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-pods-dra"
+	directClaim := "direct-gpu-claim"
+	templateName := "tpl-gpu"
+	resolvedClaim := "dynamo-decode-0-tpl-gpu-abcde"
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "dynamo-decode-0",
+			Namespace: ns,
+			Labels:    map[string]string{"nvidia.com/dynamo-component-type": "decode"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "h100-node-0",
+			Containers: []corev1.Container{
+				{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("2")},
+					},
+				},
+			},
+			ResourceClaims: []corev1.PodResourceClaim{
+				{Name: "direct", ResourceClaimName: &directClaim},
+				{Name: "templated", ResourceClaimTemplateName: &templateName},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ResourceClaimStatuses: []corev1.PodResourceClaimStatus{
+				{Name: "templated", ResourceClaimName: &resolvedClaim},
+			},
+		},
+	}
+
+	client, _, _ := newFakeKubeClient(pod)
+	pods, err := client.ListPods(ctx, "", ns)
+	if err != nil || len(pods) != 1 {
+		t.Fatalf("ListPods: len=%d err=%v", len(pods), err)
+	}
+	if pods[0].RequestedGPUs != 2 {
+		t.Fatalf("expected RequestedGPUs=2, got %d", pods[0].RequestedGPUs)
+	}
+	wantClaims := []string{"direct-gpu-claim", "dynamo-decode-0-tpl-gpu-abcde"}
+	if strings.Join(pods[0].DRAClaims, ",") != strings.Join(wantClaims, ",") {
+		t.Fatalf("expected DRAClaims %v, got %v", wantClaims, pods[0].DRAClaims)
 	}
 }
