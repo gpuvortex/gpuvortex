@@ -26,6 +26,8 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	t.Setenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS", "")
 	t.Setenv("GPUVORTEX_AIPERF_IMAGE", "")
 	t.Setenv("GPUVORTEX_SIMULATION_DATA_DIR", "")
+	t.Setenv("GPUVORTEX_MCP_PROFILES", "")
+	t.Setenv("GPUVORTEX_CORS_ORIGINS", "")
 
 	cfg, err := LoadFromArgs(nil)
 	if err != nil {
@@ -51,6 +53,12 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 		cfg.AIPerfImage != DefaultAIPerfImage ||
 		cfg.SimulationDataDir != DefaultSimulationDataDir {
 		t.Fatalf("unexpected default simulation settings: %+v", cfg)
+	}
+	if len(cfg.MCPProfiles) != 1 || cfg.MCPProfiles[0] != MCPProfileCore {
+		t.Fatalf("unexpected default MCPProfiles: %+v", cfg.MCPProfiles)
+	}
+	if len(cfg.CORSOrigins) != 0 {
+		t.Fatalf("expected empty default CORSOrigins, got %+v", cfg.CORSOrigins)
 	}
 
 	cfg, err = LoadFromArgs([]string{
@@ -269,6 +277,50 @@ func TestLoadSimulationEnvValidation(t *testing.T) {
 	} {
 		if _, err := LoadFromArgs(args); err == nil {
 			t.Fatalf("expected validation error for args %v", args)
+		}
+	}
+}
+
+func TestLoadMCPProfilesAndCORSOrigins(t *testing.T) {
+	t.Setenv("GPUVORTEX_MCP_PROFILES", "core, STORAGE, estimate, core, simulation")
+	t.Setenv("GPUVORTEX_CORS_ORIGINS", "https://console.example.com/, http://localhost:5173, https://console.example.com")
+
+	cfg, err := LoadFromArgs(nil)
+	if err != nil {
+		t.Fatalf("LoadFromArgs mcp/cors env: %v", err)
+	}
+	wantProfiles := []string{MCPProfileCore, MCPProfileStorage, MCPProfileEstimate, MCPProfileSimulation}
+	if len(cfg.MCPProfiles) != len(wantProfiles) {
+		t.Fatalf("expected profiles %v, got %v", wantProfiles, cfg.MCPProfiles)
+	}
+	for i := range wantProfiles {
+		if cfg.MCPProfiles[i] != wantProfiles[i] {
+			t.Fatalf("expected profiles %v, got %v", wantProfiles, cfg.MCPProfiles)
+		}
+	}
+	if len(cfg.CORSOrigins) != 2 || cfg.CORSOrigins[0] != "https://console.example.com" || cfg.CORSOrigins[1] != "http://localhost:5173" {
+		t.Fatalf("unexpected CORSOrigins: %+v", cfg.CORSOrigins)
+	}
+
+	// Flag override recovers from invalid env values.
+	t.Setenv("GPUVORTEX_MCP_PROFILES", "core,bogus")
+	if _, err := LoadFromArgs(nil); err == nil {
+		t.Fatal("expected error for unknown MCP profile")
+	}
+	recovered, err := LoadFromArgs([]string{"--mcp-profiles=core,storage"})
+	if err != nil || len(recovered.MCPProfiles) != 2 || recovered.MCPProfiles[1] != MCPProfileStorage {
+		t.Fatalf("expected flag override to recover MCP profiles, got cfg=%+v err=%v", recovered.MCPProfiles, err)
+	}
+
+	// Reject malformed profiles and unsafe/malformed CORS origins.
+	t.Setenv("GPUVORTEX_MCP_PROFILES", "")
+	t.Setenv("GPUVORTEX_CORS_ORIGINS", "")
+	if _, err := LoadFromArgs([]string{"--mcp-profiles=,"}); err == nil {
+		t.Fatal("expected error for empty comma-only MCP profiles")
+	}
+	for _, badOrigin := range []string{"*", "https://a.example.com,*", "ftp://a.example.com", "https://a.example.com/path", "https://a.example.com?x=1", "not-a-url"} {
+		if _, err := LoadFromArgs([]string{"--cors-origins=" + badOrigin}); err == nil {
+			t.Fatalf("expected error for invalid CORS origin %q", badOrigin)
 		}
 	}
 }

@@ -26,8 +26,8 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 6 {
-		t.Fatalf("expected schema version 6, got %d", ver)
+	if ver != 7 {
+		t.Fatalf("expected schema version 7, got %d", ver)
 	}
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -238,6 +238,32 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 		t.Fatalf("CreateSimulationRun: %v", err)
 	}
 
+	expiresAt := now.Add(24 * time.Hour)
+	tok := APIToken{
+		ID:         "0123456789abcdef",
+		Name:       "ci-token",
+		Prefix:     "gv-tok-0123456789abcdef",
+		SecretHash: "deadbeefhash",
+		ExpiresAt:  &expiresAt,
+		CreatedAt:  now,
+	}
+	if err := st.CreateAPIToken(ctx, tok); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	if err := st.CreateAPIToken(ctx, APIToken{
+		ID:         "fedcba9876543210",
+		Name:       "dup-prefix",
+		Prefix:     tok.Prefix,
+		SecretHash: "otherhash",
+		CreatedAt:  now,
+	}); err == nil {
+		t.Fatal("expected error creating api token with duplicate prefix")
+	}
+	usedAt := now.Add(5 * time.Minute)
+	if err := st.TouchAPIToken(ctx, tok.ID, usedAt); err != nil {
+		t.Fatalf("TouchAPIToken: %v", err)
+	}
+
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -421,6 +447,38 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if deleted, err := reopened.DeleteCluster(ctx, cls.ID); err != nil || !deleted {
 		t.Fatalf("DeleteCluster: deleted=%v err=%v", deleted, err)
 	}
+
+	gotTok, ok, err := reopened.GetAPITokenByPrefix(ctx, tok.Prefix)
+	if err != nil || !ok {
+		t.Fatalf("GetAPITokenByPrefix after restart: ok=%v err=%v", ok, err)
+	}
+	if gotTok.ID != tok.ID || gotTok.Name != tok.Name || gotTok.SecretHash != tok.SecretHash || gotTok.RevokedAt != nil {
+		t.Fatalf("api token mismatch after restart: %+v", gotTok)
+	}
+	if gotTok.ExpiresAt == nil || !gotTok.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("api token expiresAt mismatch after restart: %+v", gotTok.ExpiresAt)
+	}
+	if gotTok.LastUsedAt == nil || !gotTok.LastUsedAt.Equal(usedAt) {
+		t.Fatalf("api token lastUsedAt mismatch after restart: %+v", gotTok.LastUsedAt)
+	}
+	if tokens, err := reopened.ListAPITokens(ctx); err != nil || len(tokens) != 1 {
+		t.Fatalf("ListAPITokens after restart: len=%d err=%v", len(tokens), err)
+	}
+	revokedAt := now.Add(10 * time.Minute)
+	if revoked, err := reopened.RevokeAPIToken(ctx, tok.ID, revokedAt); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken: revoked=%v err=%v", revoked, err)
+	}
+	if revoked, err := reopened.RevokeAPIToken(ctx, "tok-missing", revokedAt); err != nil || revoked {
+		t.Fatalf("expected false revoking missing token, got revoked=%v err=%v", revoked, err)
+	}
+	// Second revoke is idempotent and keeps original revokedAt.
+	if revoked, err := reopened.RevokeAPIToken(ctx, tok.ID, revokedAt.Add(time.Hour)); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken second call: revoked=%v err=%v", revoked, err)
+	}
+	afterRevoke, ok, err := reopened.GetAPIToken(ctx, tok.ID)
+	if err != nil || !ok || afterRevoke.RevokedAt == nil || !afterRevoke.RevokedAt.Equal(revokedAt) {
+		t.Fatalf("expected persisted revokedAt %v, got ok=%v err=%v tok=%+v", revokedAt, ok, err, afterRevoke)
+	}
 }
 
 func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
@@ -500,11 +558,11 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v1 to v6: %v", err)
+		t.Fatalf("upgrade v1 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
 	}
 	legacyVol, ok, err := st.GetVolume(ctx, "vol-v1")
 	if err != nil || !ok || legacyVol.Status != "ready" || legacyVol.LastScanAt != "" {
@@ -648,6 +706,19 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 	if err != nil || !ok || gotSimV6.Status != "succeeded" || gotSimV6.Config.TraceID != "chat-short-1k" {
 		t.Fatalf("unexpected sim-from-v1 after reopen: ok=%v err=%v sim=%+v", ok, err, gotSimV6)
 	}
+	v7Tok := APIToken{
+		ID:         "tok-from-v1",
+		Name:       "post-upgrade",
+		Prefix:     "gv-tok-tok-from-v1",
+		SecretHash: "hash-from-v1",
+		CreatedAt:  now,
+	}
+	if err := reopened.CreateAPIToken(ctx, v7Tok); err != nil {
+		t.Fatalf("CreateAPIToken after v1->v7: %v", err)
+	}
+	if gotTok, ok, err := reopened.GetAPITokenByPrefix(ctx, v7Tok.Prefix); err != nil || !ok || gotTok.ID != v7Tok.ID {
+		t.Fatalf("GetAPITokenByPrefix after v1->v7: ok=%v err=%v tok=%+v", ok, err, gotTok)
+	}
 }
 
 func TestSQLiteMigrationV2ToV3(t *testing.T) {
@@ -706,12 +777,12 @@ func TestSQLiteMigrationV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v2 to v6: %v", err)
+		t.Fatalf("upgrade v2 to v7: %v", err)
 	}
 	defer st.Close()
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
 	}
 	gotDep, ok, err := st.GetDeployment(ctx, "dep-v2")
 	if err != nil || !ok {
@@ -955,6 +1026,64 @@ func TestMemoryStoreCRUD(t *testing.T) {
 	if _, ok, _ := st.GetSimulationRun(ctx, "sim-mem"); ok {
 		t.Fatal("expected simulation run to be deleted")
 	}
+
+	baseNow := time.Now().UTC().Truncate(time.Millisecond)
+	exp := baseNow.Add(time.Hour)
+	memTok := APIToken{
+		ID:         "mem-tok-1",
+		Name:       "memory-token",
+		Prefix:     "gv-tok-mem-tok-1",
+		SecretHash: "mem-hash-1",
+		ExpiresAt:  &exp,
+		CreatedAt:  baseNow,
+	}
+	if err := st.CreateAPIToken(ctx, memTok); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	// Mutating caller pointer must not leak into MemoryStore.
+	exp = exp.Add(48 * time.Hour)
+	if err := st.CreateAPIToken(ctx, memTok); err == nil {
+		t.Fatal("expected duplicate ID error")
+	}
+	if err := st.CreateAPIToken(ctx, APIToken{ID: "mem-tok-2", Prefix: memTok.Prefix, CreatedAt: baseNow}); err == nil {
+		t.Fatal("expected duplicate prefix error")
+	}
+	gotTok, ok, err := st.GetAPITokenByPrefix(ctx, memTok.Prefix)
+	if err != nil || !ok || gotTok.ExpiresAt == nil || !gotTok.ExpiresAt.Equal(baseNow.Add(time.Hour)) {
+		t.Fatalf("expected deep-copied APIToken ExpiresAt, got ok=%v err=%v tok=%+v", ok, err, gotTok)
+	}
+	// Mutating returned pointer must not leak into MemoryStore.
+	*gotTok.ExpiresAt = baseNow.Add(72 * time.Hour)
+	touchAt := baseNow.Add(2 * time.Minute)
+	if err := st.TouchAPIToken(ctx, memTok.ID, touchAt); err != nil {
+		t.Fatalf("TouchAPIToken: %v", err)
+	}
+	revAt := baseNow.Add(3 * time.Minute)
+	if revoked, err := st.RevokeAPIToken(ctx, memTok.ID, revAt); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken: revoked=%v err=%v", revoked, err)
+	}
+	if revoked, err := st.RevokeAPIToken(ctx, memTok.ID, revAt.Add(time.Hour)); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken idempotent: revoked=%v err=%v", revoked, err)
+	}
+	if revoked, err := st.RevokeAPIToken(ctx, "missing", revAt); err != nil || revoked {
+		t.Fatalf("expected false revoking missing token, got revoked=%v err=%v", revoked, err)
+	}
+	checkTok, ok, err := st.GetAPIToken(ctx, memTok.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetAPIToken: ok=%v err=%v", ok, err)
+	}
+	if checkTok.ExpiresAt == nil || !checkTok.ExpiresAt.Equal(baseNow.Add(time.Hour)) {
+		t.Fatalf("returned pointer mutation leaked into MemoryStore: %+v", checkTok.ExpiresAt)
+	}
+	if checkTok.LastUsedAt == nil || !checkTok.LastUsedAt.Equal(touchAt) {
+		t.Fatalf("unexpected LastUsedAt: %+v", checkTok.LastUsedAt)
+	}
+	if checkTok.RevokedAt == nil || !checkTok.RevokedAt.Equal(revAt) {
+		t.Fatalf("unexpected RevokedAt: %+v", checkTok.RevokedAt)
+	}
+	if list, err := st.ListAPITokens(ctx); err != nil || len(list) != 1 {
+		t.Fatalf("ListAPITokens: len=%d err=%v", len(list), err)
+	}
 }
 
 func TestSQLiteMigrationV3ToV4(t *testing.T) {
@@ -1050,11 +1179,11 @@ func TestSQLiteMigrationV3ToV4(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v3 to v6: %v", err)
+		t.Fatalf("upgrade v3 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
 	}
 	vol, ok, err := st.GetVolume(ctx, "vol-v3")
 	if err != nil || !ok || vol.Status != "ready" || vol.LastScanAt != "" {
@@ -1205,11 +1334,11 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v4 to v6: %v", err)
+		t.Fatalf("upgrade v4 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
 	}
 	// Existing v4 rows stay completely intact.
 	if _, ok, err := st.GetCluster(ctx, "cls-v4"); err != nil || !ok {
@@ -1260,12 +1389,12 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 		t.Fatalf("CreateEstimateRun run2: %v", err)
 	}
 	simRun := SimulationRun{
-		ID:            "sim-v6",
+		ID:            "sim-v7",
 		DeploymentID:  "dep-v4",
 		ClusterID:     "cls-v4",
 		Namespace:     "gpuvortex-run-v4",
 		Status:        "pending",
-		RunnerPodName: "gv-sim-sim-v6",
+		RunnerPodName: "gv-sim-sim-v7",
 		Config: SimulationConfig{
 			DeploymentID: "dep-v4",
 			TraceID:      "rag-shared-prefix-4k",
@@ -1279,7 +1408,7 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 		CreatedAt: now,
 	}
 	if err := st.CreateSimulationRun(ctx, simRun); err != nil {
-		t.Fatalf("CreateSimulationRun after v4->v6: %v", err)
+		t.Fatalf("CreateSimulationRun after v4->v7: %v", err)
 	}
 	simRun.Status = "succeeded"
 	simRun.ClientMetrics = &ClientMetrics{
@@ -1289,25 +1418,45 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 	}
 	simRun.Artifacts = []string{"profile_export_aiperf.json", "inputs.json"}
 	if updated, err := st.UpdateSimulationRun(ctx, simRun); err != nil || !updated {
-		t.Fatalf("UpdateSimulationRun after v4->v6: updated=%v err=%v", updated, err)
+		t.Fatalf("UpdateSimulationRun after v4->v7: updated=%v err=%v", updated, err)
+	}
+	exp := now.Add(7 * 24 * time.Hour)
+	tok := APIToken{
+		ID:         "v7tok01",
+		Name:       "automation",
+		Prefix:     "gv-tok-v7tok01",
+		SecretHash: "sha256hexvalue",
+		ExpiresAt:  &exp,
+		CreatedAt:  now,
+	}
+	if err := st.CreateAPIToken(ctx, tok); err != nil {
+		t.Fatalf("CreateAPIToken after v4->v7: %v", err)
+	}
+	usedAt := now.Add(time.Minute)
+	if err := st.TouchAPIToken(ctx, tok.ID, usedAt); err != nil {
+		t.Fatalf("TouchAPIToken after v4->v7: %v", err)
+	}
+	revokedAt := now.Add(2 * time.Minute)
+	if revoked, err := st.RevokeAPIToken(ctx, tok.ID, revokedAt); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken after v4->v7: revoked=%v err=%v", revoked, err)
 	}
 	if err := st.Close(); err != nil {
-		t.Fatalf("close upgraded v6 store: %v", err)
+		t.Fatalf("close upgraded v7 store: %v", err)
 	}
 
-	// Reopening is idempotent and preserves estimate_runs, simulation_runs, and pre-existing v4 rows.
+	// Reopening is idempotent and preserves estimate_runs, simulation_runs, api_tokens, and pre-existing v4 rows.
 	reopened, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen v6 store: %v", err)
+		t.Fatalf("reopen v7 store: %v", err)
 	}
 	defer reopened.Close()
 	ver2, err := reopened.SchemaVersion(ctx)
-	if err != nil || ver2 != 6 {
-		t.Fatalf("expected schema version 6 after reopen, got %d err=%v", ver2, err)
+	if err != nil || ver2 != 7 {
+		t.Fatalf("expected schema version 7 after reopen, got %d err=%v", ver2, err)
 	}
 	runs, err := reopened.ListEstimateRuns(ctx)
 	if err != nil || len(runs) != 2 || runs[0].ID != "est-v4-2" || runs[1].ID != "est-v4-1" {
-		t.Fatalf("unexpected estimate runs after v6 reopen: %+v err=%v", runs, err)
+		t.Fatalf("unexpected estimate runs after v7 reopen: %+v err=%v", runs, err)
 	}
 	if runs[0].Status != "canceled" || runs[0].ErrorDetail != "context canceled" {
 		t.Fatalf("unexpected canceled run after reopen: %+v", runs[0])
@@ -1316,9 +1465,16 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 	if err != nil || !ok || gotDep.Name != "v4-dep" {
 		t.Fatalf("expected legacy v4 deployment preserved, got ok=%v err=%v dep=%+v", ok, err, gotDep)
 	}
-	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v6")
+	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v7")
 	if err != nil || !ok || gotSim.Status != "succeeded" || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.CompletedRequests != 128 || len(gotSim.Artifacts) != 2 {
-		t.Fatalf("unexpected simulation run after v6 reopen: ok=%v err=%v sim=%+v", ok, err, gotSim)
+		t.Fatalf("unexpected simulation run after v7 reopen: ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+	gotTok, ok, err := reopened.GetAPITokenByPrefix(ctx, tok.Prefix)
+	if err != nil || !ok {
+		t.Fatalf("GetAPITokenByPrefix after v7 reopen: ok=%v err=%v", ok, err)
+	}
+	if gotTok.Name != tok.Name || gotTok.SecretHash != tok.SecretHash || gotTok.LastUsedAt == nil || !gotTok.LastUsedAt.Equal(usedAt) || gotTok.RevokedAt == nil || !gotTok.RevokedAt.Equal(revokedAt) {
+		t.Fatalf("unexpected api token after v7 reopen: %+v", gotTok)
 	}
 }
 
@@ -1436,11 +1592,11 @@ func TestSQLiteMigrationV5ToV6(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v5 to v6: %v", err)
+		t.Fatalf("upgrade v5 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
 	}
 	gotEst, ok, err := st.GetEstimateRun(ctx, "est-v5-seed")
 	if err != nil || !ok || gotEst.Model != "Qwen/Qwen3-8B" || gotEst.ResultJSON != `{"ttftMs":18.4}` {
@@ -1448,12 +1604,12 @@ func TestSQLiteMigrationV5ToV6(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	sim := SimulationRun{
-		ID:            "sim-v5-to-v6",
+		ID:            "sim-v5-to-v7",
 		DeploymentID:  "dep-v5",
 		ClusterID:     "cls-v5",
 		Namespace:     "gpuvortex-run-v5",
 		Status:        "pending",
-		RunnerPodName: "gv-sim-sim-v5-to-v6",
+		RunnerPodName: "gv-sim-sim-v5-to-v7",
 		Config: SimulationConfig{
 			DeploymentID: "dep-v5",
 			TraceID:      "chat-short-1k",
@@ -1464,31 +1620,239 @@ func TestSQLiteMigrationV5ToV6(t *testing.T) {
 		CreatedAt: now,
 	}
 	if err := st.CreateSimulationRun(ctx, sim); err != nil {
-		t.Fatalf("CreateSimulationRun after v5->v6: %v", err)
+		t.Fatalf("CreateSimulationRun after v5->v7: %v", err)
 	}
 	sim.Status = "succeeded"
 	sim.ClientMetrics = &ClientMetrics{TTFTAvgMs: 22.1, CompletedRequests: 32}
 	if updated, err := st.UpdateSimulationRun(ctx, sim); err != nil || !updated {
-		t.Fatalf("UpdateSimulationRun after v5->v6: updated=%v err=%v", updated, err)
+		t.Fatalf("UpdateSimulationRun after v5->v7: updated=%v err=%v", updated, err)
+	}
+	exp := now.Add(24 * time.Hour)
+	if err := st.CreateAPIToken(ctx, APIToken{
+		ID:         "tok-v5-to-v7",
+		Name:       "v5-upgrade",
+		Prefix:     "gv-tok-v5tov7",
+		SecretHash: "hash-v5tov7",
+		ExpiresAt:  &exp,
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateAPIToken after v5->v7: %v", err)
 	}
 	if err := st.Close(); err != nil {
-		t.Fatalf("close upgraded v5->v6 store: %v", err)
+		t.Fatalf("close upgraded v5->v7 store: %v", err)
 	}
 
 	reopened, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen v6 store after v5 upgrade: %v", err)
+		t.Fatalf("reopen v7 store after v5 upgrade: %v", err)
 	}
 	defer reopened.Close()
-	if ver2, err := reopened.SchemaVersion(ctx); err != nil || ver2 != 6 {
-		t.Fatalf("expected schema version 6 on reopen, got %d err=%v", ver2, err)
+	if ver2, err := reopened.SchemaVersion(ctx); err != nil || ver2 != 7 {
+		t.Fatalf("expected schema version 7 on reopen, got %d err=%v", ver2, err)
 	}
 	gotEst2, ok, err := reopened.GetEstimateRun(ctx, "est-v5-seed")
 	if err != nil || !ok || gotEst2.Status != "succeeded" {
 		t.Fatalf("expected estimate_run preserved after reopen, ok=%v err=%v est=%+v", ok, err, gotEst2)
 	}
-	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v5-to-v6")
+	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v5-to-v7")
 	if err != nil || !ok || gotSim.Status != "succeeded" || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.CompletedRequests != 32 {
 		t.Fatalf("expected simulation_run preserved after reopen, ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+	if gotTok, ok, err := reopened.GetAPITokenByPrefix(ctx, "gv-tok-v5tov7"); err != nil || !ok || gotTok.ID != "tok-v5-to-v7" {
+		t.Fatalf("expected api_token preserved after reopen, ok=%v err=%v tok=%+v", ok, err, gotTok)
+	}
+}
+
+func TestSQLiteMigrationV6ToV7(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v6.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy v6 sqlite: %v", err)
+	}
+	seedStmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE clusters (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+			kubeconfig TEXT NOT NULL DEFAULT '',
+			ready INTEGER NOT NULL DEFAULT 0,
+			k8s_version TEXT NOT NULL DEFAULT '',
+			gpus_json TEXT NOT NULL DEFAULT '[]',
+			node_summary_json TEXT NOT NULL DEFAULT '{}',
+			inventory_level TEXT NOT NULL DEFAULT 'verified',
+			warnings_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			roles_json TEXT NOT NULL DEFAULT '{}',
+			autoscaling_json TEXT NOT NULL DEFAULT '{}',
+			plan_id TEXT NOT NULL DEFAULT '',
+			volume_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployment_plans (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			preflight_json TEXT NOT NULL,
+			capacity_json TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE volumes (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			capacity TEXT NOT NULL,
+			path TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'ready',
+			last_scan_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE model_cache (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			volume_id TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			status TEXT NOT NULL,
+			job_name TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			failure_detail TEXT NOT NULL DEFAULT '',
+			scanned_nodes_json TEXT NOT NULL DEFAULT '[]',
+			updated_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE estimate_runs (
+			id TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			cluster_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			result_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL,
+			runtime_profile TEXT NOT NULL,
+			engine_version TEXT NOT NULL DEFAULT '',
+			error_detail TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX idx_estimate_runs_created ON estimate_runs(created_at);`,
+		`CREATE TABLE simulation_runs (
+			id TEXT PRIMARY KEY,
+			deployment_id TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			runner_pod_name TEXT NOT NULL DEFAULT '',
+			config_json TEXT NOT NULL,
+			client_metrics_json TEXT NOT NULL DEFAULT '{}',
+			artifacts_json TEXT NOT NULL DEFAULT '[]',
+			failure_detail TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL DEFAULT '',
+			finished_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX idx_simulation_runs_deployment ON simulation_runs(deployment_id);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-02T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-01-03T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-01-04T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2026-01-05T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (6, '2026-01-06T00:00:00Z');`,
+		`INSERT INTO estimate_runs (id, kind, cluster_id, model, request_json, result_json, status, runtime_profile, engine_version, error_detail, created_at)
+		 VALUES ('est-v6-seed', 'replay', 'cls-v6', 'Qwen/Qwen3-8B', '{"model":"Qwen/Qwen3-8B"}', '{"ttftMs":14.2}', 'succeeded', 'aisimulate-engine-replay-v1', '0.8.4', '', '2026-01-06T00:00:00Z');`,
+		`INSERT INTO simulation_runs (id, deployment_id, cluster_id, namespace, status, runner_pod_name, config_json, client_metrics_json, artifacts_json, failure_detail, started_at, finished_at, created_at)
+		 VALUES ('sim-v6-seed', 'dep-v6', 'cls-v6', 'gpuvortex-run-v6', 'succeeded', 'gv-sim-seed', '{"deploymentId":"dep-v6","traceId":"chat-short-1k"}', '{"ttftAvgMs":19.8,"completedRequests":16}', '["profile_export_aiperf.json"]', '', '', '', '2026-01-06T00:00:00Z');`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v6 schema: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy v6 db: %v", err)
+	}
+
+	st, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade v6 to v7: %v", err)
+	}
+	if ver, err := st.SchemaVersion(ctx); err != nil || ver != 7 {
+		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	}
+	if gotEst, ok, err := st.GetEstimateRun(ctx, "est-v6-seed"); err != nil || !ok || gotEst.ResultJSON != `{"ttftMs":14.2}` {
+		t.Fatalf("expected seeded v6 estimate_run intact, ok=%v err=%v est=%+v", ok, err, gotEst)
+	}
+	if gotSim, ok, err := st.GetSimulationRun(ctx, "sim-v6-seed"); err != nil || !ok || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.CompletedRequests != 16 {
+		t.Fatalf("expected seeded v6 simulation_run intact, ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	exp := now.Add(7 * 24 * time.Hour)
+	tok := APIToken{
+		ID:         "v6tov7tok",
+		Name:       "automation",
+		Prefix:     "gv-tok-v6tov7",
+		SecretHash: "sha256v6tov7",
+		ExpiresAt:  &exp,
+		CreatedAt:  now,
+	}
+	if err := st.CreateAPIToken(ctx, tok); err != nil {
+		t.Fatalf("CreateAPIToken after v6->v7: %v", err)
+	}
+	usedAt := now.Add(time.Minute)
+	if err := st.TouchAPIToken(ctx, tok.ID, usedAt); err != nil {
+		t.Fatalf("TouchAPIToken after v6->v7: %v", err)
+	}
+	revokedAt := now.Add(2 * time.Minute)
+	if revoked, err := st.RevokeAPIToken(ctx, tok.ID, revokedAt); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken after v6->v7: revoked=%v err=%v", revoked, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded v6->v7 store: %v", err)
+	}
+
+	// Reopening is idempotent and preserves estimate_runs, simulation_runs, and api_tokens.
+	reopened, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen v7 store after v6 upgrade: %v", err)
+	}
+	defer reopened.Close()
+	if ver, err := reopened.SchemaVersion(ctx); err != nil || ver != 7 {
+		t.Fatalf("expected schema version 7 after reopen, got %d err=%v", ver, err)
+	}
+	if gotEst, ok, err := reopened.GetEstimateRun(ctx, "est-v6-seed"); err != nil || !ok || gotEst.Status != "succeeded" {
+		t.Fatalf("expected estimate_run intact after v7 reopen, ok=%v err=%v est=%+v", ok, err, gotEst)
+	}
+	if gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v6-seed"); err != nil || !ok || gotSim.Status != "succeeded" {
+		t.Fatalf("expected simulation_run intact after v7 reopen, ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+	gotTok, ok, err := reopened.GetAPITokenByPrefix(ctx, tok.Prefix)
+	if err != nil || !ok {
+		t.Fatalf("GetAPITokenByPrefix after v7 reopen: ok=%v err=%v", ok, err)
+	}
+	if gotTok.Name != tok.Name || gotTok.SecretHash != tok.SecretHash || gotTok.LastUsedAt == nil || !gotTok.LastUsedAt.Equal(usedAt) || gotTok.RevokedAt == nil || !gotTok.RevokedAt.Equal(revokedAt) {
+		t.Fatalf("unexpected api token after v7 reopen: %+v", gotTok)
 	}
 }

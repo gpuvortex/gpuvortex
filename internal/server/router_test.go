@@ -24,6 +24,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/mcp"
 	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/store"
@@ -2524,5 +2525,251 @@ func TestForensicsCompareAndOfflineReportRoutes(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(cmp.Warnings, " "), "clock skew detected") {
 		t.Fatalf("expected clock skew warning in compare response, got %v", cmp.Warnings)
+	}
+}
+
+func TestAPITokensAndMCPEndpointIntegration(t *testing.T) {
+	st := store.NewMemoryStore()
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("mcp-router-test-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+		MCPProfiles:      []string{"core"},
+	}
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	mcpSrv := mcp.NewServer(mcp.Options{
+		Store:    st,
+		K8s:      k8s.NewStubClient(),
+		Profiles: cfg.MCPProfiles,
+		BuildInfo: mcp.BuildInfo{
+			Version: "0.9.0-rc1",
+			Commit:  "deadbeef",
+		},
+	})
+	if err := mcpSrv.Registry().Register(mcp.ToolDefinition{
+		Profile: mcp.ProfileStorage,
+		Spec:    mcp.ToolSpec{Name: "storage_probe", Description: "gated storage tool"},
+		Handler: func(_ context.Context, _ json.RawMessage) (mcp.CallToolResult, error) {
+			return mcp.ToolResultJSON(map[string]bool{"ok": true}), nil
+		},
+	}); err != nil {
+		t.Fatalf("register storage_probe: %v", err)
+	}
+	h := NewRouterWithOptions(cfg, authSvc, st, k8s.NewStubClient(), nil, RouterOptions{
+		Version:   "0.9.0-rc1",
+		Commit:    "deadbeef",
+		MCPServer: mcpSrv,
+	})
+
+	// 1. Login yields interactive session token.
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var loginPayload struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &loginPayload)
+
+	// 2. Unauthenticated MCP call is rejected with 401.
+	unauthMCP := doJSON(t, h, http.MethodPost, "/api/mcp", "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "ping",
+	})
+	if unauthMCP.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauth /api/mcp, got %d", unauthMCP.Code)
+	}
+
+	// 3. Create revocable API token using session token.
+	createTok := doJSON(t, h, http.MethodPost, "/api/v1/auth/tokens", loginPayload.Token, map[string]any{
+		"name":          "ci-agent",
+		"expiresInDays": 30,
+	})
+	if createTok.Code != http.StatusCreated {
+		t.Fatalf("create api token: %d %s", createTok.Code, createTok.Body.String())
+	}
+	var created struct {
+		ID         string `json:"id"`
+		Prefix     string `json:"prefix"`
+		Token      string `json:"token"`
+		LastUsedAt any    `json:"lastUsedAt"`
+	}
+	if err := json.Unmarshal(createTok.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created token: %v", err)
+	}
+	if !strings.HasPrefix(created.Token, auth.APITokenPrefix+created.ID+".") {
+		t.Fatalf("unexpected api token format: %q", created.Token)
+	}
+
+	// 4. List tokens returns metadata only (no plaintext or hash).
+	listTok := doJSON(t, h, http.MethodGet, "/api/v1/auth/tokens", loginPayload.Token, nil)
+	if listTok.Code != http.StatusOK {
+		t.Fatalf("list tokens: %d %s", listTok.Code, listTok.Body.String())
+	}
+	if strings.Contains(listTok.Body.String(), created.Token) || strings.Contains(listTok.Body.String(), "secretHash") {
+		t.Fatalf("list tokens leaked secret material: %s", listTok.Body.String())
+	}
+
+	// 5. API token can call regular admin APIs and updates lastUsedAt.
+	clsList := doJSON(t, h, http.MethodGet, "/api/v1/clusters", created.Token, nil)
+	if clsList.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/clusters with api token, got %d %s", clsList.Code, clsList.Body.String())
+	}
+	meta, ok, err := st.GetAPIToken(context.Background(), created.ID)
+	if err != nil || !ok || meta.LastUsedAt == nil {
+		t.Fatalf("expected lastUsedAt populated after api token use, ok=%v err=%v meta=%+v", ok, err, meta)
+	}
+
+	// 6. API token CANNOT manage API tokens (403 session_required).
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/auth/tokens", nil},
+		{http.MethodPost, "/api/v1/auth/tokens", map[string]any{"name": "escalation"}},
+		{http.MethodDelete, "/api/v1/auth/tokens/" + created.ID, nil},
+	} {
+		res := doJSON(t, h, tc.method, tc.path, created.Token, tc.body)
+		if res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), "session_required") {
+			t.Fatalf("%s %s with api token: expected 403 session_required, got %d %s", tc.method, tc.path, res.Code, res.Body.String())
+		}
+	}
+
+	// 7. Authenticated GET and DELETE /api/mcp return 405.
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		res := doJSON(t, h, method, "/api/mcp", created.Token, nil)
+		if res.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /api/mcp: expected 405, got %d %s", method, res.Code, res.Body.String())
+		}
+	}
+
+	// 8. POST /api/mcp works with both session token and API token.
+	initRes := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	if initRes.Code != http.StatusOK || !strings.Contains(initRes.Body.String(), `"0.9.0-rc1"`) {
+		t.Fatalf("mcp initialize: %d %s", initRes.Code, initRes.Body.String())
+	}
+	notifRes := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	})
+	if notifRes.Code != http.StatusNoContent {
+		t.Fatalf("mcp notifications/initialized: expected 204, got %d", notifRes.Code)
+	}
+	pingRes := doJSON(t, h, http.MethodPost, "/api/mcp", loginPayload.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "ping",
+	})
+	if pingRes.Code != http.StatusOK {
+		t.Fatalf("mcp ping with session token: %d %s", pingRes.Code, pingRes.Body.String())
+	}
+	callRes := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "server_info", "arguments": map[string]any{}},
+	})
+	if callRes.Code != http.StatusOK || !strings.Contains(callRes.Body.String(), "deadbeef") || !strings.Contains(callRes.Body.String(), "gpuvortex") {
+		t.Fatalf("mcp server_info: %d %s", callRes.Code, callRes.Body.String())
+	}
+
+	// Secret in argument is blocked; disabled profile tool returns scope_required.
+	secretRes := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "server_info", "arguments": map[string]any{"hfToken": "hf_1234567890abcdef"}},
+	})
+	if secretRes.Code != http.StatusOK || !strings.Contains(secretRes.Body.String(), mcp.ErrCodeSecretInArgument) {
+		t.Fatalf("expected secret_in_argument, got %d %s", secretRes.Code, secretRes.Body.String())
+	}
+	scopeRes := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "storage_probe", "arguments": map[string]any{}},
+	})
+	if scopeRes.Code != http.StatusOK || !strings.Contains(scopeRes.Body.String(), mcp.ErrCodeScopeRequired) {
+		t.Fatalf("expected scope_required, got %d %s", scopeRes.Code, scopeRes.Body.String())
+	}
+
+	// 9. Revoking API token invalidates it immediately on both REST and MCP endpoints.
+	delTok := doJSON(t, h, http.MethodDelete, "/api/v1/auth/tokens/"+created.ID, loginPayload.Token, nil)
+	if delTok.Code != http.StatusOK {
+		t.Fatalf("revoke api token: %d %s", delTok.Code, delTok.Body.String())
+	}
+	if res := doJSON(t, h, http.MethodGet, "/api/v1/clusters", created.Token, nil); res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token 401 on /api/v1/clusters, got %d", res.Code)
+	}
+	if res := doJSON(t, h, http.MethodPost, "/api/mcp", created.Token, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "ping"}); res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token 401 on /api/mcp, got %d", res.Code)
+	}
+}
+
+func TestCORSAllowlistEnforcement(t *testing.T) {
+	// Empty allowlist preserves existing wildcard dev behavior.
+	devCfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("cors-dev-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	devHandler := NewRouter(devCfg, auth.NewService(devCfg.AdminUsername, devCfg.AdminPassword, devCfg.SessionSecret), store.NewMemoryStore(), k8s.NewStubClient(), nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req.Header.Set("Origin", "https://dev.local")
+	rec := httptest.NewRecorder()
+	devHandler.ServeHTTP(rec, req)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected wildcard CORS when unconfigured, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Configured allowlist enforces exact Origin match and rejects disallowed preflight with 403.
+	prodCfg := devCfg
+	prodCfg.CORSOrigins = []string{"https://console.example.com", "https://ops.example.com"}
+	prodHandler := NewRouter(prodCfg, auth.NewService(prodCfg.AdminUsername, prodCfg.AdminPassword, prodCfg.SessionSecret), store.NewMemoryStore(), k8s.NewStubClient(), nil)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req.Header.Set("Origin", "https://console.example.com")
+	rec = httptest.NewRecorder()
+	prodHandler.ServeHTTP(rec, req)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://console.example.com" || rec.Header().Get("Vary") != "Origin" {
+		t.Fatalf("expected exact allowed origin and Vary: Origin, got acao=%q vary=%q", rec.Header().Get("Access-Control-Allow-Origin"), rec.Header().Get("Vary"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	rec = httptest.NewRecorder()
+	prodHandler.ServeHTTP(rec, req)
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("disallowed origin must not receive ACAO header, got %q", acao)
+	}
+
+	req = httptest.NewRequest(http.MethodOptions, "/api/mcp", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	rec = httptest.NewRecorder()
+	prodHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected 403 without ACAO on disallowed preflight, got %d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	req = httptest.NewRequest(http.MethodOptions, "/api/mcp", nil)
+	req.Header.Set("Origin", "https://ops.example.com")
+	rec = httptest.NewRecorder()
+	prodHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "https://ops.example.com" {
+		t.Fatalf("expected 204 with exact ACAO on allowed preflight, got %d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
