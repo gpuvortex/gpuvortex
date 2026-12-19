@@ -45,9 +45,12 @@ func NewRouter(
 	protected.HandleFunc("GET /api/v1/clusters/{id}/nodes", clusters.Nodes)
 	protected.HandleFunc("POST /api/v1/clusters/{id}/placement-probe", clusters.PlacementProbe)
 
+	protected.HandleFunc("POST /api/v1/capacity/estimate", deployments.EstimateCapacity)
+
 	protected.HandleFunc("GET /api/v1/deployments", deployments.List)
 	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)
 	protected.HandleFunc("POST /api/v1/deployments/preview", deployments.Preview)
+	protected.HandleFunc("POST /api/v1/deployments/plan", deployments.Plan)
 	protected.HandleFunc("GET /api/v1/deployments/{id}/status", deployments.Status)
 	protected.HandleFunc("DELETE /api/v1/deployments/{id}", deployments.Delete)
 

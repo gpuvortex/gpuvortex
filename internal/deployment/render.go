@@ -4,13 +4,17 @@
 package deployment
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
 var nonDNSChars = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -22,16 +26,227 @@ var runtimeImages = map[string]string{
 }
 
 type normalizedDeployment struct {
-	model            string
-	preset           string
-	engine           string
-	image            string
-	replicas         int
-	tp               int
-	runtimeClassName string
+	name               string
+	clusterID          string
+	model              string
+	preset             string
+	engine             string
+	image              string
+	quantization       string
+	replicas           int
+	tp                 int
+	roles              DeploymentRoles
+	autoscaling        *AutoscalingConfig
+	modelCacheVolumeID string
+	evaluationMode     bool
+	runtimeClassName   string
+}
+
+type modelCacheMount struct {
+	volumeID  string
+	claimName string
+	namespace string
+	kind      string
+	mountPath string
+}
+
+type canonicalPlanPayload struct {
+	Name               string             `json:"name"`
+	ClusterID          string             `json:"clusterId"`
+	Model              string             `json:"model"`
+	Preset             string             `json:"preset"`
+	Engine             string             `json:"engine"`
+	Quantization       string             `json:"quantization"`
+	Roles              DeploymentRoles    `json:"roles"`
+	Autoscaling        *AutoscalingConfig `json:"autoscaling,omitempty"`
+	ModelCacheVolumeID string             `json:"modelCacheVolumeId,omitempty"`
+	EvaluationMode     bool               `json:"evaluationMode,omitempty"`
+	RuntimeClassName   string             `json:"runtimeClassName,omitempty"`
+	Manifest           string             `json:"manifest"`
+}
+
+func validateEvaluationAutoscaling(req CreateDeploymentRequest) error {
+	if req.EvaluationMode && req.Autoscaling != nil && req.Autoscaling.Enabled {
+		return &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "autoscaling_disabled_for_evaluation",
+			Message: "autoscaling must be disabled when evaluationMode is enabled",
+		}
+	}
+	return nil
+}
+
+func normalizeQuantization(raw string) (string, float64, error) {
+	q := strings.ToLower(strings.TrimSpace(raw))
+	if q == "" {
+		q = "bf16"
+	}
+	switch q {
+	case "fp16", "bf16":
+		return q, 2.0, nil
+	case "fp8", "int8":
+		return q, 1.0, nil
+	case "int4":
+		return q, 0.5, nil
+	case "fp32":
+		return q, 4.0, nil
+	default:
+		return "", 0, fmt.Errorf("unsupported quantization %q (supported: fp16, bf16, fp8, int8, int4, fp32)", raw)
+	}
+}
+
+func roleGPUsPerReplica(r RoleConfig) int {
+	tp := r.TensorParallelSize
+	if tp < 1 {
+		tp = 1
+	}
+	pp := r.PipelineParallelSize
+	if pp < 1 {
+		pp = 1
+	}
+	dp := r.DataParallelSize
+	if dp < 1 {
+		dp = 1
+	}
+	return tp * pp * dp
+}
+
+func normalizeRoleConfig(roleName string, rc RoleConfig) (RoleConfig, error) {
+	if rc.Replicas <= 0 {
+		return RoleConfig{}, fmt.Errorf("%s replicas must be >= 1", roleName)
+	}
+	if rc.TensorParallelSize <= 0 {
+		return RoleConfig{}, fmt.Errorf("%s tensorParallelSize must be >= 1", roleName)
+	}
+	if rc.PipelineParallelSize < 0 {
+		return RoleConfig{}, fmt.Errorf("%s pipelineParallelSize must be >= 0", roleName)
+	}
+	if rc.DataParallelSize < 0 {
+		return RoleConfig{}, fmt.Errorf("%s dataParallelSize must be >= 0", roleName)
+	}
+	if rc.ExpertParallelSize < 0 {
+		return RoleConfig{}, fmt.Errorf("%s expertParallelSize must be >= 0", roleName)
+	}
+	if rc.MaxModelLen < 0 {
+		return RoleConfig{}, fmt.Errorf("%s maxModelLen must be >= 0", roleName)
+	}
+	if rc.GPUMemoryUtilization != 0 && (rc.GPUMemoryUtilization <= 0 || rc.GPUMemoryUtilization > 1) {
+		return RoleConfig{}, fmt.Errorf("%s gpuMemoryUtilization must be in (0, 1]", roleName)
+	}
+	pp := rc.PipelineParallelSize
+	if pp == 0 {
+		pp = 1
+	}
+	dp := rc.DataParallelSize
+	if dp == 0 {
+		dp = 1
+	}
+	var args []string
+	for _, a := range rc.EngineArgs {
+		trimmed := strings.TrimSpace(a)
+		if trimmed != "" {
+			args = append(args, trimmed)
+		}
+	}
+	return RoleConfig{
+		Replicas:             rc.Replicas,
+		TensorParallelSize:   rc.TensorParallelSize,
+		PipelineParallelSize: pp,
+		DataParallelSize:     dp,
+		ExpertParallelSize:   rc.ExpertParallelSize,
+		MaxModelLen:          rc.MaxModelLen,
+		GPUMemoryUtilization: rc.GPUMemoryUtilization,
+		EngineArgs:           args,
+	}, nil
+}
+
+func resolveRoles(preset string, flatReplicas, flatTP int, input *DeploymentRoles) (DeploymentRoles, error) {
+	if input == nil || (input.Worker == nil && input.Prefill == nil && input.Decode == nil) {
+		if preset == PresetDisaggregated {
+			return DeploymentRoles{
+				Prefill: &RoleConfig{Replicas: 1, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
+				Decode:  &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
+			}, nil
+		}
+		return DeploymentRoles{
+			Worker: &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
+		}, nil
+	}
+
+	if preset == PresetDisaggregated {
+		if input.Worker != nil {
+			return DeploymentRoles{}, fmt.Errorf("roles.worker is not valid for preset %q; use roles.prefill and roles.decode", preset)
+		}
+		prefill := RoleConfig{Replicas: 1, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1}
+		if input.Prefill != nil {
+			var err error
+			prefill, err = normalizeRoleConfig("roles.prefill", *input.Prefill)
+			if err != nil {
+				return DeploymentRoles{}, err
+			}
+		}
+		decode := RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1}
+		if input.Decode != nil {
+			var err error
+			decode, err = normalizeRoleConfig("roles.decode", *input.Decode)
+			if err != nil {
+				return DeploymentRoles{}, err
+			}
+		}
+		return DeploymentRoles{Prefill: &prefill, Decode: &decode}, nil
+	}
+
+	if input.Prefill != nil || input.Decode != nil {
+		return DeploymentRoles{}, fmt.Errorf("roles.prefill and roles.decode are only valid for preset %q; use roles.worker", PresetDisaggregated)
+	}
+	worker := RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1}
+	if input.Worker != nil {
+		var err error
+		worker, err = normalizeRoleConfig("roles.worker", *input.Worker)
+		if err != nil {
+			return DeploymentRoles{}, err
+		}
+	}
+	return DeploymentRoles{Worker: &worker}, nil
+}
+
+func normalizeAutoscaling(in *AutoscalingConfig) (*AutoscalingConfig, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := &AutoscalingConfig{
+		Enabled:      in.Enabled,
+		MinReplicas:  in.MinReplicas,
+		MaxReplicas:  in.MaxReplicas,
+		TargetMetric: strings.TrimSpace(in.TargetMetric),
+		TargetValue:  in.TargetValue,
+	}
+	if !out.Enabled {
+		return out, nil
+	}
+	if out.MinReplicas < 1 {
+		return nil, fmt.Errorf("autoscaling.minReplicas must be >= 1 when enabled")
+	}
+	if out.MaxReplicas < out.MinReplicas {
+		return nil, fmt.Errorf("autoscaling.maxReplicas must be >= minReplicas when enabled")
+	}
+	if out.TargetValue < 0 {
+		return nil, fmt.Errorf("autoscaling.targetValue must be >= 0")
+	}
+	if out.TargetMetric == "" {
+		out.TargetMetric = "kv_cache_usage"
+	}
+	if out.TargetValue == 0 {
+		out.TargetValue = 0.8
+	}
+	return out, nil
 }
 
 func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployment, error) {
+	if err := validateEvaluationAutoscaling(req); err != nil {
+		return normalizedDeployment{}, err
+	}
+
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		return normalizedDeployment{}, fmt.Errorf("model is required")
@@ -54,13 +269,34 @@ func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployme
 		return normalizedDeployment{}, fmt.Errorf("unsupported engine %q", engine)
 	}
 
-	replicas := req.Replicas
-	if replicas <= 0 {
-		replicas = 1
+	quant, _, err := normalizeQuantization(req.Quantization)
+	if err != nil {
+		return normalizedDeployment{}, err
 	}
-	tp := req.TensorParallelSize
-	if tp <= 0 {
-		tp = 1
+
+	if req.Replicas < 0 {
+		return normalizedDeployment{}, fmt.Errorf("replicas must be >= 0")
+	}
+	if req.TensorParallelSize < 0 {
+		return normalizedDeployment{}, fmt.Errorf("tensorParallelSize must be >= 0")
+	}
+	flatReplicas := req.Replicas
+	if flatReplicas == 0 {
+		flatReplicas = 1
+	}
+	flatTP := req.TensorParallelSize
+	if flatTP == 0 {
+		flatTP = 1
+	}
+
+	roles, err := resolveRoles(preset, flatReplicas, flatTP, req.Roles)
+	if err != nil {
+		return normalizedDeployment{}, err
+	}
+
+	autoscaling, err := normalizeAutoscaling(req.Autoscaling)
+	if err != nil {
+		return normalizedDeployment{}, err
 	}
 
 	runtimeClass := strings.TrimSpace(req.RuntimeClassName)
@@ -68,15 +304,94 @@ func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployme
 		runtimeClass = ""
 	}
 
+	summaryReplicas := flatReplicas
+	summaryTP := flatTP
+	if preset == PresetDisaggregated && roles.Decode != nil {
+		summaryReplicas = roles.Decode.Replicas
+		summaryTP = roles.Decode.TensorParallelSize
+	} else if roles.Worker != nil {
+		summaryReplicas = roles.Worker.Replicas
+		summaryTP = roles.Worker.TensorParallelSize
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = model
+	}
+
 	return normalizedDeployment{
-		model:            model,
-		preset:           preset,
-		engine:           engine,
-		image:            image,
-		replicas:         replicas,
-		tp:               tp,
-		runtimeClassName: runtimeClass,
+		name:               name,
+		clusterID:          strings.TrimSpace(req.ClusterID),
+		model:              model,
+		preset:             preset,
+		engine:             engine,
+		image:              image,
+		quantization:       quant,
+		replicas:           summaryReplicas,
+		tp:                 summaryTP,
+		roles:              roles,
+		autoscaling:        autoscaling,
+		modelCacheVolumeID: strings.TrimSpace(req.ModelCacheVolumeID),
+		evaluationMode:     req.EvaluationMode,
+		runtimeClassName:   runtimeClass,
 	}, nil
+}
+
+func resolveModelCacheMount(volumeID string, vol *store.VolumeRecord) *modelCacheMount {
+	id := strings.TrimSpace(volumeID)
+	if id == "" {
+		return nil
+	}
+	m := &modelCacheMount{
+		volumeID:  id,
+		claimName: id,
+		namespace: "gpuvortex-storage",
+		kind:      "pvc",
+		mountPath: "/models",
+	}
+	if vol != nil {
+		if strings.TrimSpace(vol.Name) != "" {
+			m.claimName = strings.TrimSpace(vol.Name)
+		}
+		if strings.TrimSpace(vol.Namespace) != "" {
+			m.namespace = strings.TrimSpace(vol.Namespace)
+		}
+		if strings.TrimSpace(vol.Kind) != "" {
+			m.kind = strings.TrimSpace(vol.Kind)
+		}
+		if strings.TrimSpace(vol.Path) != "" {
+			m.mountPath = strings.TrimSpace(vol.Path)
+		}
+	}
+	return m
+}
+
+// ComputePlanDigest computes a canonical SHA-256 digest over the normalized request and rendered manifest.
+func ComputePlanDigest(req CreateDeploymentRequest, manifest string) (string, error) {
+	norm, err := normalizeDeploymentRequest(req)
+	if err != nil {
+		return "", err
+	}
+	payload := canonicalPlanPayload{
+		Name:               norm.name,
+		ClusterID:          norm.clusterID,
+		Model:              norm.model,
+		Preset:             norm.preset,
+		Engine:             norm.engine,
+		Quantization:       norm.quantization,
+		Roles:              norm.roles,
+		Autoscaling:        norm.autoscaling,
+		ModelCacheVolumeID: norm.modelCacheVolumeID,
+		EvaluationMode:     norm.evaluationMode,
+		RuntimeClassName:   norm.runtimeClassName,
+		Manifest:           manifest,
+	}
+	canonical, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical plan payload: %w", err)
+	}
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 // RenderDynamoGraph validates req and produces a nvidia.com/v1beta1 DynamoGraphDeployment.
@@ -97,35 +412,57 @@ func RenderDynamoGraph(req CreateDeploymentRequest, namespacePrefix string) (Ren
 
 	safeTaints := k8s.FilterSafeStaticTolerations(req.Tolerations)
 	tolerations := buildPodTolerations(safeTaints)
+	volMount := resolveModelCacheMount(norm.modelCacheVolumeID, req.ModelCacheVolume)
 
 	components := []map[string]any{
 		frontendComponent(norm.preset, tolerations),
 	}
 	if norm.preset == PresetDisaggregated {
 		components = append(components,
-			workerComponent("prefill", "prefill", norm.image, norm.model, 1, norm.tp, norm.runtimeClassName, tolerations),
-			workerComponent("decode", "decode", norm.image, norm.model, norm.replicas, norm.tp, norm.runtimeClassName, tolerations),
+			workerComponent("prefill", "prefill", norm.engine, norm.image, norm.model, *norm.roles.Prefill, norm.runtimeClassName, tolerations, volMount),
+			workerComponent("decode", "decode", norm.engine, norm.image, norm.model, *norm.roles.Decode, norm.runtimeClassName, tolerations, volMount),
 		)
 	} else {
-		components = append(components, workerComponent("worker", "worker", norm.image, norm.model, norm.replicas, norm.tp, norm.runtimeClassName, tolerations))
+		components = append(components, workerComponent("worker", "worker", norm.engine, norm.image, norm.model, *norm.roles.Worker, norm.runtimeClassName, tolerations, volMount))
+	}
+
+	labels := map[string]string{
+		"app.kubernetes.io/managed-by": "gpuvortex",
+		"gpuvortex.ai/preset":          norm.preset,
+		"gpuvortex.ai/engine":          norm.engine,
+	}
+	spec := map[string]any{
+		"backendFramework": norm.engine,
+		"components":       components,
+	}
+	if norm.autoscaling != nil && norm.autoscaling.Enabled {
+		labels["gpuvortex.ai/autoscaling"] = "enabled"
+		spec["autoscaling"] = map[string]any{
+			"enabled":      true,
+			"minReplicas":  norm.autoscaling.MinReplicas,
+			"maxReplicas":  norm.autoscaling.MaxReplicas,
+			"targetMetric": norm.autoscaling.TargetMetric,
+			"targetValue":  norm.autoscaling.TargetValue,
+		}
+	}
+
+	metadata := map[string]any{
+		"name":      "dynamo",
+		"namespace": namespace,
+		"labels":    labels,
+	}
+	if volMount != nil {
+		metadata["annotations"] = map[string]string{
+			"gpuvortex.ai/model-cache-volume":    volMount.volumeID,
+			"gpuvortex.ai/model-cache-namespace": volMount.namespace,
+		}
 	}
 
 	doc := map[string]any{
 		"apiVersion": "nvidia.com/v1beta1",
 		"kind":       "DynamoGraphDeployment",
-		"metadata": map[string]any{
-			"name":      "dynamo",
-			"namespace": namespace,
-			"labels": map[string]string{
-				"app.kubernetes.io/managed-by": "gpuvortex",
-				"gpuvortex.ai/preset":          norm.preset,
-				"gpuvortex.ai/engine":          norm.engine,
-			},
-		},
-		"spec": map[string]any{
-			"backendFramework": norm.engine,
-			"components":       components,
-		},
+		"metadata":   metadata,
+		"spec":       spec,
 	}
 
 	raw, err := json.MarshalIndent(doc, "", "  ")
@@ -197,35 +534,129 @@ func frontendComponent(preset string, tolerations []map[string]any) map[string]a
 	}
 }
 
-func workerComponent(name, compType, image, model string, replicas, tp int, runtimeClassName string, tolerations []map[string]any) map[string]any {
-	podSpec := map[string]any{
-		"containers": []map[string]any{
-			{
-				"name":  "main",
-				"image": image,
-				"args": []string{
-					"--model", model,
-					"--tensor-parallel-size", strconv.Itoa(tp),
-				},
-				"env": []map[string]any{
-					{
-						"name": "HF_TOKEN",
-						"valueFrom": map[string]any{
-							"secretKeyRef": map[string]any{
-								"name":     "gpuvortex-hf-token",
-								"key":      "HF_TOKEN",
-								"optional": true,
-							},
-						},
-					},
-				},
-				"resources": map[string]any{
-					"limits": map[string]string{
-						"nvidia.com/gpu": strconv.Itoa(tp),
-					},
+func buildRoleArgsAndEnv(engine, model string, role RoleConfig) ([]string, []map[string]any) {
+	args := []string{
+		"--model", model,
+		"--tensor-parallel-size", strconv.Itoa(role.TensorParallelSize),
+	}
+	env := []map[string]any{
+		{
+			"name": "HF_TOKEN",
+			"valueFrom": map[string]any{
+				"secretKeyRef": map[string]any{
+					"name":     "gpuvortex-hf-token",
+					"key":      "HF_TOKEN",
+					"optional": true,
 				},
 			},
 		},
+	}
+	if role.PipelineParallelSize > 1 {
+		args = append(args, "--pipeline-parallel-size", strconv.Itoa(role.PipelineParallelSize))
+	}
+	if role.DataParallelSize > 1 {
+		args = append(args, "--data-parallel-size", strconv.Itoa(role.DataParallelSize))
+	}
+	if role.ExpertParallelSize > 0 {
+		switch engine {
+		case EngineSGLang:
+			args = append(args, "--ep-size", strconv.Itoa(role.ExpertParallelSize))
+			if role.ExpertParallelSize == 1 {
+				args = append(args, "--enable-expert-parallel")
+			} else {
+				env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+			}
+		case EngineTRTLLM:
+			args = append(args, "--enable-expert-parallel")
+			if role.ExpertParallelSize > 1 {
+				args = append(args, "--moe_ep_size", strconv.Itoa(role.ExpertParallelSize))
+			}
+		default:
+			args = append(args, "--enable-expert-parallel")
+			if role.ExpertParallelSize > 1 {
+				env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+			}
+		}
+	}
+	if role.MaxModelLen > 0 {
+		switch engine {
+		case EngineSGLang:
+			args = append(args, "--context-length", strconv.Itoa(role.MaxModelLen))
+		case EngineTRTLLM:
+			args = append(args, "--max-seq-len", strconv.Itoa(role.MaxModelLen))
+		default:
+			args = append(args, "--max-model-len", strconv.Itoa(role.MaxModelLen))
+		}
+	}
+	if role.GPUMemoryUtilization > 0 {
+		utilStr := strconv.FormatFloat(role.GPUMemoryUtilization, 'f', -1, 64)
+		switch engine {
+		case EngineSGLang:
+			args = append(args, "--mem-fraction-static", utilStr)
+		case EngineTRTLLM:
+			args = append(args, "--kv-cache-free-gpu-memory-fraction", utilStr)
+		default:
+			args = append(args, "--gpu-memory-utilization", utilStr)
+		}
+	}
+	if len(role.EngineArgs) > 0 {
+		args = append(args, role.EngineArgs...)
+	}
+	return args, env
+}
+
+func workerComponent(name, compType, engine, image, model string, role RoleConfig, runtimeClassName string, tolerations []map[string]any, volMount *modelCacheMount) map[string]any {
+	gpusPerReplica := strconv.Itoa(roleGPUsPerReplica(role))
+	args, env := buildRoleArgsAndEnv(engine, model, role)
+	container := map[string]any{
+		"name":  "main",
+		"image": image,
+		"args":  args,
+		"env":   env,
+		"resources": map[string]any{
+			"requests": map[string]string{
+				"nvidia.com/gpu": gpusPerReplica,
+			},
+			"limits": map[string]string{
+				"nvidia.com/gpu": gpusPerReplica,
+			},
+		},
+	}
+
+	podSpec := map[string]any{
+		"containers": []map[string]any{container},
+	}
+	if volMount != nil {
+		env = append(env, map[string]any{"name": "HF_HOME", "value": volMount.mountPath})
+		container["env"] = env
+		container["volumeMounts"] = []map[string]any{
+			{
+				"name":      "model-cache",
+				"mountPath": volMount.mountPath,
+				"readOnly":  true,
+			},
+		}
+		if volMount.kind == "local-disk" && volMount.mountPath != "" {
+			podSpec["volumes"] = []map[string]any{
+				{
+					"name": "model-cache",
+					"hostPath": map[string]any{
+						"path": volMount.mountPath,
+						"type": "DirectoryOrCreate",
+					},
+				},
+			}
+		} else {
+			podSpec["volumes"] = []map[string]any{
+				{
+					"name": "model-cache",
+					"persistentVolumeClaim": map[string]any{
+						"claimName": volMount.claimName,
+						"readOnly":  true,
+					},
+				},
+			}
+		}
 	}
 	if runtimeClassName != "" {
 		podSpec["runtimeClassName"] = runtimeClassName
@@ -236,7 +667,7 @@ func workerComponent(name, compType, image, model string, replicas, tp int, runt
 	return map[string]any{
 		"name":     name,
 		"type":     compType,
-		"replicas": replicas,
+		"replicas": role.Replicas,
 		"podTemplate": map[string]any{
 			"spec": podSpec,
 		},

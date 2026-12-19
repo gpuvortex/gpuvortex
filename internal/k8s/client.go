@@ -83,12 +83,20 @@ type ClusterNodeSummary struct {
 	Warnings           []string    `json:"warnings"`
 }
 
+// RolePlacementDemand specifies per-role replica and per-replica GPU placement requirements.
+type RolePlacementDemand struct {
+	Role           string `json:"role"`
+	Replicas       int    `json:"replicas"`
+	GPUsPerReplica int    `json:"gpusPerReplica"`
+}
+
 // PlacementPreflightRequest describes the workload placement requirements to verify before deployment.
 type PlacementPreflightRequest struct {
-	Replicas           int    `json:"replicas"`
-	TensorParallelSize int    `json:"tensorParallelSize"`
-	RequireGPU         bool   `json:"requireGpu"`
-	RuntimeClassName   string `json:"runtimeClassName,omitempty"`
+	Replicas           int                   `json:"replicas"`
+	TensorParallelSize int                   `json:"tensorParallelSize"`
+	RequireGPU         bool                  `json:"requireGpu"`
+	RuntimeClassName   string                `json:"runtimeClassName,omitempty"`
+	RoleDemands        []RolePlacementDemand `json:"roleDemands,omitempty"`
 }
 
 // PlacementPreflightResult reports whether a workload can be placed on healthy schedulable nodes.
@@ -444,6 +452,75 @@ func evaluatePlacementPreflight(nodes []NodeInfo, summary ClusterNodeSummary, re
 				res.FitReason = fmt.Sprintf("no healthy nodes available (0/%d healthy): %s", len(nodes), strings.Join(reasons, "; "))
 			} else {
 				res.FitReason = fmt.Sprintf("no schedulable GPU nodes available (0/%d eligible): %s", len(nodes), strings.Join(reasons, "; "))
+			}
+			return res
+		}
+
+		if len(req.RoleDemands) > 0 {
+			podDemands := make([]int, 0)
+			roleSummary := make([]string, 0, len(req.RoleDemands))
+			requiredGPUs := 0
+			for _, d := range req.RoleDemands {
+				reps := d.Replicas
+				if reps <= 0 {
+					reps = 1
+				}
+				gpus := d.GPUsPerReplica
+				if gpus <= 0 {
+					gpus = 1
+				}
+				roleLabel := strings.TrimSpace(d.Role)
+				if roleLabel == "" {
+					roleLabel = "worker"
+				}
+				roleSummary = append(roleSummary, fmt.Sprintf("%s:%dx%dGPU", roleLabel, reps, gpus))
+				for i := 0; i < reps; i++ {
+					podDemands = append(podDemands, gpus)
+					requiredGPUs += gpus
+				}
+			}
+			sort.Slice(podDemands, func(i, j int) bool { return podDemands[i] > podDemands[j] })
+
+			remaining := make([]int, len(eligibleNodes))
+			totalAlloc := 0
+			maxPerNode := 0
+			for i, n := range eligibleNodes {
+				remaining[i] = n.AllocatableGPUs
+				totalAlloc += n.AllocatableGPUs
+				if n.AllocatableGPUs > maxPerNode {
+					maxPerNode = n.AllocatableGPUs
+				}
+			}
+
+			// Best-Fit Decreasing across eligible nodes to pack heterogeneous P/D pod demands.
+			placedPods := 0
+			for _, demand := range podDemands {
+				bestIdx := -1
+				bestRem := 0
+				for i, rem := range remaining {
+					if rem >= demand && (bestIdx == -1 || rem < bestRem) {
+						bestIdx = i
+						bestRem = rem
+					}
+				}
+				if bestIdx != -1 {
+					remaining[bestIdx] -= demand
+					placedPods++
+				}
+			}
+
+			aggFits := totalAlloc >= requiredGPUs
+			fits := placedPods == len(podDemands)
+			res.AggregateCapacityFits = boolPtr(aggFits)
+			res.FitsNow = boolPtr(fits)
+			summaryText := strings.Join(roleSummary, ", ")
+			switch {
+			case fits:
+				res.FitReason = fmt.Sprintf("placement verified: %d pod(s) (%s, %d GPUs) fit across %d schedulable GPU node(s) (%d allocatable GPUs)", len(podDemands), summaryText, requiredGPUs, len(eligibleNodes), totalAlloc)
+			case aggFits:
+				res.FitReason = fmt.Sprintf("aggregate GPU capacity (%d) is sufficient for %d pod(s) (%s, %d GPUs), but per-node fragmentation limits placement to %d/%d pod(s) (max %d allocatable GPUs/node)", totalAlloc, len(podDemands), summaryText, requiredGPUs, placedPods, len(podDemands), maxPerNode)
+			default:
+				res.FitReason = fmt.Sprintf("insufficient allocatable GPU capacity: need %d GPUs for %d pod(s) (%s), but only %d allocatable GPUs available across %d schedulable GPU node(s)", requiredGPUs, len(podDemands), summaryText, totalAlloc, len(eligibleNodes))
 			}
 			return res
 		}

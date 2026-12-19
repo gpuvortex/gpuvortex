@@ -1,9 +1,28 @@
 // Copyright 2026 GPUVortex Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Rocket, Trash2 } from 'lucide-react';
-import { api, type ClusterRecord, type DeploymentRecord } from '../../api/client';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertCircle,
+  ClipboardCheck,
+  Database,
+  Minus,
+  Rocket,
+  Scale,
+  Trash2,
+  TriangleAlert,
+} from 'lucide-react';
+import {
+  api,
+  type AutoscalingConfig,
+  type CapacityEstimateResponse,
+  type ClusterRecord,
+  type DeploymentPlanResponse,
+  type DeploymentRecord,
+  type DeploymentRoles,
+  type RoleConfig,
+  type VolumeRecord,
+} from '../../api/client';
 import {
   Badge,
   Button,
@@ -16,24 +35,220 @@ import {
   TextInput,
 } from '../../ui';
 
+const DEFAULT_ROLE: RoleConfig = {
+  replicas: 1,
+  tensorParallelSize: 1,
+  pipelineParallelSize: 1,
+  dataParallelSize: 1,
+  expertParallelSize: 0,
+  maxModelLen: 8192,
+  gpuMemoryUtilization: 0.9,
+};
+
+function sanitizeRoleInput(role: RoleConfig): RoleConfig {
+  return {
+    replicas: Math.max(1, Math.floor(role.replicas || 1)),
+    tensorParallelSize: Math.max(1, Math.floor(role.tensorParallelSize || 1)),
+    pipelineParallelSize: Math.max(1, Math.floor(role.pipelineParallelSize || 1)),
+    dataParallelSize: Math.max(1, Math.floor(role.dataParallelSize || 1)),
+    expertParallelSize: Math.max(0, Math.floor(role.expertParallelSize || 0)),
+    maxModelLen: Math.max(0, Math.floor(role.maxModelLen || 0)),
+    gpuMemoryUtilization:
+      role.gpuMemoryUtilization && role.gpuMemoryUtilization > 0 ? role.gpuMemoryUtilization : 0.9,
+  };
+}
+
+function formatRoleSummary(dep: DeploymentRecord): string {
+  if (dep.preset === 'dynamo-disagg' && dep.roles?.prefill && dep.roles?.decode) {
+    const p = dep.roles.prefill;
+    const d = dep.roles.decode;
+    return `Prefill: ${p.replicas}xTP${p.tensorParallelSize} · Decode: ${d.replicas}xTP${d.tensorParallelSize}`;
+  }
+  return `replicas=${dep.replicas}, TP=${dep.tensorParallelSize}`;
+}
+
+function RoleConfigFields({
+  prefix,
+  title,
+  role,
+  onChange,
+}: {
+  prefix: 'prefill' | 'decode';
+  title: string;
+  role: RoleConfig;
+  onChange: (next: RoleConfig) => void;
+}) {
+  return (
+    <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-theme-text">{title}</span>
+        <span className="text-xs font-mono tabular-nums text-theme-muted">
+          {Math.max(1, role.replicas) *
+            Math.max(1, role.tensorParallelSize) *
+            Math.max(1, role.pipelineParallelSize || 1) *
+            Math.max(1, role.dataParallelSize || 1)}{' '}
+          GPUs total
+        </span>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-replicas`}>Replicas</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-replicas`}
+            type="number"
+            min={1}
+            value={role.replicas}
+            onChange={(e) => onChange({ ...role, replicas: Number(e.target.value) })}
+          />
+        </div>
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-tp`}>TP</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-tp`}
+            type="number"
+            min={1}
+            value={role.tensorParallelSize}
+            onChange={(e) => onChange({ ...role, tensorParallelSize: Number(e.target.value) })}
+          />
+        </div>
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-pp`}>PP</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-pp`}
+            type="number"
+            min={1}
+            value={role.pipelineParallelSize ?? 1}
+            onChange={(e) => onChange({ ...role, pipelineParallelSize: Number(e.target.value) })}
+          />
+        </div>
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-dp`}>DP</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-dp`}
+            type="number"
+            min={1}
+            value={role.dataParallelSize ?? 1}
+            onChange={(e) => onChange({ ...role, dataParallelSize: Number(e.target.value) })}
+          />
+        </div>
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-ep`}>EP</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-ep`}
+            type="number"
+            min={0}
+            value={role.expertParallelSize ?? 0}
+            onChange={(e) => onChange({ ...role, expertParallelSize: Number(e.target.value) })}
+          />
+        </div>
+        <div>
+          <FieldLabel htmlFor={`dep-${prefix}-max-len`}>Max Model Len</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-max-len`}
+            type="number"
+            min={256}
+            step={256}
+            value={role.maxModelLen ?? 8192}
+            onChange={(e) => onChange({ ...role, maxModelLen: Number(e.target.value) })}
+          />
+        </div>
+        <div className="col-span-2">
+          <FieldLabel htmlFor={`dep-${prefix}-gpu-util`}>GPU Memory Util</FieldLabel>
+          <TextInput
+            id={`dep-${prefix}-gpu-util`}
+            type="number"
+            min={0.1}
+            max={1}
+            step={0.05}
+            value={role.gpuMemoryUtilization ?? 0.9}
+            onChange={(e) => onChange({ ...role, gpuMemoryUtilization: Number(e.target.value) })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function DeploymentsView() {
   const [clusters, setClusters] = useState<ClusterRecord[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
+  const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
   const [clusterId, setClusterId] = useState('');
   const [name, setName] = useState('qwen3-8b');
   const [model, setModel] = useState('Qwen/Qwen3-8B');
   const [preset, setPreset] = useState<'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg'>('dynamo-agg');
   const [engine, setEngine] = useState<'vllm' | 'sglang' | 'trtllm'>('vllm');
+  const [quantization, setQuantization] = useState<'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4'>('bf16');
   const [replicas, setReplicas] = useState(1);
   const [tp, setTp] = useState(1);
+  const [prefillRole, setPrefillRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
+  const [decodeRole, setDecodeRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
+  const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
+  const [autoscalingEnabled, setAutoscalingEnabled] = useState(false);
+  const [autoscaleMin, setAutoscaleMin] = useState(1);
+  const [autoscaleMax, setAutoscaleMax] = useState(4);
+  const [capacity, setCapacity] = useState<CapacityEstimateResponse | null>(null);
+  const [capacityError, setCapacityError] = useState('');
+  const [estimating, setEstimating] = useState(false);
+  const [plan, setPlan] = useState<DeploymentPlanResponse | null>(null);
+  const [planFormKey, setPlanFormKey] = useState('');
+  const [planning, setPlanning] = useState(false);
   const [preview, setPreview] = useState('');
   const [error, setError] = useState('');
   const [deploying, setDeploying] = useState(false);
+  const estimateSeqRef = useRef(0);
+
+  const clusterVolumes = useMemo(
+    () => volumes.filter((v) => v.clusterId === clusterId),
+    [volumes, clusterId],
+  );
+
+  const resolvedRoles = useMemo<DeploymentRoles | undefined>(() => {
+    if (preset !== 'dynamo-disagg') return undefined;
+    return {
+      prefill: sanitizeRoleInput(prefillRole),
+      decode: sanitizeRoleInput(decodeRole),
+    };
+  }, [preset, prefillRole, decodeRole]);
+
+  const resolvedAutoscaling = useMemo<AutoscalingConfig | undefined>(() => {
+    if (!autoscalingEnabled) return { enabled: false };
+    return {
+      enabled: true,
+      minReplicas: Math.max(1, Math.floor(autoscaleMin || 1)),
+      maxReplicas: Math.max(1, Math.floor(autoscaleMax || 1)),
+    };
+  }, [autoscalingEnabled, autoscaleMin, autoscaleMax]);
+
+  const formKey = useMemo(
+    () =>
+      JSON.stringify({
+        clusterId,
+        name,
+        model,
+        preset,
+        engine,
+        quantization,
+        replicas,
+        tp,
+        roles: resolvedRoles,
+        modelCacheVolumeId,
+        autoscaling: resolvedAutoscaling,
+      }),
+    [clusterId, name, model, preset, engine, quantization, replicas, tp, resolvedRoles, modelCacheVolumeId, resolvedAutoscaling],
+  );
+
+  const activePlan = plan && planFormKey === formKey ? plan : null;
 
   const refresh = useCallback(async () => {
-    const [clsRes, depRes] = await Promise.all([api.listClusters(), api.listDeployments()]);
+    const [clsRes, depRes, volRes] = await Promise.all([
+      api.listClusters(),
+      api.listDeployments(),
+      api.listVolumes(),
+    ]);
     setClusters(clsRes.items);
     setDeployments(depRes.items);
+    setVolumes(volRes.items);
     if (!clusterId && clsRes.items.length > 0) setClusterId(clsRes.items[0].id);
   }, [clusterId]);
 
@@ -41,38 +256,118 @@ export function DeploymentsView() {
     refresh().catch((err: unknown) => setError(err instanceof Error ? err.message : 'Load failed'));
   }, [refresh]);
 
+  useEffect(() => {
+    if (modelCacheVolumeId && !clusterVolumes.some((v) => v.id === modelCacheVolumeId)) {
+      setModelCacheVolumeId('');
+    }
+  }, [clusterVolumes, modelCacheVolumeId]);
+
+  useEffect(() => {
+    if (plan && planFormKey !== formKey) {
+      setPlan(null);
+      setPlanFormKey('');
+    }
+  }, [plan, planFormKey, formKey]);
+
+  useEffect(() => {
+    const trimmedModel = model.trim();
+    if (!trimmedModel) {
+      setCapacity(null);
+      setCapacityError('');
+      return;
+    }
+    const seq = ++estimateSeqRef.current;
+    const timer = window.setTimeout(() => {
+      setEstimating(true);
+      setCapacityError('');
+      api
+        .estimateCapacity({
+          clusterId: clusterId || undefined,
+          model: trimmedModel,
+          preset,
+          engine,
+          quantization,
+          replicas: Math.max(1, Math.floor(replicas || 1)),
+          tensorParallelSize: Math.max(1, Math.floor(tp || 1)),
+          roles: resolvedRoles,
+        })
+        .then((res) => {
+          if (seq !== estimateSeqRef.current) return;
+          setCapacity(res);
+        })
+        .catch((err: unknown) => {
+          if (seq !== estimateSeqRef.current) return;
+          setCapacity(null);
+          setCapacityError(err instanceof Error ? err.message : 'Capacity estimate failed');
+        })
+        .finally(() => {
+          if (seq === estimateSeqRef.current) setEstimating(false);
+        });
+    }, 180);
+
+    return () => window.clearTimeout(timer);
+  }, [clusterId, model, preset, engine, quantization, replicas, tp, resolvedRoles]);
+
+  function buildPayload() {
+    return {
+      name,
+      clusterId: clusterId || undefined,
+      model,
+      preset,
+      engine,
+      quantization,
+      replicas: preset === 'dynamo-disagg' ? sanitizeRoleInput(decodeRole).replicas : replicas,
+      tensorParallelSize: preset === 'dynamo-disagg' ? sanitizeRoleInput(decodeRole).tensorParallelSize : tp,
+      roles: resolvedRoles,
+      autoscaling: resolvedAutoscaling,
+      modelCacheVolumeId: modelCacheVolumeId || undefined,
+    };
+  }
+
   async function handlePreview() {
     setError('');
     try {
-      const res = await api.previewDeployment({
-        name,
-        clusterId: clusterId || undefined,
-        model,
-        preset,
-        engine,
-        replicas,
-        tensorParallelSize: tp,
-      });
+      const res = await api.previewDeployment(buildPayload());
       setPreview(res.manifest);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Preview failed');
     }
   }
 
+  async function handleGeneratePlan() {
+    if (!clusterId) return;
+    setError('');
+    setPlanning(true);
+    try {
+      const res = await api.createDeploymentPlan({
+        ...buildPayload(),
+        clusterId,
+      });
+      setPlan(res);
+      setPlanFormKey(formKey);
+      setCapacity(res.capacity);
+      setPreview(res.manifest);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Plan generation failed');
+    } finally {
+      setPlanning(false);
+    }
+  }
+
   async function handleCreate(event: FormEvent) {
     event.preventDefault();
+    if (capacity !== null && !capacity.valid) return;
     setError('');
     setDeploying(true);
     try {
       await api.createDeployment({
-        name,
+        ...buildPayload(),
         clusterId,
-        model,
-        preset,
-        engine,
-        replicas,
-        tensorParallelSize: tp,
+        planId: activePlan?.planId,
+        expectedDigest: activePlan?.planDigest,
       });
+      setPlan(null);
+      setPlanFormKey('');
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Deploy failed');
@@ -85,6 +380,9 @@ export function DeploymentsView() {
     await api.deleteDeployment(id);
     await refresh();
   }
+
+  const capacityBlocked = capacity !== null && !capacity.valid;
+  const capacityIssues = capacity ? capacity.roles.flatMap((r) => r.issues) : [];
 
   return (
     <div className="space-y-6">
@@ -159,35 +457,270 @@ export function DeploymentsView() {
               </SelectInput>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <FieldLabel htmlFor="dep-replicas">Replicas</FieldLabel>
-                <TextInput
-                  id="dep-replicas"
-                  type="number"
-                  min={1}
-                  value={replicas}
-                  onChange={(e) => setReplicas(Number(e.target.value))}
-                />
+            <div>
+              <FieldLabel htmlFor="dep-quantization">Quantization</FieldLabel>
+              <SelectInput
+                id="dep-quantization"
+                value={quantization}
+                onChange={(e) => setQuantization(e.target.value as typeof quantization)}
+              >
+                <option value="bf16">bf16 (2 B/param)</option>
+                <option value="fp16">fp16 (2 B/param)</option>
+                <option value="fp8">fp8 (1 B/param)</option>
+                <option value="int8">int8 (1 B/param)</option>
+                <option value="int4">int4 (0.5 B/param)</option>
+              </SelectInput>
+            </div>
+
+            {preset !== 'dynamo-disagg' && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <FieldLabel htmlFor="dep-replicas">Replicas</FieldLabel>
+                  <TextInput
+                    id="dep-replicas"
+                    type="number"
+                    min={1}
+                    value={replicas}
+                    onChange={(e) => setReplicas(Number(e.target.value))}
+                  />
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-tp">Tensor Parallel</FieldLabel>
+                  <TextInput
+                    id="dep-tp"
+                    type="number"
+                    min={1}
+                    value={tp}
+                    onChange={(e) => setTp(Number(e.target.value))}
+                  />
+                </div>
               </div>
-              <div>
-                <FieldLabel htmlFor="dep-tp">Tensor Parallel</FieldLabel>
-                <TextInput
-                  id="dep-tp"
-                  type="number"
-                  min={1}
-                  value={tp}
-                  onChange={(e) => setTp(Number(e.target.value))}
+            )}
+
+            <div>
+              <FieldLabel htmlFor="dep-volume">Cached Model Volume</FieldLabel>
+              <SelectInput
+                id="dep-volume"
+                value={modelCacheVolumeId}
+                onChange={(e) => setModelCacheVolumeId(e.target.value)}
+                disabled={!clusterId}
+              >
+                <option value="">None (pull from HuggingFace)</option>
+                {clusterVolumes.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name} ({v.capacity} · {v.kind})
+                  </option>
+                ))}
+              </SelectInput>
+            </div>
+
+            <div className="rounded-lg border border-theme-border bg-theme-bg px-3 py-2.5 flex flex-col justify-center gap-2">
+              <label
+                htmlFor="dep-autoscaling-enabled"
+                className="flex items-center gap-2 text-xs font-semibold text-theme-text cursor-pointer"
+              >
+                <input
+                  id="dep-autoscaling-enabled"
+                  type="checkbox"
+                  checked={autoscalingEnabled}
+                  onChange={(e) => setAutoscalingEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-control-line accent-[var(--brand-accent)]"
                 />
-              </div>
+                <span>Enable automatic scaling</span>
+              </label>
+              {!autoscalingEnabled ? (
+                <div>
+                  <Badge tone="neutral" size="xs">
+                    <Minus className="h-3 w-3" aria-hidden="true" />
+                    <span>Autoscaling: Off</span>
+                  </Badge>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <FieldLabel htmlFor="dep-autoscale-min">Min Replicas</FieldLabel>
+                    <TextInput
+                      id="dep-autoscale-min"
+                      type="number"
+                      min={1}
+                      value={autoscaleMin}
+                      onChange={(e) => setAutoscaleMin(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="dep-autoscale-max">Max Replicas</FieldLabel>
+                    <TextInput
+                      id="dep-autoscale-max"
+                      type="number"
+                      min={1}
+                      value={autoscaleMax}
+                      onChange={(e) => setAutoscaleMax(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
+
+          {preset === 'dynamo-disagg' && (
+            <div className="grid gap-4 lg:grid-cols-2">
+              <RoleConfigFields
+                prefix="prefill"
+                title="Prefill Role"
+                role={prefillRole}
+                onChange={setPrefillRole}
+              />
+              <RoleConfigFields
+                prefix="decode"
+                title="Decode Role"
+                role={decodeRole}
+                onChange={setDecodeRole}
+              />
+            </div>
+          )}
+
+          {(capacity || estimating || capacityError) && (
+            <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-theme-text">Capacity &amp; VRAM Estimate</span>
+                  {capacity ? (
+                    <StatusBadge
+                      status={capacity.valid ? 'ready' : 'failed'}
+                      label={capacity.valid ? 'Capacity Valid' : 'Capacity Exceeded'}
+                    />
+                  ) : estimating ? (
+                    <StatusBadge status="pending" label="Estimating" />
+                  ) : null}
+                </div>
+                {capacity && (
+                  <div className="text-xs font-mono tabular-nums text-theme-muted">
+                    {capacity.totalGpusRequired} GPUs total · ~{capacity.inferredParamsBillions}B params ·{' '}
+                    {capacity.gpuMemoryGiB} GiB/GPU · {capacity.quantization}
+                  </div>
+                )}
+              </div>
+
+              {capacityError && <FormError message={capacityError} />}
+
+              {capacity && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {capacity.roles.map((r) => (
+                    <div
+                      key={r.role}
+                      className="rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold uppercase text-theme-text">{r.role}</span>
+                        <span className="font-mono tabular-nums text-theme-muted">
+                          {r.totalGpus} GPU{r.totalGpus === 1 ? '' : 's'} ({r.gpusPerReplica}/replica)
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 font-mono tabular-nums text-theme-muted">
+                        <span>Weights: {r.modelWeightGiB.toFixed(1)} GiB</span>
+                        <span>VRAM/GPU: {r.vramPerGpuGiB.toFixed(1)} GiB</span>
+                        <span>KV Cache: {r.kvCacheGiB.toFixed(1)} GiB</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {capacityBlocked && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-danger/30 bg-danger-bg px-3 py-2 text-xs text-danger space-y-1"
+                >
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Insufficient VRAM for selected topology</span>
+                  </div>
+                  {capacityIssues.map((issue) => (
+                    <div key={issue}>{issue}</div>
+                  ))}
+                  {capacity && capacity.recommendations.length > 0 && (
+                    <div className="pt-1 text-theme-text">
+                      Recommendations: {capacity.recommendations.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activePlan && (
+            <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ClipboardCheck className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <span className="text-xs font-semibold text-theme-text">Frozen Deployment Plan</span>
+                  <span className="text-xs font-mono text-accent">{activePlan.planId}</span>
+                  <span
+                    className="text-xs font-mono text-theme-muted"
+                    title={activePlan.planDigest}
+                  >
+                    {activePlan.planDigest.slice(0, 20)}...
+                  </span>
+                </div>
+                {activePlan.preflight && (
+                  <StatusBadge
+                    status={
+                      activePlan.preflight.fitsNow === null
+                        ? 'unverified'
+                        : activePlan.preflight.fitsNow
+                          ? 'ready'
+                          : 'failed'
+                    }
+                    label={
+                      activePlan.preflight.fitsNow === null
+                        ? 'Unverified'
+                        : activePlan.preflight.fitsNow
+                          ? 'Fits Now'
+                          : 'Blocked'
+                    }
+                  />
+                )}
+              </div>
+              {activePlan.preflight && (
+                <div className="text-xs text-theme-muted">{activePlan.preflight.fitReason}</div>
+              )}
+              <div className="text-xs font-mono tabular-nums text-theme-muted">
+                Expires: {new Date(activePlan.expiresAt).toLocaleString()}
+              </div>
+              {activePlan.warnings && activePlan.warnings.length > 0 && (
+                <div className="rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning space-y-1">
+                  {activePlan.warnings.map((w) => (
+                    <div key={w} className="flex items-start gap-1.5">
+                      <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <FormError message={error} />
 
           <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit" variant="primary" size="md" disabled={!clusterId} isLoading={deploying}>
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              disabled={!clusterId || capacityBlocked}
+              isLoading={deploying}
+            >
               Deploy Dynamo Graph
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              onClick={handleGeneratePlan}
+              disabled={!clusterId}
+              isLoading={planning}
+            >
+              Generate Deployment Plan
             </Button>
             <Button type="button" variant="secondary" size="md" onClick={handlePreview}>
               Preview Manifest
@@ -234,9 +767,27 @@ export function DeploymentsView() {
                     <Badge tone="neutral" size="xs">
                       {dep.engine}
                     </Badge>
-                    <span className="tabular-nums">
-                      replicas={dep.replicas}, TP={dep.tensorParallelSize}
-                    </span>
+                    <span className="tabular-nums">{formatRoleSummary(dep)}</span>
+                    {dep.autoscaling?.enabled && (
+                      <Badge tone="info" size="xs">
+                        <Scale className="h-3 w-3" aria-hidden="true" />
+                        <span className="tabular-nums">
+                          Autoscaling {dep.autoscaling.minReplicas}-{dep.autoscaling.maxReplicas}
+                        </span>
+                      </Badge>
+                    )}
+                    {dep.planId && (
+                      <Badge tone="neutral" size="xs" className="font-mono">
+                        <ClipboardCheck className="h-3 w-3" aria-hidden="true" />
+                        <span>Plan: {dep.planId}</span>
+                      </Badge>
+                    )}
+                    {dep.modelCacheVolumeId && (
+                      <Badge tone="neutral" size="xs" className="font-mono">
+                        <Database className="h-3 w-3" aria-hidden="true" />
+                        <span>Cache: {dep.modelCacheVolumeId}</span>
+                      </Badge>
+                    )}
                   </div>
                   <div className="text-xs font-mono text-accent truncate">{dep.endpointUrl}</div>
                 </div>

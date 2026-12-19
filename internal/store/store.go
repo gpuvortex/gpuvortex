@@ -27,21 +27,66 @@ type ClusterRecord struct {
 	CreatedAt      time.Time              `json:"createdAt"`
 }
 
+// RoleConfig configures parallelism, replicas, and runtime tuning for a single Dynamo role.
+type RoleConfig struct {
+	Replicas             int      `json:"replicas"`
+	TensorParallelSize   int      `json:"tensorParallelSize"`
+	PipelineParallelSize int      `json:"pipelineParallelSize,omitempty"`
+	DataParallelSize     int      `json:"dataParallelSize,omitempty"`
+	ExpertParallelSize   int      `json:"expertParallelSize,omitempty"`
+	MaxModelLen          int      `json:"maxModelLen,omitempty"`
+	GPUMemoryUtilization float64  `json:"gpuMemoryUtilization,omitempty"`
+	EngineArgs           []string `json:"engineArgs,omitempty"`
+}
+
+// DeploymentRoles holds per-role Dynamo topology configurations.
+type DeploymentRoles struct {
+	Worker  *RoleConfig `json:"worker,omitempty"`
+	Prefill *RoleConfig `json:"prefill,omitempty"`
+	Decode  *RoleConfig `json:"decode,omitempty"`
+}
+
+// AutoscalingConfig defines optional replica autoscaling settings for a deployment.
+type AutoscalingConfig struct {
+	Enabled      bool    `json:"enabled"`
+	MinReplicas  int     `json:"minReplicas,omitempty"`
+	MaxReplicas  int     `json:"maxReplicas,omitempty"`
+	TargetMetric string  `json:"targetMetric,omitempty"`
+	TargetValue  float64 `json:"targetValue,omitempty"`
+}
+
+// DeploymentPlan persists a frozen, digest-pinned deployment plan before execution.
+type DeploymentPlan struct {
+	ID            string    `json:"id"`
+	ClusterID     string    `json:"clusterId"`
+	Digest        string    `json:"digest"`
+	RequestJSON   string    `json:"requestJson"`
+	Manifest      string    `json:"manifest"`
+	PreflightJSON string    `json:"preflightJson"`
+	CapacityJSON  string    `json:"capacityJson"`
+	CreatedAt     time.Time `json:"createdAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+}
+
 // DeploymentRecord persists a rendered and applied DynamoGraphDeployment.
 type DeploymentRecord struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	ClusterID   string    `json:"clusterId"`
-	Namespace   string    `json:"namespace"`
-	Model       string    `json:"model"`
-	Preset      string    `json:"preset"`
-	Engine      string    `json:"engine"`
-	Replicas    int       `json:"replicas"`
-	TensorPar   int       `json:"tensorParallelSize"`
-	Status      string    `json:"status"`
-	EndpointURL string    `json:"endpointUrl"`
-	Manifest    string    `json:"manifest"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	ClusterID          string             `json:"clusterId"`
+	Namespace          string             `json:"namespace"`
+	Model              string             `json:"model"`
+	Preset             string             `json:"preset"`
+	Engine             string             `json:"engine"`
+	Replicas           int                `json:"replicas"`
+	TensorPar          int                `json:"tensorParallelSize"`
+	Roles              *DeploymentRoles   `json:"roles,omitempty"`
+	Autoscaling        *AutoscalingConfig `json:"autoscaling,omitempty"`
+	PlanID             string             `json:"planId,omitempty"`
+	ModelCacheVolumeID string             `json:"modelCacheVolumeId,omitempty"`
+	Status             string             `json:"status"`
+	EndpointURL        string             `json:"endpointUrl"`
+	Manifest           string             `json:"manifest"`
+	CreatedAt          time.Time          `json:"createdAt"`
 }
 
 // VolumeRecord persists a registered cluster storage volume.
@@ -79,6 +124,9 @@ type Store interface {
 	SaveDeployment(ctx context.Context, d DeploymentRecord) error
 	DeleteDeployment(ctx context.Context, id string) (bool, error)
 
+	CreateDeploymentPlan(ctx context.Context, p DeploymentPlan) error
+	GetDeploymentPlan(ctx context.Context, id string) (DeploymentPlan, bool, error)
+
 	ListVolumes(ctx context.Context) ([]VolumeRecord, error)
 	GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error)
 	SaveVolume(ctx context.Context, v VolumeRecord) error
@@ -96,6 +144,7 @@ type MemoryStore struct {
 	mu          sync.RWMutex
 	clusters    map[string]ClusterRecord
 	deployments map[string]DeploymentRecord
+	plans       map[string]DeploymentPlan
 	volumes     map[string]VolumeRecord
 	models      map[string]ModelCacheRecord
 }
@@ -105,6 +154,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		clusters:    make(map[string]ClusterRecord),
 		deployments: make(map[string]DeploymentRecord),
+		plans:       make(map[string]DeploymentPlan),
 		volumes:     make(map[string]VolumeRecord),
 		models:      make(map[string]ModelCacheRecord),
 	}
@@ -152,7 +202,7 @@ func (s *MemoryStore) ListDeployments(_ context.Context) ([]DeploymentRecord, er
 	defer s.mu.RUnlock()
 	out := make([]DeploymentRecord, 0, len(s.deployments))
 	for _, d := range s.deployments {
-		out = append(out, d)
+		out = append(out, cloneDeployment(d))
 	}
 	return out, nil
 }
@@ -161,13 +211,16 @@ func (s *MemoryStore) GetDeployment(_ context.Context, id string) (DeploymentRec
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.deployments[id]
-	return d, ok, nil
+	if !ok {
+		return DeploymentRecord{}, false, nil
+	}
+	return cloneDeployment(d), true, nil
 }
 
 func (s *MemoryStore) SaveDeployment(_ context.Context, d DeploymentRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.deployments[d.ID] = d
+	s.deployments[d.ID] = cloneDeployment(d)
 	return nil
 }
 
@@ -179,6 +232,20 @@ func (s *MemoryStore) DeleteDeployment(_ context.Context, id string) (bool, erro
 		delete(s.deployments, id)
 	}
 	return ok, nil
+}
+
+func (s *MemoryStore) CreateDeploymentPlan(_ context.Context, p DeploymentPlan) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.plans[p.ID] = p
+	return nil
+}
+
+func (s *MemoryStore) GetDeploymentPlan(_ context.Context, id string) (DeploymentPlan, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.plans[id]
+	return p, ok, nil
 }
 
 func (s *MemoryStore) ListVolumes(_ context.Context) ([]VolumeRecord, error) {
@@ -291,4 +358,32 @@ func cloneNodeSummary(s k8s.ClusterNodeSummary) k8s.ClusterNodeSummary {
 		s.Warnings = []string{}
 	}
 	return s
+}
+
+func cloneDeployment(d DeploymentRecord) DeploymentRecord {
+	if d.Roles != nil {
+		d.Roles = &DeploymentRoles{
+			Worker:  cloneRoleConfig(d.Roles.Worker),
+			Prefill: cloneRoleConfig(d.Roles.Prefill),
+			Decode:  cloneRoleConfig(d.Roles.Decode),
+		}
+	}
+	if d.Autoscaling != nil {
+		as := *d.Autoscaling
+		d.Autoscaling = &as
+	}
+	return d
+}
+
+func cloneRoleConfig(src *RoleConfig) *RoleConfig {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.EngineArgs != nil {
+		args := make([]string, len(src.EngineArgs))
+		copy(args, src.EngineArgs)
+		cp.EngineArgs = args
+	}
+	return &cp
 }

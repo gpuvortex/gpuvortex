@@ -26,8 +26,8 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("expected schema version 2, got %d", ver)
+	if ver != 3 {
+		t.Fatalf("expected schema version 3, got %d", ver)
 	}
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -70,20 +70,61 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 		t.Fatalf("SaveCluster: %v", err)
 	}
 
+	plan := DeploymentPlan{
+		ID:            "pln-1234",
+		ClusterID:     cls.ID,
+		Digest:        "sha256:abcdef0123456789",
+		RequestJSON:   `{"model":"Qwen/Qwen3-8B"}`,
+		Manifest:      `{"kind":"DynamoGraphDeployment"}`,
+		PreflightJSON: `{"fitsNow":true}`,
+		CapacityJSON:  `{"valid":true}`,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(30 * time.Minute),
+	}
+	if err := st.CreateDeploymentPlan(ctx, plan); err != nil {
+		t.Fatalf("CreateDeploymentPlan: %v", err)
+	}
+
 	dep := DeploymentRecord{
-		ID:          "dep-1234",
-		Name:        "qwen3-8b",
-		ClusterID:   cls.ID,
-		Namespace:   "gpuvortex-run-qwen3-8b",
-		Model:       "Qwen/Qwen3-8B",
-		Preset:      "dynamo-kv-router",
-		Engine:      "vllm",
-		Replicas:    2,
-		TensorPar:   4,
-		Status:      "ready",
-		EndpointURL: "http://dynamo-frontend.gpuvortex-run-qwen3-8b.svc.cluster.local:8000",
-		Manifest:    `{"kind":"DynamoGraphDeployment"}`,
-		CreatedAt:   now,
+		ID:        "dep-1234",
+		Name:      "qwen3-8b",
+		ClusterID: cls.ID,
+		Namespace: "gpuvortex-run-qwen3-8b",
+		Model:     "Qwen/Qwen3-8B",
+		Preset:    "dynamo-disagg",
+		Engine:    "vllm",
+		Replicas:  2,
+		TensorPar: 4,
+		Roles: &DeploymentRoles{
+			Prefill: &RoleConfig{
+				Replicas:             2,
+				TensorParallelSize:   2,
+				PipelineParallelSize: 1,
+				DataParallelSize:     1,
+				MaxModelLen:          8192,
+				GPUMemoryUtilization: 0.9,
+				EngineArgs:           []string{"--enforce-eager"},
+			},
+			Decode: &RoleConfig{
+				Replicas:             1,
+				TensorParallelSize:   4,
+				PipelineParallelSize: 1,
+				DataParallelSize:     1,
+			},
+		},
+		Autoscaling: &AutoscalingConfig{
+			Enabled:      false,
+			MinReplicas:  1,
+			MaxReplicas:  4,
+			TargetMetric: "kv_cache_usage",
+			TargetValue:  0.8,
+		},
+		PlanID:             plan.ID,
+		ModelCacheVolumeID: "vol-1234",
+		Status:             "ready",
+		EndpointURL:        "http://dynamo-frontend.gpuvortex-run-qwen3-8b.svc.cluster.local:8000",
+		Manifest:           `{"kind":"DynamoGraphDeployment"}`,
+		CreatedAt:          now,
 	}
 	if err := st.SaveDeployment(ctx, dep); err != nil {
 		t.Fatalf("SaveDeployment: %v", err)
@@ -160,6 +201,29 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if gotDep.Namespace != dep.Namespace || gotDep.TensorPar != 4 || gotDep.Manifest != dep.Manifest {
 		t.Fatalf("deployment mismatch after restart: %+v", gotDep)
 	}
+	if gotDep.Roles == nil || gotDep.Roles.Prefill == nil || gotDep.Roles.Decode == nil {
+		t.Fatalf("expected roles persisted after restart, got %+v", gotDep.Roles)
+	}
+	if gotDep.Roles.Prefill.Replicas != 2 || gotDep.Roles.Prefill.TensorParallelSize != 2 || len(gotDep.Roles.Prefill.EngineArgs) != 1 || gotDep.Roles.Prefill.EngineArgs[0] != "--enforce-eager" {
+		t.Fatalf("prefill role mismatch after restart: %+v", gotDep.Roles.Prefill)
+	}
+	if gotDep.Roles.Decode.Replicas != 1 || gotDep.Roles.Decode.TensorParallelSize != 4 {
+		t.Fatalf("decode role mismatch after restart: %+v", gotDep.Roles.Decode)
+	}
+	if gotDep.Autoscaling == nil || gotDep.Autoscaling.Enabled || gotDep.Autoscaling.MaxReplicas != 4 {
+		t.Fatalf("autoscaling mismatch after restart: %+v", gotDep.Autoscaling)
+	}
+	if gotDep.PlanID != plan.ID || gotDep.ModelCacheVolumeID != "vol-1234" {
+		t.Fatalf("planId/volumeId mismatch after restart: planId=%q volumeId=%q", gotDep.PlanID, gotDep.ModelCacheVolumeID)
+	}
+
+	gotPlan, ok, err := reopened.GetDeploymentPlan(ctx, plan.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetDeploymentPlan after restart: ok=%v err=%v", ok, err)
+	}
+	if gotPlan.Digest != plan.Digest || gotPlan.ClusterID != cls.ID || !gotPlan.ExpiresAt.Equal(plan.ExpiresAt) {
+		t.Fatalf("plan mismatch after restart: %+v", gotPlan)
+	}
 
 	gotVol, ok, err := reopened.GetVolume(ctx, vol.ID)
 	if err != nil || !ok {
@@ -202,7 +266,7 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	}
 }
 
-func TestSQLiteMigrationV1ToV2(t *testing.T) {
+func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
 
@@ -223,9 +287,26 @@ func TestSQLiteMigrationV1ToV2(t *testing.T) {
 			gpus_json TEXT NOT NULL DEFAULT '[]',
 			created_at TEXT NOT NULL
 		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
 		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
 		`INSERT INTO clusters (id, name, description, kubeconfig_set, kubeconfig, ready, k8s_version, gpus_json, created_at)
 		 VALUES ('cls-v1', 'legacy-cluster', 'pre-v2', 0, '', 1, 'v1.30.0', '[]', '2026-01-01T00:00:00Z');`,
+		`INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at)
+		 VALUES ('dep-v1', 'legacy-dep', 'cls-v1', 'gpuvortex-run-legacy', 'Qwen/Qwen3-8B', 'dynamo-agg', 'vllm', 1, 1, 'ready', 'http://svc', '{}', '2026-01-01T00:00:00Z');`,
 	}
 	for _, stmt := range legacyStmts {
 		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
@@ -239,11 +320,11 @@ func TestSQLiteMigrationV1ToV2(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v1 to v2: %v", err)
+		t.Fatalf("upgrade v1 to v3: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 2 {
-		t.Fatalf("expected upgraded schema version 2, got %d err=%v", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("expected upgraded schema version 3, got %d err=%v", ver, err)
 	}
 	legacy, ok, err := st.GetCluster(ctx, "cls-v1")
 	if err != nil || !ok {
@@ -252,7 +333,15 @@ func TestSQLiteMigrationV1ToV2(t *testing.T) {
 	if legacy.InventoryLevel != k8s.InventoryVerified || legacy.NodeSummary.CommonStaticTaints == nil || legacy.NodeSummary.RuntimeClasses == nil || legacy.Warnings == nil {
 		t.Fatalf("expected defaulted v2 fields on legacy row, got %+v", legacy)
 	}
+	legacyDep, ok, err := st.GetDeployment(ctx, "dep-v1")
+	if err != nil || !ok {
+		t.Fatalf("GetDeployment dep-v1: ok=%v err=%v", ok, err)
+	}
+	if legacyDep.Roles != nil || legacyDep.Autoscaling != nil || legacyDep.PlanID != "" || legacyDep.ModelCacheVolumeID != "" {
+		t.Fatalf("expected nil/empty v3 fields on legacy deployment, got %+v", legacyDep)
+	}
 
+	now := time.Now().UTC().Truncate(time.Millisecond)
 	unverified := ClusterRecord{
 		ID:             "cls-v2",
 		Name:           "restricted-cluster",
@@ -264,16 +353,52 @@ func TestSQLiteMigrationV1ToV2(t *testing.T) {
 			Warnings:           []string{"RBAC 403 on nodes"},
 		},
 		Warnings:  []string{"RBAC 403 on nodes"},
-		CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
+		CreatedAt: now,
 	}
 	if err := st.SaveCluster(ctx, unverified); err != nil {
 		t.Fatalf("SaveCluster cls-v2: %v", err)
+	}
+	plan := DeploymentPlan{
+		ID:            "pln-v3",
+		ClusterID:     "cls-v2",
+		Digest:        "sha256:v3digest",
+		RequestJSON:   `{}`,
+		Manifest:      `{}`,
+		PreflightJSON: `{}`,
+		CapacityJSON:  `{}`,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(30 * time.Minute),
+	}
+	if err := st.CreateDeploymentPlan(ctx, plan); err != nil {
+		t.Fatalf("CreateDeploymentPlan pln-v3: %v", err)
+	}
+	v3Dep := DeploymentRecord{
+		ID:                 "dep-v3",
+		Name:               "pd-dep",
+		ClusterID:          "cls-v2",
+		Namespace:          "gpuvortex-run-pd",
+		Model:              "Qwen/Qwen3-8B",
+		Preset:             "dynamo-disagg",
+		Engine:             "vllm",
+		Replicas:           2,
+		TensorPar:          2,
+		Roles:              &DeploymentRoles{Prefill: &RoleConfig{Replicas: 2, TensorParallelSize: 2}, Decode: &RoleConfig{Replicas: 1, TensorParallelSize: 4}},
+		Autoscaling:        &AutoscalingConfig{Enabled: false},
+		PlanID:             plan.ID,
+		ModelCacheVolumeID: "vol-cache",
+		Status:             "ready",
+		EndpointURL:        "http://svc",
+		Manifest:           `{}`,
+		CreatedAt:          now,
+	}
+	if err := st.SaveDeployment(ctx, v3Dep); err != nil {
+		t.Fatalf("SaveDeployment dep-v3: %v", err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("close upgraded store: %v", err)
 	}
 
-	// Reopening is idempotent and preserves v2 fields.
+	// Reopening is idempotent and preserves v2 and v3 fields.
 	reopened, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("reopen upgraded store: %v", err)
@@ -285,6 +410,103 @@ func TestSQLiteMigrationV1ToV2(t *testing.T) {
 	}
 	if got.InventoryLevel != k8s.InventoryUnverified || got.NodeSummary.RuntimeClassStatus != k8s.InventoryUnverified || len(got.Warnings) != 1 {
 		t.Fatalf("unexpected cls-v2 after reopen: %+v", got)
+	}
+	gotDep, ok, err := reopened.GetDeployment(ctx, "dep-v3")
+	if err != nil || !ok || gotDep.PlanID != "pln-v3" || gotDep.ModelCacheVolumeID != "vol-cache" || gotDep.Roles == nil || gotDep.Roles.Decode == nil || gotDep.Roles.Decode.TensorParallelSize != 4 {
+		t.Fatalf("unexpected dep-v3 after reopen: ok=%v err=%v dep=%+v", ok, err, gotDep)
+	}
+	gotPlan, ok, err := reopened.GetDeploymentPlan(ctx, "pln-v3")
+	if err != nil || !ok || gotPlan.Digest != "sha256:v3digest" {
+		t.Fatalf("unexpected pln-v3 after reopen: ok=%v err=%v plan=%+v", ok, err, gotPlan)
+	}
+}
+
+func TestSQLiteMigrationV2ToV3(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v2.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy v2 sqlite: %v", err)
+	}
+	seedStmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE clusters (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+			kubeconfig TEXT NOT NULL DEFAULT '',
+			ready INTEGER NOT NULL DEFAULT 0,
+			k8s_version TEXT NOT NULL DEFAULT '',
+			gpus_json TEXT NOT NULL DEFAULT '[]',
+			node_summary_json TEXT NOT NULL DEFAULT '{}',
+			inventory_level TEXT NOT NULL DEFAULT 'verified',
+			warnings_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-02T00:00:00Z');`,
+		`INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at)
+		 VALUES ('dep-v2', 'v2-dep', 'cls-1', 'gpuvortex-run-v2', 'Qwen/Qwen3-8B', 'dynamo-agg', 'vllm', 2, 2, 'ready', 'http://svc', '{}', '2026-01-02T00:00:00Z');`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v2 schema: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy v2 db: %v", err)
+	}
+
+	st, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade v2 to v3: %v", err)
+	}
+	defer st.Close()
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver != 3 {
+		t.Fatalf("expected upgraded schema version 3, got %d err=%v", ver, err)
+	}
+	gotDep, ok, err := st.GetDeployment(ctx, "dep-v2")
+	if err != nil || !ok {
+		t.Fatalf("GetDeployment dep-v2: ok=%v err=%v", ok, err)
+	}
+	if gotDep.Roles != nil || gotDep.Autoscaling != nil || gotDep.PlanID != "" || gotDep.ModelCacheVolumeID != "" {
+		t.Fatalf("expected default v3 fields on legacy v2 deployment, got %+v", gotDep)
+	}
+	plan := DeploymentPlan{
+		ID:            "pln-from-v2",
+		ClusterID:     "cls-1",
+		Digest:        "sha256:fromv2",
+		RequestJSON:   `{}`,
+		Manifest:      `{}`,
+		PreflightJSON: `{}`,
+		CapacityJSON:  `{}`,
+		CreatedAt:     time.Now().UTC(),
+		ExpiresAt:     time.Now().UTC().Add(30 * time.Minute),
+	}
+	if err := st.CreateDeploymentPlan(ctx, plan); err != nil {
+		t.Fatalf("CreateDeploymentPlan after v2->v3: %v", err)
+	}
+	if _, ok, err := st.GetDeploymentPlan(ctx, plan.ID); err != nil || !ok {
+		t.Fatalf("expected plan saved after v2->v3 upgrade, ok=%v err=%v", ok, err)
 	}
 }
 
@@ -330,5 +552,45 @@ func TestMemoryStoreCRUD(t *testing.T) {
 	}
 	if _, ok, _ := st.GetCluster(ctx, "cls-1"); ok {
 		t.Fatal("expected cluster to be deleted")
+	}
+
+	dep := DeploymentRecord{
+		ID:        "dep-mem",
+		Name:      "pd-mem",
+		ClusterID: "cls-1",
+		Roles: &DeploymentRoles{
+			Prefill: &RoleConfig{Replicas: 2, TensorParallelSize: 2, EngineArgs: []string{"--flag-a"}},
+		},
+		Autoscaling: &AutoscalingConfig{Enabled: false, MinReplicas: 1, MaxReplicas: 2},
+		PlanID:      "pln-mem",
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := st.SaveDeployment(ctx, dep); err != nil {
+		t.Fatalf("SaveDeployment: %v", err)
+	}
+	// Mutating caller pointers/slices must not leak into MemoryStore.
+	dep.Roles.Prefill.EngineArgs[0] = "mutated"
+	dep.Autoscaling.Enabled = true
+	gotDep, ok, err := st.GetDeployment(ctx, "dep-mem")
+	if err != nil || !ok {
+		t.Fatalf("GetDeployment: ok=%v err=%v", ok, err)
+	}
+	if gotDep.Roles.Prefill.EngineArgs[0] != "--flag-a" || gotDep.Autoscaling.Enabled {
+		t.Fatalf("expected deep-copied deployment record, got %+v %+v", gotDep.Roles.Prefill, gotDep.Autoscaling)
+	}
+
+	plan := DeploymentPlan{
+		ID:        "pln-mem",
+		ClusterID: "cls-1",
+		Digest:    "sha256:mem",
+		CreatedAt: time.Now().UTC(),
+		ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
+	}
+	if err := st.CreateDeploymentPlan(ctx, plan); err != nil {
+		t.Fatalf("CreateDeploymentPlan: %v", err)
+	}
+	gotPlan, ok, err := st.GetDeploymentPlan(ctx, "pln-mem")
+	if err != nil || !ok || gotPlan.Digest != "sha256:mem" {
+		t.Fatalf("GetDeploymentPlan: ok=%v err=%v plan=%+v", ok, err, gotPlan)
 	}
 }

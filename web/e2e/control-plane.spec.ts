@@ -199,3 +199,91 @@ test('end-to-end cluster, Dynamo deployment, storage, model cache, telemetry, an
 
   assertCleanRuntime(tracker);
 });
+
+test('disaggregated P/D roles, live capacity validation, autoscaling default-off, and frozen plan deploy', async ({ page }) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // Register a cluster and cached model volume.
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('pd-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('pd-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.locator('#vol-name').fill('pd-cache-vol');
+  await page.getByRole('button', { name: 'Create Volume' }).click();
+  const volumesPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Storage Volumes' }) });
+  await expect(volumesPanel.getByText('pd-cache-vol', { exact: true })).toBeVisible();
+
+  // Navigate to Dynamo Deployments and select disaggregated preset.
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await page.locator('#dep-name').fill('qwen-pd-plan');
+  await page.locator('#dep-preset').selectOption('dynamo-disagg');
+
+  // Independent Prefill / Decode controls appear.
+  await expect(page.locator('#dep-prefill-replicas')).toBeVisible();
+  await expect(page.locator('#dep-decode-replicas')).toBeVisible();
+
+  // Autoscaling defaults to OFF with min/max hidden; toggling ON reveals min/max.
+  const autoscaleToggle = page.locator('#dep-autoscaling-enabled');
+  await expect(autoscaleToggle).not.toBeChecked();
+  await expect(page.getByText('Autoscaling: Off', { exact: true })).toBeVisible();
+  await expect(page.locator('#dep-autoscale-min')).toHaveCount(0);
+  await autoscaleToggle.check();
+  await expect(page.locator('#dep-autoscale-min')).toBeVisible();
+  await expect(page.locator('#dep-autoscale-max')).toBeVisible();
+  await autoscaleToggle.uncheck();
+  await expect(page.locator('#dep-autoscale-min')).toHaveCount(0);
+
+  // Oversized model triggers live capacity validation error and disables deploy button.
+  await page.locator('#dep-model').fill('meta-llama/Llama-3.1-70B');
+  await expect(page.getByText('Capacity Exceeded', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Deploy Dynamo Graph' })).toBeDisabled();
+
+  // Configure valid independent P/D topology (Prefill 2xTP2 + Decode 1xTP4 = 8 GPUs) and select cached volume.
+  await page.locator('#dep-model').fill('Qwen/Qwen3-8B');
+  await page.locator('#dep-prefill-replicas').fill('2');
+  await page.locator('#dep-prefill-tp').fill('2');
+  await page.locator('#dep-decode-replicas').fill('1');
+  await page.locator('#dep-decode-tp').fill('4');
+  await page.locator('#dep-volume').selectOption({ label: 'pd-cache-vol (200Gi · local-disk)' });
+
+  await expect(page.getByText('Capacity Valid', { exact: true })).toBeVisible();
+  await expect(page.getByText('8 GPUs total · ~8B params')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Deploy Dynamo Graph' })).toBeEnabled();
+
+  // Generate frozen deployment plan and verify digest, preflight status, and P/D manifest.
+  await page.getByRole('button', { name: 'Generate Deployment Plan' }).click();
+  await expect(page.getByText('Frozen Deployment Plan', { exact: true })).toBeVisible();
+  await expect(page.getByText(/^pln-/).first()).toBeVisible();
+  await expect(page.getByText(/^sha256:/).first()).toBeVisible();
+  await expect(page.getByText('Fits Now', { exact: true })).toBeVisible();
+
+  const manifestPre = page.locator('main pre');
+  await expect(manifestPre).toContainText('"type": "prefill"');
+  await expect(manifestPre).toContainText('"replicas": 2');
+  await expect(manifestPre).toContainText('"type": "decode"');
+  await expect(manifestPre).toContainText('"nvidia.com/gpu": "4"');
+
+  // Deploy using the frozen plan and verify P/D summary and plan badge appear.
+  await page.getByRole('button', { name: 'Deploy Dynamo Graph' }).click();
+  await expect(page.getByText('qwen-pd-plan', { exact: true })).toBeVisible();
+  await expect(page.getByText('Prefill: 2xTP2 · Decode: 1xTP4')).toBeVisible();
+  await expect(page.getByText(/^Plan: pln-/)).toBeVisible();
+
+  // Clean teardown.
+  await page.getByRole('button', { name: 'Delete deployment qwen-pd-plan' }).click();
+  await expect(page.getByText('No deployments running yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.getByRole('button', { name: 'Delete volume pd-cache-vol' }).click();
+  await expect(page.getByText('No storage volumes yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster pd-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});

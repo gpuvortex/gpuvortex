@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/config"
@@ -548,4 +550,303 @@ func TestCluster403DegradationAndDeploymentPreflight(t *testing.T) {
 			t.Fatalf("expected auto tolerations and runtimeClassName in saved manifest:\n%s", dep.Manifest)
 		}
 	})
+}
+
+func TestCapacityPlansDuplicateLockAndAutoscalingGate(t *testing.T) {
+	ctx := context.Background()
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "h100-node-0",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "h100-node-1",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	st := store.NewMemoryStore()
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("phase1-pr12-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "h100-cluster"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+	otherClsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "other-cluster"})
+	var otherCls store.ClusterRecord
+	_ = json.Unmarshal(otherClsRes.Body.Bytes(), &otherCls)
+
+	volRes := doJSON(t, h, http.MethodPost, "/api/v1/storage/volumes", tok.Token, map[string]string{
+		"clusterId": cls.ID,
+		"name":      "model-cache-pvc",
+		"kind":      "pvc",
+		"capacity":  "200Gi",
+		"path":      "/cache",
+	})
+	if volRes.Code != http.StatusCreated {
+		t.Fatalf("create volume: %d %s", volRes.Code, volRes.Body.String())
+	}
+	var vol store.VolumeRecord
+	_ = json.Unmarshal(volRes.Body.Bytes(), &vol)
+
+	// 1. Capacity estimate endpoint infers SKU memory and reports valid vs invalid.
+	badCap := doJSON(t, h, http.MethodPost, "/api/v1/capacity/estimate", tok.Token, map[string]any{
+		"clusterId":          cls.ID,
+		"model":              "meta-llama/Llama-3.1-70B",
+		"quantization":       "bf16",
+		"tensorParallelSize": 1,
+	})
+	if badCap.Code != http.StatusOK {
+		t.Fatalf("capacity estimate bad 70B: %d %s", badCap.Code, badCap.Body.String())
+	}
+	if !strings.Contains(badCap.Body.String(), `"valid":false`) || !strings.Contains(badCap.Body.String(), `"gpuMemoryGiB":80`) {
+		t.Fatalf("expected invalid 70B bf16 TP=1 on 80GiB GPU: %s", badCap.Body.String())
+	}
+
+	// 2. Authoritative server-side capacity check rejects oversized deployment before creating any workload namespace.
+	oversized := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":               "too-big",
+		"clusterId":          cls.ID,
+		"model":              "meta-llama/Llama-3.1-70B",
+		"quantization":       "bf16",
+		"tensorParallelSize": 1,
+	})
+	if oversized.Code != http.StatusUnprocessableEntity || !strings.Contains(oversized.Body.String(), "capacity_insufficient") {
+		t.Fatalf("expected 422 capacity_insufficient, got %d: %s", oversized.Code, oversized.Body.String())
+	}
+	nsList, _ := typed.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	for _, ns := range nsList.Items {
+		if strings.HasPrefix(ns.Name, "gpuvortex-run-") {
+			t.Fatalf("expected no workload namespace created on capacity failure, found %s", ns.Name)
+		}
+	}
+
+	// 3. Evaluation mode forces autoscaling off with 422 autoscaling_disabled_for_evaluation.
+	evalPlan := doJSON(t, h, http.MethodPost, "/api/v1/deployments/plan", tok.Token, map[string]any{
+		"name":           "eval-autoscale",
+		"clusterId":      cls.ID,
+		"model":          "Qwen/Qwen3-8B",
+		"evaluationMode": true,
+		"autoscaling":    map[string]any{"enabled": true, "minReplicas": 1, "maxReplicas": 3},
+	})
+	if evalPlan.Code != http.StatusUnprocessableEntity || !strings.Contains(evalPlan.Body.String(), "autoscaling_disabled_for_evaluation") {
+		t.Fatalf("expected 422 autoscaling_disabled_for_evaluation on plan, got %d: %s", evalPlan.Code, evalPlan.Body.String())
+	}
+	evalCreate := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":           "eval-autoscale",
+		"clusterId":      cls.ID,
+		"model":          "Qwen/Qwen3-8B",
+		"evaluationMode": true,
+		"autoscaling":    map[string]any{"enabled": true, "minReplicas": 1, "maxReplicas": 3},
+	})
+	if evalCreate.Code != http.StatusUnprocessableEntity || !strings.Contains(evalCreate.Body.String(), "autoscaling_disabled_for_evaluation") {
+		t.Fatalf("expected 422 autoscaling_disabled_for_evaluation on create, got %d: %s", evalCreate.Code, evalCreate.Body.String())
+	}
+
+	// 4. Plan creation persists frozen digest, capacity, preflight, and volume mount.
+	planPayload := map[string]any{
+		"name":               "pd-planned",
+		"clusterId":          cls.ID,
+		"model":              "Qwen/Qwen3-8B",
+		"preset":             "dynamo-disagg",
+		"engine":             "vllm",
+		"modelCacheVolumeId": vol.ID,
+		"evaluationMode":     true,
+		"autoscaling":        map[string]any{"enabled": false},
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 2, "tensorParallelSize": 2},
+			"decode":  map[string]any{"replicas": 1, "tensorParallelSize": 4},
+		},
+	}
+	planRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments/plan", tok.Token, planPayload)
+	if planRes.Code != http.StatusOK {
+		t.Fatalf("create plan: %d %s", planRes.Code, planRes.Body.String())
+	}
+	var plan struct {
+		PlanID     string `json:"planId"`
+		PlanDigest string `json:"planDigest"`
+		Manifest   string `json:"manifest"`
+		Capacity   struct {
+			Valid             bool `json:"valid"`
+			TotalGPUsRequired int  `json:"totalGpusRequired"`
+		} `json:"capacity"`
+		Preflight struct {
+			FitsNow *bool `json:"fitsNow"`
+		} `json:"preflight"`
+	}
+	if err := json.Unmarshal(planRes.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("unmarshal plan: %v", err)
+	}
+	if !strings.HasPrefix(plan.PlanID, "pln-") || !strings.HasPrefix(plan.PlanDigest, "sha256:") || !plan.Capacity.Valid || plan.Capacity.TotalGPUsRequired != 8 || plan.Preflight.FitsNow == nil || !*plan.Preflight.FitsNow {
+		t.Fatalf("unexpected plan response: %+v", plan)
+	}
+	if !strings.Contains(plan.Manifest, `"claimName": "model-cache-pvc"`) {
+		t.Fatalf("expected volume mount in plan manifest:\n%s", plan.Manifest)
+	}
+
+	// 5. Stale plan checks (digest mismatch, mutated parameter, wrong cluster, unknown plan, expired plan).
+	badDigest := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"clusterId":      cls.ID,
+		"planId":         plan.PlanID,
+		"expectedDigest": "sha256:0000",
+	})
+	if badDigest.Code != http.StatusConflict || !strings.Contains(badDigest.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on digest mismatch, got %d: %s", badDigest.Code, badDigest.Body.String())
+	}
+
+	mutated := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":               "pd-planned",
+		"clusterId":          cls.ID,
+		"model":              "Qwen/Qwen3-8B",
+		"preset":             "dynamo-disagg",
+		"engine":             "vllm",
+		"modelCacheVolumeId": vol.ID,
+		"planId":             plan.PlanID,
+		"expectedDigest":     plan.PlanDigest,
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 1, "tensorParallelSize": 2},
+			"decode":  map[string]any{"replicas": 1, "tensorParallelSize": 4},
+		},
+	})
+	if mutated.Code != http.StatusConflict || !strings.Contains(mutated.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on mutated request, got %d: %s", mutated.Code, mutated.Body.String())
+	}
+
+	wrongCls := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"clusterId":      otherCls.ID,
+		"planId":         plan.PlanID,
+		"expectedDigest": plan.PlanDigest,
+	})
+	if wrongCls.Code != http.StatusConflict || !strings.Contains(wrongCls.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on wrong cluster, got %d: %s", wrongCls.Code, wrongCls.Body.String())
+	}
+
+	unknownPlan := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"clusterId": cls.ID,
+		"planId":    "pln-missing",
+	})
+	if unknownPlan.Code != http.StatusConflict || !strings.Contains(unknownPlan.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on missing plan, got %d: %s", unknownPlan.Code, unknownPlan.Body.String())
+	}
+
+	expiredPlan := store.DeploymentPlan{
+		ID:        "pln-expired",
+		ClusterID: cls.ID,
+		Digest:    "sha256:old",
+		CreatedAt: time.Now().UTC().Add(-2 * time.Hour),
+		ExpiresAt: time.Now().UTC().Add(-1 * time.Hour),
+	}
+	_ = st.CreateDeploymentPlan(ctx, expiredPlan)
+	expiredRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"clusterId":      cls.ID,
+		"planId":         expiredPlan.ID,
+		"expectedDigest": expiredPlan.Digest,
+	})
+	if expiredRes.Code != http.StatusConflict || !strings.Contains(expiredRes.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on expired plan, got %d: %s", expiredRes.Code, expiredRes.Body.String())
+	}
+
+	// 6. Deploy from frozen plan succeeds and persists planId, roles, autoscaling, volumeId.
+	planPayload["planId"] = plan.PlanID
+	planPayload["expectedDigest"] = plan.PlanDigest
+	plannedDep := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, planPayload)
+	if plannedDep.Code != http.StatusCreated {
+		t.Fatalf("create from plan: %d %s", plannedDep.Code, plannedDep.Body.String())
+	}
+	var savedDep store.DeploymentRecord
+	_ = json.Unmarshal(plannedDep.Body.Bytes(), &savedDep)
+	if savedDep.PlanID != plan.PlanID || savedDep.ModelCacheVolumeID != vol.ID || savedDep.Roles == nil || savedDep.Roles.Prefill.Replicas != 2 || savedDep.Roles.Decode.TensorParallelSize != 4 {
+		t.Fatalf("unexpected saved planned deployment: %+v", savedDep)
+	}
+
+	// 7. Concurrent duplicate-name protection: 8 synchronized requests produce exactly one 201 and seven 409 duplicate_deployment_name.
+	const contenders = 8
+	start := make(chan struct{})
+	codes := make([]int, contenders)
+	bodies := make([]string, contenders)
+	var wg sync.WaitGroup
+	wg.Add(contenders)
+	for i := 0; i < contenders; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+				"name":      "race-target",
+				"clusterId": cls.ID,
+				"model":     "Qwen/Qwen3-8B",
+			})
+			codes[idx] = res.Code
+			bodies[idx] = res.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	createdCount := 0
+	conflictCount := 0
+	for i := 0; i < contenders; i++ {
+		switch codes[i] {
+		case http.StatusCreated:
+			createdCount++
+		case http.StatusConflict:
+			if !strings.Contains(bodies[i], "duplicate_deployment_name") {
+				t.Fatalf("expected duplicate_deployment_name in 409 body, got %s", bodies[i])
+			}
+			conflictCount++
+		default:
+			t.Fatalf("unexpected concurrent status %d: %s", codes[i], bodies[i])
+		}
+	}
+	if createdCount != 1 || conflictCount != contenders-1 {
+		t.Fatalf("expected 1x201 and %dx409, got %d created and %d conflicts", contenders-1, createdCount, conflictCount)
+	}
+	allDeps, _ := st.ListDeployments(ctx)
+	raceMatches := 0
+	for _, d := range allDeps {
+		if d.ClusterID == cls.ID && d.Name == "race-target" {
+			raceMatches++
+		}
+	}
+	if raceMatches != 1 {
+		t.Fatalf("expected exactly 1 persisted race-target deployment, got %d", raceMatches)
+	}
 }
