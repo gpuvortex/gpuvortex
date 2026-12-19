@@ -220,6 +220,45 @@ type PVCRequest struct {
 	Labels    map[string]string
 }
 
+// ModelCacheJobRequest describes a batch/v1 Job for downloading or deleting cached model artifacts.
+type ModelCacheJobRequest struct {
+	JobName           string      `json:"jobName"`
+	Namespace         string      `json:"namespace"`
+	Operation         string      `json:"operation"`
+	VolumeName        string      `json:"volumeName"`
+	VolumeKind        string      `json:"volumeKind"`
+	VolumePath        string      `json:"volumePath,omitempty"`
+	RepoID            string      `json:"repoId"`
+	Revision          string      `json:"revision"`
+	TargetSubpath     string      `json:"targetSubpath"`
+	StaticTolerations []NodeTaint `json:"staticTolerations,omitempty"`
+	HFSecretName      string      `json:"hfSecretName,omitempty"`
+}
+
+// JobStatus summarizes the observed state of a model cache batch/v1 Job.
+type JobStatus struct {
+	Name          string `json:"name"`
+	Namespace     string `json:"namespace"`
+	Phase         string `json:"phase"`
+	Active        int32  `json:"active"`
+	Succeeded     int32  `json:"succeeded"`
+	Failed        int32  `json:"failed"`
+	SizeBytes     int64  `json:"sizeBytes,omitempty"`
+	FailureDetail string `json:"failureDetail,omitempty"`
+	NodeName      string `json:"nodeName,omitempty"`
+	Message       string `json:"message,omitempty"`
+}
+
+// VolumeScanArtifact describes a cached model artifact observed on a storage volume.
+type VolumeScanArtifact struct {
+	RepoID        string   `json:"repoId"`
+	Revision      string   `json:"revision"`
+	TargetSubpath string   `json:"targetSubpath"`
+	SizeBytes     int64    `json:"sizeBytes"`
+	Present       bool     `json:"present"`
+	Nodes         []string `json:"nodes"`
+}
+
 // ClusterClient abstracts Kubernetes API operations per cluster.
 type ClusterClient interface {
 	CheckConnectivity(ctx context.Context, kubeconfig string) (ClusterHealth, error)
@@ -240,19 +279,89 @@ type ClusterClient interface {
 	DeleteNamespace(ctx context.Context, target ClusterTarget, namespace string) error
 	EnsurePVC(ctx context.Context, target ClusterTarget, req PVCRequest) error
 	DeletePVC(ctx context.Context, target ClusterTarget, namespace, name string) error
+	RunModelCacheJob(ctx context.Context, kubeconfig string, req ModelCacheJobRequest) (JobStatus, error)
+	GetJobStatus(ctx context.Context, kubeconfig, namespace, jobName string) (JobStatus, error)
+	DeleteJob(ctx context.Context, kubeconfig, namespace, jobName string) error
+	ScanStorageVolume(ctx context.Context, kubeconfig, namespace, volumeName, volumeKind, volumePath string) ([]VolumeScanArtifact, []string, error)
 }
 
 // StubClient provides a deterministic in-memory ClusterClient for local dev and tests.
 type StubClient struct {
-	mu        sync.RWMutex
-	manifests map[string]string
+	mu              sync.RWMutex
+	manifests       map[string]string
+	jobs            map[string]JobStatus
+	jobRequests     []ModelCacheJobRequest
+	volumeArtifacts map[string]map[string]VolumeScanArtifact
+	scanNodes       []string
+	jobHandler      func(req ModelCacheJobRequest) (JobStatus, bool)
 }
 
 // NewStubClient returns a StubClient ready for local development and tests.
 func NewStubClient() *StubClient {
 	return &StubClient{
-		manifests: make(map[string]string),
+		manifests:       make(map[string]string),
+		jobs:            make(map[string]JobStatus),
+		volumeArtifacts: make(map[string]map[string]VolumeScanArtifact),
 	}
+}
+
+// SetModelCacheJobHandler configures an optional hook to control StubClient.RunModelCacheJob outcomes in tests.
+func (c *StubClient) SetModelCacheJobHandler(fn func(req ModelCacheJobRequest) (JobStatus, bool)) {
+	c.mu.Lock()
+	c.jobHandler = fn
+	c.mu.Unlock()
+}
+
+// SetJobStatus overrides the observed status for a job in StubClient.
+func (c *StubClient) SetJobStatus(namespace, jobName string, st JobStatus) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	st.Name = jobName
+	st.Namespace = ns
+	c.mu.Lock()
+	if c.jobs == nil {
+		c.jobs = make(map[string]JobStatus)
+	}
+	c.jobs[ns+"/"+jobName] = st
+	c.mu.Unlock()
+}
+
+// SetVolumeScanArtifacts configures discovered artifacts and scanned node names for a volume in StubClient.
+func (c *StubClient) SetVolumeScanArtifacts(namespace, volumeName string, artifacts []VolumeScanArtifact, nodes []string) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	volKey := ns + "/" + strings.TrimSpace(volumeName)
+	bySubpath := make(map[string]VolumeScanArtifact, len(artifacts))
+	for _, a := range artifacts {
+		bySubpath[a.TargetSubpath] = cloneVolumeScanArtifact(a)
+	}
+	c.mu.Lock()
+	if c.volumeArtifacts == nil {
+		c.volumeArtifacts = make(map[string]map[string]VolumeScanArtifact)
+	}
+	c.volumeArtifacts[volKey] = bySubpath
+	if nodes != nil {
+		c.scanNodes = uniqueSortedStrings(nodes)
+	} else {
+		c.scanNodes = nil
+	}
+	c.mu.Unlock()
+}
+
+// RecordedJobRequests returns a deep-copied snapshot of RunModelCacheJob requests seen by StubClient.
+func (c *StubClient) RecordedJobRequests() []ModelCacheJobRequest {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]ModelCacheJobRequest, len(c.jobRequests))
+	for i, req := range c.jobRequests {
+		req.StaticTolerations = cloneTaints(req.StaticTolerations)
+		out[i] = req
+	}
+	return out
 }
 
 func (c *StubClient) CheckConnectivity(_ context.Context, kubeconfig string) (ClusterHealth, error) {
@@ -1118,7 +1227,235 @@ func (c *StubClient) EnsurePVC(_ context.Context, _ ClusterTarget, _ PVCRequest)
 	return nil
 }
 
-func (c *StubClient) DeletePVC(_ context.Context, _ ClusterTarget, _, _ string) error {
+func (c *StubClient) DeletePVC(_ context.Context, _ ClusterTarget, namespace, name string) error {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	volKey := ns + "/" + strings.TrimSpace(name)
+	c.mu.Lock()
+	delete(c.volumeArtifacts, volKey)
+	c.mu.Unlock()
+	return nil
+}
+
+const (
+	defaultStorageNamespace = "gpuvortex-storage"
+	defaultStubModelSize    = int64(16106127360)
+)
+
+func (c *StubClient) RunModelCacheJob(_ context.Context, _ string, req ModelCacheJobRequest) (JobStatus, error) {
+	ns := strings.TrimSpace(req.Namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	if ns != defaultStorageNamespace {
+		return JobStatus{}, fmt.Errorf("refusing to run model cache job in non-storage namespace %q", ns)
+	}
+	jobName := strings.TrimSpace(req.JobName)
+	if jobName == "" {
+		return JobStatus{}, errors.New("job name is required")
+	}
+	op := strings.TrimSpace(req.Operation)
+	if op != "download" && op != "delete" {
+		return JobStatus{}, fmt.Errorf("unsupported model cache job operation %q", op)
+	}
+	if err := validateCacheSubpath(req.TargetSubpath); err != nil {
+		return JobStatus{}, err
+	}
+	cleanReq := req
+	cleanReq.Namespace = ns
+	cleanReq.JobName = jobName
+	cleanReq.Operation = op
+	cleanReq.StaticTolerations = FilterSafeStaticTolerations(req.StaticTolerations)
+
+	key := ns + "/" + jobName
+	volKey := ns + "/" + strings.TrimSpace(req.VolumeName)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.jobs == nil {
+		c.jobs = make(map[string]JobStatus)
+	}
+	if c.volumeArtifacts == nil {
+		c.volumeArtifacts = make(map[string]map[string]VolumeScanArtifact)
+	}
+	c.jobRequests = append(c.jobRequests, cleanReq)
+
+	if c.jobHandler != nil {
+		if st, handled := c.jobHandler(cleanReq); handled {
+			st.Name = jobName
+			st.Namespace = ns
+			st = sanitizeJobStatus(st)
+			c.jobs[key] = st
+			if st.Phase == "succeeded" {
+				c.applyStubArtifactLocked(volKey, cleanReq, st)
+			}
+			return st, nil
+		}
+	}
+
+	var st JobStatus
+	if op == "download" {
+		st = JobStatus{
+			Name:      jobName,
+			Namespace: ns,
+			Phase:     "succeeded",
+			Succeeded: 1,
+			SizeBytes: defaultStubModelSize,
+			NodeName:  "stub-gpu-node-0",
+			Message:   "model cached (stub)",
+		}
+	} else {
+		st = JobStatus{
+			Name:      jobName,
+			Namespace: ns,
+			Phase:     "succeeded",
+			Succeeded: 1,
+			Message:   "model cache deleted (stub)",
+		}
+	}
+	c.jobs[key] = st
+	c.applyStubArtifactLocked(volKey, cleanReq, st)
+	return st, nil
+}
+
+func (c *StubClient) applyStubArtifactLocked(volKey string, req ModelCacheJobRequest, st JobStatus) {
+	if req.Operation == "download" {
+		bySubpath, ok := c.volumeArtifacts[volKey]
+		if !ok {
+			bySubpath = make(map[string]VolumeScanArtifact)
+			c.volumeArtifacts[volKey] = bySubpath
+		}
+		size := st.SizeBytes
+		if size == 0 {
+			size = defaultStubModelSize
+		}
+		nodes := []string{"stub-gpu-node-0"}
+		if strings.TrimSpace(st.NodeName) != "" {
+			nodes = []string{strings.TrimSpace(st.NodeName)}
+		}
+		bySubpath[req.TargetSubpath] = VolumeScanArtifact{
+			RepoID:        req.RepoID,
+			Revision:      req.Revision,
+			TargetSubpath: req.TargetSubpath,
+			SizeBytes:     size,
+			Present:       true,
+			Nodes:         nodes,
+		}
+		return
+	}
+	if bySubpath, ok := c.volumeArtifacts[volKey]; ok {
+		delete(bySubpath, req.TargetSubpath)
+	}
+}
+
+func (c *StubClient) GetJobStatus(_ context.Context, _ string, namespace, jobName string) (JobStatus, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	if ns != defaultStorageNamespace {
+		return JobStatus{}, fmt.Errorf("refusing to inspect job in non-storage namespace %q", ns)
+	}
+	name := strings.TrimSpace(jobName)
+	c.mu.RLock()
+	st, ok := c.jobs[ns+"/"+name]
+	c.mu.RUnlock()
+	if !ok {
+		return JobStatus{
+			Name:      name,
+			Namespace: ns,
+			Phase:     "not_found",
+			Message:   "job not found",
+		}, nil
+	}
+	return sanitizeJobStatus(st), nil
+}
+
+func (c *StubClient) DeleteJob(_ context.Context, _ string, namespace, jobName string) error {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	if ns != defaultStorageNamespace {
+		return fmt.Errorf("refusing to delete job in non-storage namespace %q", ns)
+	}
+	c.mu.Lock()
+	delete(c.jobs, ns+"/"+strings.TrimSpace(jobName))
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *StubClient) ScanStorageVolume(_ context.Context, _ string, namespace, volumeName, _, _ string) ([]VolumeScanArtifact, []string, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	if ns != defaultStorageNamespace {
+		return nil, nil, fmt.Errorf("refusing to scan storage volume in non-storage namespace %q", ns)
+	}
+	volKey := ns + "/" + strings.TrimSpace(volumeName)
+	c.mu.RLock()
+	bySubpath := c.volumeArtifacts[volKey]
+	artifacts := make([]VolumeScanArtifact, 0, len(bySubpath))
+	for _, a := range bySubpath {
+		artifacts = append(artifacts, cloneVolumeScanArtifact(a))
+	}
+	var nodes []string
+	if len(c.scanNodes) > 0 {
+		nodes = cloneStrings(c.scanNodes)
+	} else {
+		nodes = []string{"stub-gpu-node-0", "stub-gpu-node-1"}
+	}
+	c.mu.RUnlock()
+	sort.Slice(artifacts, func(i, j int) bool {
+		return artifacts[i].TargetSubpath < artifacts[j].TargetSubpath
+	})
+	return artifacts, nodes, nil
+}
+
+func sanitizeJobStatus(st JobStatus) JobStatus {
+	if st.FailureDetail != "" {
+		sanitized, _ := truncateUTF8(redact.Sanitize(st.FailureDetail), int(MaxPodLogBytes))
+		st.FailureDetail = sanitized
+	}
+	if st.Message != "" {
+		st.Message = redact.Sanitize(st.Message)
+	}
+	return st
+}
+
+func cloneVolumeScanArtifact(a VolumeScanArtifact) VolumeScanArtifact {
+	a.Nodes = uniqueSortedStrings(a.Nodes)
+	return a
+}
+
+func validateCacheSubpath(subpath string) error {
+	if subpath == "" {
+		return errors.New("target subpath is required")
+	}
+	if strings.HasPrefix(subpath, "/") || strings.HasSuffix(subpath, "/") {
+		return fmt.Errorf("invalid target subpath %q: must be relative without leading or trailing slash", subpath)
+	}
+	if strings.Contains(subpath, "\\") || strings.ContainsRune(subpath, '\x00') || strings.Contains(subpath, "..") {
+		return fmt.Errorf("invalid target subpath %q: forbidden path sequence", subpath)
+	}
+	for i := 0; i < len(subpath); i++ {
+		ch := subpath[i]
+		isValid := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == '-' || ch == '/'
+		if !isValid {
+			return fmt.Errorf("invalid target subpath %q: disallowed character", subpath)
+		}
+	}
+	for _, seg := range strings.Split(subpath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid target subpath %q: invalid path segment", subpath)
+		}
+	}
 	return nil
 }
 

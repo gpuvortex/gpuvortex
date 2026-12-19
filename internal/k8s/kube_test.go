@@ -15,6 +15,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1070,5 +1071,426 @@ func TestEvaluatePlacementPreflightHeterogeneousRoleDemands(t *testing.T) {
 	})
 	if resSmall.FitsNow == nil || *resSmall.FitsNow || resSmall.AggregateCapacityFits == nil || *resSmall.AggregateCapacityFits {
 		t.Fatalf("expected aggregate capacity failure on [4], got %+v", resSmall)
+	}
+}
+
+func TestKubeClientModelCacheJobLifecycleAndSafety(t *testing.T) {
+	ctx := context.Background()
+	client, typed, _ := newFakeKubeClient()
+
+	// Reject non-storage namespace and unsafe subpaths.
+	if _, err := client.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "bad-ns",
+		Namespace:     "default",
+		Operation:     "download",
+		VolumeName:    "weights",
+		VolumeKind:    "pvc",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+	}); err == nil {
+		t.Fatal("expected RunModelCacheJob to reject non-storage namespace")
+	}
+	for _, bad := range []string{"", "/abs", "models/../escape", "models\\bad", "models/bad;id"} {
+		if _, err := client.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+			JobName:       "bad-path",
+			Namespace:     "gpuvortex-storage",
+			Operation:     "download",
+			VolumeName:    "weights",
+			VolumeKind:    "pvc",
+			RepoID:        "Qwen/Qwen3-8B",
+			Revision:      "main",
+			TargetSubpath: bad,
+		}); err == nil {
+			t.Fatalf("expected RunModelCacheJob to reject unsafe subpath %q", bad)
+		}
+	}
+
+	// Download Job on PVC applies ONLY safe static tolerations and optional gpuvortex-hf-token secretKeyRef.
+	dlStatus, err := client.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "gv-cache-dl-1",
+		Namespace:     "gpuvortex-storage",
+		Operation:     "download",
+		VolumeName:    "weights-pvc",
+		VolumeKind:    "pvc",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+		StaticTolerations: []NodeTaint{
+			{Key: "nvidia.com/gpu", Value: "present", Effect: "NoSchedule"},
+			{Key: "node.kubernetes.io/disk-pressure", Effect: "NoSchedule"},
+			{Key: "maintenance", Value: "drain", Effect: "NoExecute"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunModelCacheJob download pvc: %v", err)
+	}
+	if dlStatus.Phase != "pending" {
+		t.Fatalf("expected pending initial status, got %+v", dlStatus)
+	}
+	job, err := typed.BatchV1().Jobs("gpuvortex-storage").Get(ctx, "gv-cache-dl-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get created download job: %v", err)
+	}
+	if len(job.Spec.Template.Spec.Tolerations) != 1 || job.Spec.Template.Spec.Tolerations[0].Key != "nvidia.com/gpu" {
+		t.Fatalf("expected only safe static toleration, got %+v", job.Spec.Template.Spec.Tolerations)
+	}
+	if job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim == nil || job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "weights-pvc" {
+		t.Fatalf("expected PVC volume mount, got %+v", job.Spec.Template.Spec.Volumes)
+	}
+	foundHFSecret := false
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "HF_TOKEN" && env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			ref := env.ValueFrom.SecretKeyRef
+			if ref.Name == "gpuvortex-hf-token" && ref.Key == "HF_TOKEN" && ref.Optional != nil && *ref.Optional {
+				foundHFSecret = true
+			}
+		}
+	}
+	if !foundHFSecret {
+		t.Fatalf("expected optional gpuvortex-hf-token secretKeyRef env var, got %+v", job.Spec.Template.Spec.Containers[0].Env)
+	}
+
+	// Download Job on local-disk uses hostPath.
+	if _, err := client.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "gv-cache-dl-local",
+		Namespace:     "gpuvortex-storage",
+		Operation:     "download",
+		VolumeName:    "nvme-local",
+		VolumeKind:    "local-disk",
+		VolumePath:    "/mnt/nvme-cache",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+	}); err != nil {
+		t.Fatalf("RunModelCacheJob download local-disk: %v", err)
+	}
+	localJob, err := typed.BatchV1().Jobs("gpuvortex-storage").Get(ctx, "gv-cache-dl-local", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get local download job: %v", err)
+	}
+	if localJob.Spec.Template.Spec.Volumes[0].HostPath == nil || localJob.Spec.Template.Spec.Volumes[0].HostPath.Path != "/mnt/nvme-cache" {
+		t.Fatalf("expected local-disk hostPath /mnt/nvme-cache, got %+v", localJob.Spec.Template.Spec.Volumes)
+	}
+
+	// Delete Job checks realpath + symlink refusal and does NOT mount HF_TOKEN secret.
+	if _, err := client.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "gv-cache-rm-1",
+		Namespace:     "gpuvortex-storage",
+		Operation:     "delete",
+		VolumeName:    "weights-pvc",
+		VolumeKind:    "pvc",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+	}); err != nil {
+		t.Fatalf("RunModelCacheJob delete: %v", err)
+	}
+	rmJob, err := typed.BatchV1().Jobs("gpuvortex-storage").Get(ctx, "gv-cache-rm-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get delete job: %v", err)
+	}
+	cmd := strings.Join(rmJob.Spec.Template.Spec.Containers[0].Command, "\n")
+	if !strings.Contains(cmd, "realpath") || !strings.Contains(cmd, "-L") {
+		t.Fatalf("expected delete job script to guard against symlinks and path escape:\n%s", cmd)
+	}
+	for _, env := range rmJob.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "HF_TOKEN" {
+			t.Fatal("delete job must not mount HF_TOKEN secret")
+		}
+	}
+
+	// Status transitions: running -> succeeded -> not_found.
+	job.Status.Active = 1
+	_, _ = typed.BatchV1().Jobs("gpuvortex-storage").UpdateStatus(ctx, job, metav1.UpdateOptions{})
+	if st, err := client.GetJobStatus(ctx, "", "gpuvortex-storage", "gv-cache-dl-1"); err != nil || st.Phase != "running" {
+		t.Fatalf("expected running job status, got %+v err=%v", st, err)
+	}
+	job.Status.Active = 0
+	job.Status.Succeeded = 1
+	if job.Annotations == nil {
+		job.Annotations = map[string]string{}
+	}
+	job.Annotations[annotationSizeBytes] = "123456"
+	_, _ = typed.BatchV1().Jobs("gpuvortex-storage").Update(ctx, job, metav1.UpdateOptions{})
+	if st, err := client.GetJobStatus(ctx, "", "gpuvortex-storage", "gv-cache-dl-1"); err != nil || st.Phase != "succeeded" || st.SizeBytes != 123456 {
+		t.Fatalf("expected succeeded job status with sizeBytes=123456, got %+v err=%v", st, err)
+	}
+	if st, err := client.GetJobStatus(ctx, "", "gpuvortex-storage", "missing-job"); err != nil || st.Phase != "not_found" {
+		t.Fatalf("expected not_found for missing job, got %+v err=%v", st, err)
+	}
+
+	// DeleteJob uses background propagation and treats 404 as nil.
+	var sawBackground bool
+	typed.PrependReactor("delete", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if delAction, ok := action.(k8stesting.DeleteAction); ok {
+			opts := delAction.GetDeleteOptions()
+			if opts.PropagationPolicy != nil && *opts.PropagationPolicy == metav1.DeletePropagationBackground {
+				sawBackground = true
+			}
+		}
+		return false, nil, nil
+	})
+	if err := client.DeleteJob(ctx, "", "gpuvortex-storage", "gv-cache-dl-1"); err != nil {
+		t.Fatalf("DeleteJob: %v", err)
+	}
+	if !sawBackground {
+		t.Fatal("expected DeleteJob to use DeletePropagationBackground")
+	}
+	if err := client.DeleteJob(ctx, "", "gpuvortex-storage", "gv-cache-dl-1"); err != nil {
+		t.Fatalf("expected DeleteJob 404 treated as success, got %v", err)
+	}
+}
+
+func TestKubeClientGetJobStatusFailedLogsRedactedAndCapped(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/batch/v1/namespaces/gpuvortex-storage/jobs/fail-job":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "fail-job", Namespace: "gpuvortex-storage"},
+				Status: batchv1.JobStatus{
+					Failed: 1,
+					Conditions: []batchv1.JobCondition{
+						{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "BackoffLimitExceeded HF_TOKEN=hf_jobcondsecret999"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/gpuvortex-storage/pods":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "fail-job-pod",
+							Namespace: "gpuvortex-storage",
+							Labels:    map[string]string{"job-name": "fail-job"},
+						},
+						Spec: corev1.PodSpec{NodeName: "gpu-node-9"},
+						Status: corev1.PodStatus{
+							ContainerStatuses: []corev1.ContainerStatus{
+								{
+									Name: "model-cache",
+									State: corev1.ContainerState{
+										Terminated: &corev1.ContainerStateTerminated{
+											Reason:   "Error",
+											ExitCode: 1,
+											Message:  "Authorization: Bearer pod-msg-secret-123",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/fail-job-pod/log"):
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("download failed HF_TOKEN=hf_realfailedtoken1234 Authorization: Bearer supersecretbearer99 https://u:pass99@hf.local/repo\n" + strings.Repeat("a", 70000)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("NewForConfig: %v", err)
+	}
+	client := NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (ClientBundle, error) {
+		return ClientBundle{Typed: cs}, nil
+	})
+
+	st, err := client.GetJobStatus(ctx, "", "gpuvortex-storage", "fail-job")
+	if err != nil {
+		t.Fatalf("GetJobStatus failed job: %v", err)
+	}
+	if st.Phase != "failed" || st.NodeName != "gpu-node-9" {
+		t.Fatalf("unexpected failed job status: %+v", st)
+	}
+	if len(st.FailureDetail) > int(MaxPodLogBytes) {
+		t.Fatalf("expected FailureDetail capped at %d bytes, got %d", MaxPodLogBytes, len(st.FailureDetail))
+	}
+	for _, secret := range []string{"hf_jobcondsecret999", "pod-msg-secret-123", "hf_realfailedtoken1234", "supersecretbearer99", "u:pass99@"} {
+		if strings.Contains(st.FailureDetail, secret) {
+			t.Fatalf("FailureDetail leaked secret %q", secret)
+		}
+	}
+	if !strings.Contains(st.FailureDetail, "[REDACTED_HF_TOKEN]") || !strings.Contains(st.FailureDetail, "Bearer [REDACTED]") {
+		t.Fatalf("expected redaction markers in FailureDetail: %.300q", st.FailureDetail)
+	}
+}
+
+func TestKubeClientScanStorageVolumeAnd403Fallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	client, typed, _ := newFakeKubeClient(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
+		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "shared-nfs", Namespace: "gpuvortex-storage"}},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "dl-qwen",
+				Namespace:         "gpuvortex-storage",
+				CreationTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+				Labels: map[string]string{
+					labelDomain:    storageDomainLabelValue,
+					labelOperation: "download",
+					labelVolume:    "shared-nfs",
+				},
+				Annotations: map[string]string{
+					annotationVolumeName:    "shared-nfs",
+					annotationRepoID:        "Qwen/Qwen3-8B",
+					annotationRevision:      "main",
+					annotationTargetSubpath: "models/Qwen--Qwen3-8B/main",
+					annotationSizeBytes:     "8192",
+				},
+			},
+			Status: batchv1.JobStatus{Succeeded: 1},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dl-qwen-pod",
+				Namespace: "gpuvortex-storage",
+				Labels: map[string]string{
+					labelDomain: storageDomainLabelValue,
+					"job-name":  "dl-qwen",
+				},
+			},
+			Spec: corev1.PodSpec{NodeName: "node-a"},
+		},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "dl-old",
+				Namespace:         "gpuvortex-storage",
+				CreationTimestamp: metav1.NewTime(now.Add(-4 * time.Minute)),
+				Labels: map[string]string{
+					labelDomain:    storageDomainLabelValue,
+					labelOperation: "download",
+					labelVolume:    "shared-nfs",
+				},
+				Annotations: map[string]string{
+					annotationVolumeName:    "shared-nfs",
+					annotationRepoID:        "org/old",
+					annotationRevision:      "main",
+					annotationTargetSubpath: "models/org--old/main",
+				},
+			},
+			Status: batchv1.JobStatus{Succeeded: 1},
+		},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "rm-old",
+				Namespace:         "gpuvortex-storage",
+				CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+				Labels: map[string]string{
+					labelDomain:    storageDomainLabelValue,
+					labelOperation: "delete",
+					labelVolume:    "shared-nfs",
+				},
+				Annotations: map[string]string{
+					annotationVolumeName:    "shared-nfs",
+					annotationRepoID:        "org/old",
+					annotationRevision:      "main",
+					annotationTargetSubpath: "models/org--old/main",
+				},
+			},
+			Status: batchv1.JobStatus{Succeeded: 1},
+		},
+	)
+
+	artifacts, nodes, err := client.ScanStorageVolume(ctx, "", "gpuvortex-storage", "shared-nfs", "nfs", "/mnt/nfs")
+	if err != nil {
+		t.Fatalf("ScanStorageVolume: %v", err)
+	}
+	if len(nodes) != 2 || nodes[0] != "node-a" || nodes[1] != "node-b" {
+		t.Fatalf("expected sorted scanned nodes [node-a node-b], got %v", nodes)
+	}
+	if len(artifacts) != 2 {
+		t.Fatalf("expected 2 artifacts tracked, got %+v", artifacts)
+	}
+	if !artifacts[0].Present || artifacts[0].SizeBytes != 8192 || len(artifacts[0].Nodes) != 1 || artifacts[0].Nodes[0] != "node-a" {
+		t.Fatalf("unexpected present artifact: %+v", artifacts[0])
+	}
+	if artifacts[1].Present {
+		t.Fatalf("expected deleted artifact Present=false, got %+v", artifacts[1])
+	}
+
+	// Graceful 403 degradation when listing nodes/jobs is forbidden.
+	typed.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("denied"))
+	})
+	typed.PrependReactor("list", "jobs", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "", errors.New("denied"))
+	})
+	degradedArtifacts, degradedNodes, err := client.ScanStorageVolume(ctx, "", "gpuvortex-storage", "shared-nfs", "nfs", "/mnt/nfs")
+	if err != nil {
+		t.Fatalf("expected graceful 403 fallback on ScanStorageVolume, got %v", err)
+	}
+	if len(degradedArtifacts) != 0 || len(degradedNodes) != 0 {
+		t.Fatalf("expected empty fallback results on 403, got artifacts=%+v nodes=%v", degradedArtifacts, degradedNodes)
+	}
+}
+
+func TestStubClientModelCacheJobParity(t *testing.T) {
+	ctx := context.Background()
+	stub := NewStubClient()
+
+	// Default fast completion populates artifact for ScanStorageVolume.
+	st, err := stub.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "dl-1",
+		Namespace:     "gpuvortex-storage",
+		Operation:     "download",
+		VolumeName:    "vol-1",
+		VolumeKind:    "nfs",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+	})
+	if err != nil || st.Phase != "succeeded" || st.SizeBytes <= 0 {
+		t.Fatalf("unexpected default stub download status: %+v err=%v", st, err)
+	}
+	artifacts, nodes, err := stub.ScanStorageVolume(ctx, "", "gpuvortex-storage", "vol-1", "nfs", "/mnt/nfs")
+	if err != nil || len(artifacts) != 1 || !artifacts[0].Present || len(nodes) != 2 {
+		t.Fatalf("unexpected stub scan output: artifacts=%+v nodes=%v err=%v", artifacts, nodes, err)
+	}
+
+	// Controllable failed state redacts raw secrets.
+	stub.SetJobStatus("gpuvortex-storage", "dl-fail", JobStatus{
+		Phase:         "failed",
+		Failed:        1,
+		FailureDetail: "err HF_TOKEN=hf_stubrawtoken123456 Bearer rawbearer99",
+	})
+	gotFail, err := stub.GetJobStatus(ctx, "", "gpuvortex-storage", "dl-fail")
+	if err != nil || gotFail.Phase != "failed" {
+		t.Fatalf("unexpected failed stub status: %+v err=%v", gotFail, err)
+	}
+	if strings.Contains(gotFail.FailureDetail, "hf_stubrawtoken123456") || strings.Contains(gotFail.FailureDetail, "rawbearer99") || !strings.Contains(gotFail.FailureDetail, "[REDACTED_HF_TOKEN]") {
+		t.Fatalf("expected redacted stub failureDetail, got %q", gotFail.FailureDetail)
+	}
+
+	// Delete removes artifact and job.
+	if err := stub.DeleteJob(ctx, "", "gpuvortex-storage", "dl-fail"); err != nil {
+		t.Fatalf("stub DeleteJob: %v", err)
+	}
+	if missing, err := stub.GetJobStatus(ctx, "", "gpuvortex-storage", "dl-fail"); err != nil || missing.Phase != "not_found" {
+		t.Fatalf("expected not_found after DeleteJob, got %+v err=%v", missing, err)
+	}
+	if _, err := stub.RunModelCacheJob(ctx, "", ModelCacheJobRequest{
+		JobName:       "rm-1",
+		Namespace:     "gpuvortex-storage",
+		Operation:     "delete",
+		VolumeName:    "vol-1",
+		VolumeKind:    "nfs",
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		TargetSubpath: "models/Qwen--Qwen3-8B/main",
+	}); err != nil {
+		t.Fatalf("stub delete job: %v", err)
+	}
+	afterDel, _, err := stub.ScanStorageVolume(ctx, "", "gpuvortex-storage", "vol-1", "nfs", "/mnt/nfs")
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("expected 0 artifacts after delete job, got %+v err=%v", afterDel, err)
 	}
 }

@@ -360,3 +360,58 @@ test('runtime config dry-run diff, live patch, and pod/event/log diagnostics dra
 
   assertCleanRuntime(tracker);
 });
+
+test('storage volume scan, model cache job status, model delete, and volume teardown', async ({ page }) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('cache-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('cache-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await expect(page.getByText('No storage volumes yet')).toBeVisible();
+
+  await page.locator('#vol-name').fill('nfs-cache-e2e');
+  await page.locator('#vol-kind').selectOption('nfs');
+  await page.locator('#vol-path').fill('/mnt/nfs-cache');
+  await page.getByRole('button', { name: 'Create Volume' }).click();
+
+  const volumesPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Storage Volumes' }) });
+  await expect(volumesPanel.getByText('nfs-cache-e2e', { exact: true })).toBeVisible();
+  await expect(volumesPanel.getByText('Not scanned yet')).toBeVisible();
+
+  await page.locator('#cache-repo').fill('Qwen/Qwen3-8B');
+  await page.getByRole('button', { name: 'Download to Cache' }).click();
+
+  const modelsPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Cached Models' }) });
+  await expect(modelsPanel.getByText('Qwen/Qwen3-8B@main')).toBeVisible();
+  await expect(modelsPanel.getByText('Ready', { exact: true })).toBeVisible();
+  await expect(modelsPanel.getByText(/job: gv-cache-dl-/)).toBeVisible();
+
+  // Scan volume updates feedback banner and lastScanAt timestamp.
+  await volumesPanel.getByRole('button', { name: 'Scan volume nfs-cache-e2e' }).click();
+  await expect(page.getByRole('status')).toContainText('Scanned nfs-cache-e2e:');
+  await expect(volumesPanel.getByText('Not scanned yet')).toHaveCount(0);
+  await expect(volumesPanel.getByText(/Last scan: \d{4}-\d{2}-\d{2}/)).toBeVisible();
+
+  // Delete model cache entry without removing the volume.
+  await modelsPanel.getByRole('button', { name: 'Delete cached model Qwen/Qwen3-8B@main' }).click();
+  await expect(modelsPanel.getByText('No cached models yet')).toBeVisible();
+  await expect(volumesPanel.getByText('nfs-cache-e2e', { exact: true })).toBeVisible();
+
+  // Delete volume and cluster cleanly.
+  await volumesPanel.getByRole('button', { name: 'Delete volume nfs-cache-e2e' }).click();
+  await expect(volumesPanel.getByText('No storage volumes yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster cache-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});

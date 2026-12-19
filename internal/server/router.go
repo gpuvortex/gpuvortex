@@ -60,9 +60,11 @@ func NewRouter(
 
 	protected.HandleFunc("GET /api/v1/storage/volumes", storageHandler.ListVolumes)
 	protected.HandleFunc("POST /api/v1/storage/volumes", storageHandler.CreateVolume)
+	protected.HandleFunc("POST /api/v1/storage/volumes/{id}/scan", storageHandler.ScanVolume)
 	protected.HandleFunc("DELETE /api/v1/storage/volumes/{id}", storageHandler.DeleteVolume)
 	protected.HandleFunc("GET /api/v1/storage/models", storageHandler.ListModels)
 	protected.HandleFunc("POST /api/v1/storage/models", storageHandler.CreateModel)
+	protected.HandleFunc("DELETE /api/v1/storage/models/{id}", storageHandler.DeleteModel)
 
 	protected.HandleFunc("GET /api/v1/telemetry/overview", telemetryHandler.Overview)
 

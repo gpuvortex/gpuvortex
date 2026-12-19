@@ -225,6 +225,8 @@ export interface VolumeRecord {
   namespace: string;
   capacity: string;
   path: string;
+  status?: string;
+  lastScanAt?: string;
   createdAt: string;
 }
 
@@ -235,7 +237,39 @@ export interface ModelCacheRecord {
   repoId: string;
   revision: string;
   status: string;
+  jobName?: string;
+  sizeBytes?: number;
+  failureDetail?: string;
+  scannedNodes?: string[];
+  updatedAt?: string;
   createdAt: string;
+}
+
+export interface DeleteModelCacheResponse {
+  deleted: boolean;
+  id: string;
+  sharedSourcePreserved: boolean;
+  jobName: string;
+}
+
+export interface VolumeScanArtifact {
+  repoId: string;
+  revision: string;
+  targetSubpath: string;
+  sizeBytes: number;
+  present: boolean;
+  nodes: string[];
+}
+
+export interface VolumeScanResponse {
+  volume: VolumeRecord;
+  scannedAt: string;
+  scannedNodes: string[];
+  artifacts: VolumeScanArtifact[];
+  updatedEntries: number;
+  healedCount: number;
+  staleCount: number;
+  items: ModelCacheRecord[];
 }
 
 export interface TelemetryOverview {
@@ -500,8 +534,12 @@ export const api = {
   }) => request<VolumeRecord>('/api/v1/storage/volumes', { method: 'POST', body: JSON.stringify(payload) }),
   deleteVolume: (id: string) =>
     request<{ deleted: string }>(`/api/v1/storage/volumes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  scanStorageVolume: (id: string) =>
+    request<VolumeScanResponse>(`/api/v1/storage/volumes/${encodeURIComponent(id)}/scan`, { method: 'POST' }),
   listModels: () => request<{ items: ModelCacheRecord[] }>('/api/v1/storage/models'),
   createModel: (payload: { clusterId: string; volumeId: string; repoId: string; revision: string }) =>
     request<ModelCacheRecord>('/api/v1/storage/models', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteModelCache: (id: string) =>
+    request<DeleteModelCacheResponse>(`/api/v1/storage/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   telemetryOverview: () => request<TelemetryOverview>('/api/v1/telemetry/overview'),
 };

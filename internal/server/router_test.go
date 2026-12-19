@@ -1158,3 +1158,185 @@ func TestRuntimeConfigDiagnoseAndLogsEndpoints(t *testing.T) {
 		t.Fatalf("expected 403 rbac_forbidden on forbidden logs, got %d: %s", log403.Code, log403.Body.String())
 	}
 }
+
+func TestModelCacheJobsScanDeleteAndStorageIsolation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "storage-jobs.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer st.Close()
+
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-0"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-blocked"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{
+					{Key: "node.kubernetes.io/unschedulable", Effect: corev1.TaintEffectNoSchedule},
+				},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("phase1-pr14-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	// New endpoints require admin authentication.
+	if res := doJSON(t, h, http.MethodDelete, "/api/v1/storage/models/mdl-1", "", nil); res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 deleting model without token, got %d", res.Code)
+	}
+	if res := doJSON(t, h, http.MethodPost, "/api/v1/storage/volumes/vol-1/scan", "", nil); res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 scanning volume without token, got %d", res.Code)
+	}
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "storage-cls"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+	volRes := doJSON(t, h, http.MethodPost, "/api/v1/storage/volumes", tok.Token, map[string]string{
+		"clusterId": cls.ID,
+		"name":      "shared-nfs-vol",
+		"kind":      "nfs",
+		"capacity":  "200Gi",
+		"path":      "/mnt/nfs",
+	})
+	if volRes.Code != http.StatusCreated {
+		t.Fatalf("create volume: %d %s", volRes.Code, volRes.Body.String())
+	}
+	var vol store.VolumeRecord
+	_ = json.Unmarshal(volRes.Body.Bytes(), &vol)
+
+	mdlRes := doJSON(t, h, http.MethodPost, "/api/v1/storage/models", tok.Token, map[string]string{
+		"clusterId": cls.ID,
+		"volumeId":  vol.ID,
+		"repoId":    "Qwen/Qwen3-8B",
+		"revision":  "main",
+	})
+	if mdlRes.Code != http.StatusCreated {
+		t.Fatalf("create model cache: %d %s", mdlRes.Code, mdlRes.Body.String())
+	}
+	var mdl store.ModelCacheRecord
+	_ = json.Unmarshal(mdlRes.Body.Bytes(), &mdl)
+	if mdl.Status != "pending" || mdl.JobName == "" {
+		t.Fatalf("expected pending model cache with real jobName, got %+v", mdl)
+	}
+
+	// Verify real batch/v1 Job in gpuvortex-storage with optional gpuvortex-hf-token and safe static tolerations only.
+	job, err := typed.BatchV1().Jobs("gpuvortex-storage").Get(ctx, mdl.JobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected batch/v1 job %s in gpuvortex-storage: %v", mdl.JobName, err)
+	}
+	if len(job.Spec.Template.Spec.Tolerations) != 1 || job.Spec.Template.Spec.Tolerations[0].Key != "nvidia.com/gpu" {
+		t.Fatalf("expected only safe static toleration on cache job, got %+v", job.Spec.Template.Spec.Tolerations)
+	}
+	foundHFSecret := false
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "HF_TOKEN" && env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			ref := env.ValueFrom.SecretKeyRef
+			if ref.Name == "gpuvortex-hf-token" && ref.Key == "HF_TOKEN" && ref.Optional != nil && *ref.Optional {
+				foundHFSecret = true
+			}
+		}
+	}
+	if !foundHFSecret {
+		t.Fatalf("expected optional gpuvortex-hf-token secretKeyRef on cache job, got %+v", job.Spec.Template.Spec.Containers[0].Env)
+	}
+
+	// Transition Job to succeeded and verify GET /api/v1/storage/models reconciles to ready.
+	job.Status.Succeeded = 1
+	if job.Annotations == nil {
+		job.Annotations = map[string]string{}
+	}
+	job.Annotations["gpuvortex.ai/size-bytes"] = "2048"
+	if _, err := typed.BatchV1().Jobs("gpuvortex-storage").Update(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update job status: %v", err)
+	}
+	listRes := doJSON(t, h, http.MethodGet, "/api/v1/storage/models", tok.Token, nil)
+	if listRes.Code != http.StatusOK || !strings.Contains(listRes.Body.String(), `"status":"ready"`) || !strings.Contains(listRes.Body.String(), `"sizeBytes":2048`) {
+		t.Fatalf("expected reconciled ready model with sizeBytes=2048, got %d %s", listRes.Code, listRes.Body.String())
+	}
+
+	// Scan volume updates lastScanAt.
+	scanRes := doJSON(t, h, http.MethodPost, "/api/v1/storage/volumes/"+vol.ID+"/scan", tok.Token, nil)
+	if scanRes.Code != http.StatusOK || !strings.Contains(scanRes.Body.String(), `"lastScanAt":"`) {
+		t.Fatalf("expected 200 scan response with lastScanAt, got %d %s", scanRes.Code, scanRes.Body.String())
+	}
+
+	// Creating and deleting a deployment never touches gpuvortex-storage volumes or cached models.
+	depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":               "cache-consumer",
+		"clusterId":          cls.ID,
+		"model":              "Qwen/Qwen3-8B",
+		"modelCacheVolumeId": vol.ID,
+	})
+	if depRes.Code != http.StatusCreated {
+		t.Fatalf("create deployment: %d %s", depRes.Code, depRes.Body.String())
+	}
+	var dep store.DeploymentRecord
+	_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+	delDep := doJSON(t, h, http.MethodDelete, "/api/v1/deployments/"+dep.ID, tok.Token, nil)
+	if delDep.Code != http.StatusOK {
+		t.Fatalf("delete deployment: %d %s", delDep.Code, delDep.Body.String())
+	}
+	if _, ok, _ := st.GetVolume(ctx, vol.ID); !ok {
+		t.Fatal("deleting deployment must never delete storage volume")
+	}
+	if _, ok, _ := st.GetModelCache(ctx, mdl.ID); !ok {
+		t.Fatal("deleting deployment must never delete cached model")
+	}
+
+	// Deleting the model cache removes only the model entry and preserves the volume.
+	delMdl := doJSON(t, h, http.MethodDelete, "/api/v1/storage/models/"+mdl.ID, tok.Token, nil)
+	if delMdl.Code != http.StatusOK || !strings.Contains(delMdl.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete model cache: %d %s", delMdl.Code, delMdl.Body.String())
+	}
+	if _, ok, _ := st.GetVolume(ctx, vol.ID); !ok {
+		t.Fatal("deleting model cache must never delete storage volume")
+	}
+	if _, err := typed.CoreV1().PersistentVolumeClaims("gpuvortex-storage").Get(ctx, "shared-nfs-vol", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected PVC preserved after deleting model cache: %v", err)
+	}
+}

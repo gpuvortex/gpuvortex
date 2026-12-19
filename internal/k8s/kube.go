@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/redact"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -960,6 +962,669 @@ func (c *KubeClient) DeletePVC(ctx context.Context, target ClusterTarget, namesp
 		return fmt.Errorf("delete pvc %s/%s: %w", ns, name, err)
 	}
 	return nil
+}
+
+const (
+	modelCacheImage          = "python:3.11-slim"
+	modelCacheDeleteImage    = "alpine:3.21"
+	defaultHFSecretName      = "gpuvortex-hf-token"
+	defaultLocalVolumePath   = "/mnt/models"
+	modelCacheMountPath      = "/cache"
+	annotationVolumeName     = "gpuvortex.ai/volume-name"
+	annotationRepoID         = "gpuvortex.ai/repo-id"
+	annotationRevision       = "gpuvortex.ai/revision"
+	annotationTargetSubpath  = "gpuvortex.ai/target-subpath"
+	annotationSizeBytes      = "gpuvortex.ai/size-bytes"
+	labelDomain              = "gpuvortex.ai/domain"
+	labelOperation           = "gpuvortex.ai/operation"
+	labelVolume              = "gpuvortex.ai/volume"
+	storageDomainLabelValue  = "storage"
+	modelCacheDownloadScript = `set -eu
+root="$(realpath "$CACHE_ROOT")"
+rel="$TARGET_SUBPATH"
+case "$rel" in
+  ""|/*|*..*|*\\*)
+    echo "refusing unsafe target subpath" >&2
+    exit 1
+    ;;
+esac
+cur="$root"
+IFS='/'
+for seg in $rel; do
+  if [ -z "$seg" ] || [ "$seg" = "." ] || [ "$seg" = ".." ]; then
+    echo "refusing unsafe path segment" >&2
+    exit 1
+  fi
+  cur="$cur/$seg"
+  if [ -L "$cur" ]; then
+    echo "refusing symlink path component: $cur" >&2
+    exit 1
+  fi
+done
+unset IFS
+mkdir -p -- "$cur"
+resolved="$(realpath "$cur")"
+case "$resolved" in
+  "$root"/*) ;;
+  *)
+    echo "refusing resolved path outside cache root" >&2
+    exit 1
+    ;;
+esac
+python3 -c '
+import os, sys
+from huggingface_hub import snapshot_download
+target = sys.argv[1]
+snapshot_download(
+    repo_id=os.environ["HF_REPO_ID"],
+    revision=os.environ.get("HF_REVISION") or "main",
+    local_dir=target,
+    token=os.environ.get("HF_TOKEN") or None,
+)
+' "$resolved"
+`
+	modelCacheDeleteScript = `set -eu
+root="$(realpath "$CACHE_ROOT")"
+rel="$TARGET_SUBPATH"
+case "$rel" in
+  ""|/*|*..*|*\\*)
+    echo "refusing unsafe target subpath" >&2
+    exit 1
+    ;;
+esac
+cur="$root"
+IFS='/'
+for seg in $rel; do
+  if [ -z "$seg" ] || [ "$seg" = "." ] || [ "$seg" = ".." ]; then
+    echo "refusing unsafe path segment" >&2
+    exit 1
+  fi
+  cur="$cur/$seg"
+  if [ -L "$cur" ]; then
+    echo "refusing symlink path component: $cur" >&2
+    exit 1
+  fi
+done
+unset IFS
+if [ ! -e "$cur" ]; then
+  exit 0
+fi
+if [ -L "$cur" ]; then
+  echo "refusing symlink target" >&2
+  exit 1
+fi
+resolved="$(realpath "$cur")"
+case "$resolved" in
+  "$root"/*) ;;
+  *)
+    echo "refusing resolved path outside cache root" >&2
+    exit 1
+    ;;
+esac
+rm -rf -- "$resolved"
+`
+)
+
+func (c *KubeClient) validateStorageNamespace(namespace string) (string, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = c.storageNamespace
+	}
+	if ns != c.storageNamespace {
+		return "", fmt.Errorf("refusing to operate on non-storage namespace %q (expected %q)", ns, c.storageNamespace)
+	}
+	return ns, nil
+}
+
+func (c *KubeClient) RunModelCacheJob(ctx context.Context, kubeconfig string, req ModelCacheJobRequest) (JobStatus, error) {
+	ns, err := c.validateStorageNamespace(req.Namespace)
+	if err != nil {
+		return JobStatus{}, err
+	}
+	jobName := strings.TrimSpace(req.JobName)
+	if jobName == "" {
+		return JobStatus{}, errors.New("job name is required")
+	}
+	op := strings.TrimSpace(req.Operation)
+	if op != "download" && op != "delete" {
+		return JobStatus{}, fmt.Errorf("unsupported model cache job operation %q", op)
+	}
+	volName := strings.TrimSpace(req.VolumeName)
+	if volName == "" {
+		return JobStatus{}, errors.New("volume name is required")
+	}
+	if err := validateCacheSubpath(req.TargetSubpath); err != nil {
+		return JobStatus{}, err
+	}
+
+	volSource, err := buildModelCacheVolumeSource(req.VolumeKind, volName, req.VolumePath)
+	if err != nil {
+		return JobStatus{}, err
+	}
+
+	if err := c.EnsureNamespace(ctx, ClusterTarget{Kubeconfig: kubeconfig}, ns, map[string]string{
+		labelDomain: storageDomainLabelValue,
+	}); err != nil {
+		return JobStatus{}, err
+	}
+
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return JobStatus{}, err
+	}
+
+	safeTaints := FilterSafeStaticTolerations(req.StaticTolerations)
+	tolerations := make([]corev1.Toleration, 0, len(safeTaints))
+	for _, t := range safeTaints {
+		tol := corev1.Toleration{
+			Key:    t.Key,
+			Effect: corev1.TaintEffect(t.Effect),
+		}
+		if t.Value != "" {
+			tol.Operator = corev1.TolerationOpEqual
+			tol.Value = t.Value
+		} else {
+			tol.Operator = corev1.TolerationOpExists
+		}
+		tolerations = append(tolerations, tol)
+	}
+
+	revision := strings.TrimSpace(req.Revision)
+	if revision == "" {
+		revision = "main"
+	}
+	env := []corev1.EnvVar{
+		{Name: "CACHE_ROOT", Value: modelCacheMountPath},
+		{Name: "TARGET_SUBPATH", Value: req.TargetSubpath},
+		{Name: "HF_REPO_ID", Value: req.RepoID},
+		{Name: "HF_REVISION", Value: revision},
+	}
+
+	var (
+		image        string
+		command      []string
+		backoffLimit int32
+	)
+	if op == "download" {
+		secretName := strings.TrimSpace(req.HFSecretName)
+		if secretName == "" {
+			secretName = defaultHFSecretName
+		}
+		optional := true
+		env = append(env, corev1.EnvVar{
+			Name: "HF_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
+					Key:                  "HF_TOKEN",
+					Optional:             &optional,
+				},
+			},
+		})
+		image = modelCacheImage
+		command = []string{"sh", "-eu", "-c", modelCacheDownloadScript}
+		backoffLimit = 1
+	} else {
+		image = modelCacheDeleteImage
+		command = []string{"sh", "-eu", "-c", modelCacheDeleteScript}
+		backoffLimit = 0
+	}
+
+	ttl := int32(3600)
+	labels := map[string]string{
+		managedByLabelKey: managedByLabelValue,
+		labelDomain:       storageDomainLabelValue,
+		labelOperation:    op,
+		labelVolume:       sanitizeLabelValue(volName),
+	}
+	annotations := map[string]string{
+		annotationVolumeName:    volName,
+		annotationRepoID:        req.RepoID,
+		annotationRevision:      revision,
+		annotationTargetSubpath: req.TargetSubpath,
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        jobName,
+			Namespace:   ns,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: batchv1.JobSpec{
+			BackoffLimit:            &backoffLimit,
+			TTLSecondsAfterFinished: &ttl,
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: labels,
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Tolerations:   tolerations,
+					Containers: []corev1.Container{
+						{
+							Name:    "model-cache",
+							Image:   image,
+							Command: command,
+							Env:     env,
+							VolumeMounts: []corev1.VolumeMount{
+								{
+									Name:      "model-cache",
+									MountPath: modelCacheMountPath,
+								},
+							},
+						},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name:         "model-cache",
+							VolumeSource: volSource,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	created, err := bundle.Typed.BatchV1().Jobs(ns).Create(ctx, job, metav1.CreateOptions{})
+	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return c.GetJobStatus(ctx, kubeconfig, ns, jobName)
+		}
+		return JobStatus{}, wrapKubeError("create model cache job "+ns+"/"+jobName, err)
+	}
+	return deriveJobStatus(created), nil
+}
+
+func (c *KubeClient) GetJobStatus(ctx context.Context, kubeconfig, namespace, jobName string) (JobStatus, error) {
+	ns, err := c.validateStorageNamespace(namespace)
+	if err != nil {
+		return JobStatus{}, err
+	}
+	name := strings.TrimSpace(jobName)
+	if name == "" {
+		return JobStatus{}, errors.New("job name is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return JobStatus{}, err
+	}
+	job, err := bundle.Typed.BatchV1().Jobs(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return JobStatus{
+				Name:      name,
+				Namespace: ns,
+				Phase:     "not_found",
+				Message:   "job not found",
+			}, nil
+		}
+		return JobStatus{}, wrapKubeError("get job "+ns+"/"+name, err)
+	}
+
+	st := deriveJobStatus(job)
+
+	var pods []corev1.Pod
+	if podList, podErr := bundle.Typed.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: "job-name=" + name,
+	}); podErr == nil {
+		pods = podList.Items
+		sort.Slice(pods, func(i, j int) bool {
+			return pods[i].Name < pods[j].Name
+		})
+		for _, p := range pods {
+			if st.NodeName == "" && strings.TrimSpace(p.Spec.NodeName) != "" {
+				st.NodeName = p.Spec.NodeName
+				break
+			}
+		}
+	}
+
+	if st.Phase == "failed" {
+		st.FailureDetail = c.collectJobFailureDetail(ctx, kubeconfig, ns, job, pods)
+	}
+	return sanitizeJobStatus(st), nil
+}
+
+func (c *KubeClient) collectJobFailureDetail(ctx context.Context, kubeconfig, namespace string, job *batchv1.Job, pods []corev1.Pod) string {
+	parts := make([]string, 0, 4)
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			if msg := strings.TrimSpace(cond.Message); msg != "" {
+				parts = append(parts, msg)
+			} else if reason := strings.TrimSpace(cond.Reason); reason != "" {
+				parts = append(parts, reason)
+			}
+		}
+	}
+
+	for _, pod := range pods {
+		for _, cond := range pod.Status.Conditions {
+			if cond.Status == corev1.ConditionFalse && strings.TrimSpace(cond.Message) != "" {
+				parts = append(parts, fmt.Sprintf("pod/%s %s: %s", pod.Name, cond.Type, strings.TrimSpace(cond.Message)))
+			}
+		}
+		for _, cs := range append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
+			if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+				msg := strings.TrimSpace(cs.State.Terminated.Message)
+				if msg != "" {
+					parts = append(parts, fmt.Sprintf("container/%s terminated (%s exit=%d): %s", cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode, msg))
+				} else {
+					parts = append(parts, fmt.Sprintf("container/%s terminated (%s exit=%d)", cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode))
+				}
+			} else if cs.State.Waiting != nil && strings.TrimSpace(cs.State.Waiting.Reason) != "" {
+				msg := strings.TrimSpace(cs.State.Waiting.Message)
+				if msg != "" {
+					parts = append(parts, fmt.Sprintf("container/%s waiting (%s): %s", cs.Name, cs.State.Waiting.Reason, msg))
+				} else {
+					parts = append(parts, fmt.Sprintf("container/%s waiting (%s)", cs.Name, cs.State.Waiting.Reason))
+				}
+			}
+		}
+		if logs, logErr := c.GetPodLogs(ctx, kubeconfig, namespace, pod.Name, "", 100, MaxPodLogBytes); logErr == nil && strings.TrimSpace(logs.Content) != "" {
+			parts = append(parts, strings.TrimSpace(logs.Content))
+		}
+	}
+
+	if len(parts) == 0 {
+		return "model cache job failed"
+	}
+	combined := strings.Join(parts, "\n")
+	sanitized := redact.Sanitize(combined)
+	capped, _ := truncateUTF8(sanitized, int(MaxPodLogBytes))
+	return capped
+}
+
+func (c *KubeClient) DeleteJob(ctx context.Context, kubeconfig, namespace, jobName string) error {
+	ns, err := c.validateStorageNamespace(namespace)
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(jobName)
+	if name == "" {
+		return errors.New("job name is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return err
+	}
+	propagation := metav1.DeletePropagationBackground
+	err = bundle.Typed.BatchV1().Jobs(ns).Delete(ctx, name, metav1.DeleteOptions{
+		PropagationPolicy: &propagation,
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return wrapKubeError("delete job "+ns+"/"+name, err)
+	}
+	return nil
+}
+
+func (c *KubeClient) ScanStorageVolume(ctx context.Context, kubeconfig, namespace, volumeName, volumeKind, _ string) ([]VolumeScanArtifact, []string, error) {
+	ns, err := c.validateStorageNamespace(namespace)
+	if err != nil {
+		return nil, nil, err
+	}
+	volName := strings.TrimSpace(volumeName)
+	if volName == "" {
+		return nil, nil, errors.New("volume name is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	scannedNodes := []string{}
+	if nodeList, nodeErr := bundle.Typed.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); nodeErr == nil {
+		names := make([]string, 0, len(nodeList.Items))
+		for _, n := range nodeList.Items {
+			names = append(names, n.Name)
+		}
+		scannedNodes = uniqueSortedStrings(names)
+	} else if !IsForbiddenError(nodeErr) && !apierrors.IsNotFound(nodeErr) {
+		return nil, nil, wrapKubeError("list nodes for volume scan", nodeErr)
+	}
+
+	if volumeKind == "pvc" || volumeKind == "nfs" {
+		if _, pvcErr := bundle.Typed.CoreV1().PersistentVolumeClaims(ns).Get(ctx, volName, metav1.GetOptions{}); pvcErr != nil {
+			if apierrors.IsNotFound(pvcErr) {
+				return []VolumeScanArtifact{}, scannedNodes, nil
+			}
+			if !IsForbiddenError(pvcErr) {
+				return nil, nil, wrapKubeError("get pvc for volume scan", pvcErr)
+			}
+		}
+	}
+
+	jobList, err := bundle.Typed.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: labelDomain + "=" + storageDomainLabelValue,
+	})
+	if err != nil {
+		if IsForbiddenError(err) || apierrors.IsNotFound(err) {
+			return []VolumeScanArtifact{}, scannedNodes, nil
+		}
+		return nil, nil, wrapKubeError("list storage jobs for volume scan", err)
+	}
+
+	nodesByJob := make(map[string][]string)
+	if podList, podErr := bundle.Typed.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: labelDomain + "=" + storageDomainLabelValue,
+	}); podErr == nil {
+		for _, p := range podList.Items {
+			jn := p.Labels["job-name"]
+			if jn != "" && strings.TrimSpace(p.Spec.NodeName) != "" {
+				nodesByJob[jn] = append(nodesByJob[jn], p.Spec.NodeName)
+			}
+		}
+	}
+
+	sanitizedVol := sanitizeLabelValue(volName)
+	matched := make([]batchv1.Job, 0, len(jobList.Items))
+	for _, job := range jobList.Items {
+		if jobMatchesVolume(job, volName, sanitizedVol) {
+			matched = append(matched, job)
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		ti := matched[i].CreationTimestamp.Time
+		tj := matched[j].CreationTimestamp.Time
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return matched[i].Name < matched[j].Name
+	})
+
+	bySubpath := make(map[string]VolumeScanArtifact)
+	for _, job := range matched {
+		if job.Status.Succeeded <= 0 {
+			continue
+		}
+		subpath := strings.TrimSpace(job.Annotations[annotationTargetSubpath])
+		if subpath == "" {
+			continue
+		}
+		op := strings.TrimSpace(job.Labels[labelOperation])
+		switch op {
+		case "download":
+			var sizeBytes int64
+			if raw := strings.TrimSpace(job.Annotations[annotationSizeBytes]); raw != "" {
+				if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed >= 0 {
+					sizeBytes = parsed
+				}
+			}
+			revision := strings.TrimSpace(job.Annotations[annotationRevision])
+			if revision == "" {
+				revision = "main"
+			}
+			existing := bySubpath[subpath]
+			mergedNodes := append(append([]string{}, existing.Nodes...), nodesByJob[job.Name]...)
+			if sizeBytes == 0 && existing.SizeBytes > 0 {
+				sizeBytes = existing.SizeBytes
+			}
+			bySubpath[subpath] = VolumeScanArtifact{
+				RepoID:        strings.TrimSpace(job.Annotations[annotationRepoID]),
+				Revision:      revision,
+				TargetSubpath: subpath,
+				SizeBytes:     sizeBytes,
+				Present:       true,
+				Nodes:         uniqueSortedStrings(mergedNodes),
+			}
+		case "delete":
+			if existing, ok := bySubpath[subpath]; ok {
+				existing.Present = false
+				existing.SizeBytes = 0
+				bySubpath[subpath] = existing
+			}
+		}
+	}
+
+	artifacts := make([]VolumeScanArtifact, 0, len(bySubpath))
+	for _, a := range bySubpath {
+		artifacts = append(artifacts, cloneVolumeScanArtifact(a))
+	}
+	sort.Slice(artifacts, func(i, j int) bool {
+		return artifacts[i].TargetSubpath < artifacts[j].TargetSubpath
+	})
+	return artifacts, scannedNodes, nil
+}
+
+func buildModelCacheVolumeSource(volumeKind, volumeName, volumePath string) (corev1.VolumeSource, error) {
+	switch volumeKind {
+	case "local-disk":
+		hp, err := validateVolumeHostPath(volumePath)
+		if err != nil {
+			return corev1.VolumeSource{}, err
+		}
+		hostPathType := corev1.HostPathDirectoryOrCreate
+		return corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: hp,
+				Type: &hostPathType,
+			},
+		}, nil
+	case "pvc", "nfs":
+		return corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: volumeName,
+			},
+		}, nil
+	default:
+		return corev1.VolumeSource{}, fmt.Errorf("unsupported volume kind %q", volumeKind)
+	}
+}
+
+func validateVolumeHostPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return defaultLocalVolumePath, nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("local-disk volume path %q must be absolute", p)
+	}
+	if strings.Contains(p, "\\") || strings.ContainsRune(p, '\x00') || strings.Contains(p, "..") {
+		return "", fmt.Errorf("local-disk volume path %q contains forbidden sequence", p)
+	}
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
+		isValid := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '/' || ch == '.' || ch == '_' || ch == '-'
+		if !isValid {
+			return "", fmt.Errorf("local-disk volume path %q contains disallowed character", p)
+		}
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "/" || cleaned == "." {
+		return "", fmt.Errorf("local-disk volume path %q must not be root", p)
+	}
+	return cleaned, nil
+}
+
+func deriveJobStatus(job *batchv1.Job) JobStatus {
+	st := JobStatus{
+		Name:      job.Name,
+		Namespace: job.Namespace,
+		Phase:     "pending",
+		Active:    job.Status.Active,
+		Succeeded: job.Status.Succeeded,
+		Failed:    job.Status.Failed,
+	}
+	if raw := strings.TrimSpace(job.Annotations[annotationSizeBytes]); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			st.SizeBytes = parsed
+		}
+	}
+	completeCond := false
+	failedCond := false
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue {
+			completeCond = true
+			if st.Message == "" {
+				st.Message = cond.Message
+			}
+		}
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			failedCond = true
+			if st.Message == "" {
+				st.Message = cond.Message
+			}
+		}
+	}
+	switch {
+	case job.Status.Succeeded > 0 || completeCond:
+		st.Phase = "succeeded"
+		if st.Message == "" {
+			st.Message = "job succeeded"
+		}
+	case job.Status.Failed > 0 || failedCond:
+		st.Phase = "failed"
+		if st.Message == "" {
+			st.Message = "job failed"
+		}
+	case job.Status.Active > 0:
+		st.Phase = "running"
+		if st.Message == "" {
+			st.Message = "job running"
+		}
+	default:
+		if st.Message == "" {
+			st.Message = "job pending"
+		}
+	}
+	return st
+}
+
+func jobMatchesVolume(job batchv1.Job, volumeName, sanitizedVol string) bool {
+	if strings.TrimSpace(job.Annotations[annotationVolumeName]) == volumeName {
+		return true
+	}
+	if strings.TrimSpace(job.Labels[labelVolume]) == sanitizedVol && sanitizedVol != "" {
+		return true
+	}
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == volumeName {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeLabelValue(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_.")
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-_.")
+	}
+	return out
 }
 
 func (c *KubeClient) validateWorkloadNamespace(namespace string) error {
