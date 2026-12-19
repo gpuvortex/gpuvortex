@@ -51,7 +51,11 @@ func ValidateArtifactRelativePath(raw string) (string, error) {
 	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
 		return "", fmt.Errorf("artifact path %q must not contain drive prefix", raw)
 	}
-	parts := strings.Split(raw, "/")
+	trimmed := raw
+	for strings.HasPrefix(trimmed, "./") {
+		trimmed = strings.TrimPrefix(trimmed, "./")
+	}
+	parts := strings.Split(trimmed, "/")
 	cleanParts := make([]string, 0, len(parts))
 	for _, seg := range parts {
 		if seg == "" {
@@ -192,6 +196,9 @@ func ExtractTarSafe(r io.Reader, destDir string) ([]string, error) {
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			trimmedName := strings.TrimSuffix(hdr.Name, "/")
+			for strings.HasPrefix(trimmedName, "./") {
+				trimmedName = strings.TrimPrefix(trimmedName, "./")
+			}
 			if trimmedName == "" || trimmedName == "." {
 				continue
 			}

@@ -2243,15 +2243,16 @@ func TestKubeClientCopyPodArtifactsAndPathTraversal(t *testing.T) {
 		return ClientBundle{Typed: cs}, nil
 	})
 
-	// 1. Valid multi-file base64 tar.gz extraction.
+	// 1. Valid multi-file base64 tar.gz extraction matching real `tar -C dir -czf - .` output.
 	validTar := makeTarArchive(t, []struct {
 		name     string
 		body     string
 		typeflag byte
 		linkname string
 	}{
-		{name: "profile_export_aiperf.json", body: `{"time_to_first_token":{"avg":31.2,"unit":"ms"}}`},
-		{name: "sub/inputs.json", body: `{"requests":16}`},
+		{name: "./", typeflag: tar.TypeDir},
+		{name: "./profile_export_aiperf.json", body: `{"time_to_first_token":{"avg":31.2,"unit":"ms"}}`},
+		{name: "./sub/inputs.json", body: `{"requests":16}`},
 	})
 	payload = makeBase64TarGzLog(t, validTar)
 	dest := filepath.Join(t.TempDir(), "out")
@@ -2283,12 +2284,30 @@ func TestKubeClientCopyPodArtifactsAndPathTraversal(t *testing.T) {
 			typeflag byte
 			linkname string
 		}{name: "../escape.txt", body: "bad"}},
+		{name: "dot_slash_parent_traversal", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "./../escape.txt", body: "bad"}},
 		{name: "nested_traversal", entry: struct {
 			name     string
 			body     string
 			typeflag byte
 			linkname string
 		}{name: "a/../../escape.txt", body: "bad"}},
+		{name: "embedded_dot_segment", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "a/./b.txt", body: "bad"}},
+		{name: "bare_dot", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: ".", body: "bad"}},
 		{name: "absolute_path", entry: struct {
 			name     string
 			body     string
@@ -2347,6 +2366,15 @@ func TestKubeClientCopyPodArtifactsAndPathTraversal(t *testing.T) {
 	after, _ := os.ReadFile(outsideFile)
 	if string(after) != "untouched" {
 		t.Fatalf("outside file was modified through symlink: %q", string(after))
+	}
+	// 4. Direct ValidateArtifactRelativePath checks for edge cases archive/tar.Writer rejects on encode.
+	for _, bad := range []string{".", "./", "./../escape.txt", "a/./b.txt"} {
+		if _, err := ValidateArtifactRelativePath(bad); err == nil {
+			t.Fatalf("expected ValidateArtifactRelativePath(%q) to fail", bad)
+		}
+	}
+	if got, err := ValidateArtifactRelativePath("./sub/inputs.json"); err != nil || got != "sub/inputs.json" {
+		t.Fatalf("expected ./sub/inputs.json normalized to sub/inputs.json, got %q err=%v", got, err)
 	}
 }
 
