@@ -64,6 +64,8 @@ const STATUS_MAP: Record<string, { tone: BadgeTone; label: string }> = {
   progressing: { tone: 'info', label: 'Progressing' },
   pending: { tone: 'info', label: 'Pending' },
   downloading: { tone: 'info', label: 'Downloading' },
+  stale: { tone: 'warning', label: 'Stale' },
+  deleting: { tone: 'warning', label: 'Deleting' },
   degraded: { tone: 'warning', label: 'Degraded' },
   warning: { tone: 'warning', label: 'Warning' },
   unverified: { tone: 'warning', label: 'Unverified' },

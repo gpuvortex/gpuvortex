@@ -91,25 +91,32 @@ type DeploymentRecord struct {
 
 // VolumeRecord persists a registered cluster storage volume.
 type VolumeRecord struct {
-	ID        string    `json:"id"`
-	ClusterID string    `json:"clusterId"`
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	Namespace string    `json:"namespace"`
-	Capacity  string    `json:"capacity"`
-	Path      string    `json:"path"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID         string    `json:"id"`
+	ClusterID  string    `json:"clusterId"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"`
+	Namespace  string    `json:"namespace"`
+	Capacity   string    `json:"capacity"`
+	Path       string    `json:"path"`
+	Status     string    `json:"status"`
+	LastScanAt string    `json:"lastScanAt,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
 }
 
 // ModelCacheRecord tracks a HuggingFace model cached on a volume.
 type ModelCacheRecord struct {
-	ID        string    `json:"id"`
-	ClusterID string    `json:"clusterId"`
-	VolumeID  string    `json:"volumeId"`
-	RepoID    string    `json:"repoId"`
-	Revision  string    `json:"revision"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID            string    `json:"id"`
+	ClusterID     string    `json:"clusterId"`
+	VolumeID      string    `json:"volumeId"`
+	RepoID        string    `json:"repoId"`
+	Revision      string    `json:"revision"`
+	Status        string    `json:"status"`
+	JobName       string    `json:"jobName,omitempty"`
+	SizeBytes     int64     `json:"sizeBytes,omitempty"`
+	FailureDetail string    `json:"failureDetail,omitempty"`
+	ScannedNodes  []string  `json:"scannedNodes"`
+	UpdatedAt     string    `json:"updatedAt,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
 }
 
 // Store defines the persistence contract for GPUVortex control-plane state.
@@ -130,10 +137,13 @@ type Store interface {
 	ListVolumes(ctx context.Context) ([]VolumeRecord, error)
 	GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error)
 	SaveVolume(ctx context.Context, v VolumeRecord) error
+	UpdateVolume(ctx context.Context, v VolumeRecord) (bool, error)
 	DeleteVolume(ctx context.Context, id string) (bool, error)
 
 	ListModelCache(ctx context.Context) ([]ModelCacheRecord, error)
+	GetModelCache(ctx context.Context, id string) (ModelCacheRecord, bool, error)
 	SaveModelCache(ctx context.Context, m ModelCacheRecord) error
+	UpdateModelCache(ctx context.Context, m ModelCacheRecord) (bool, error)
 	DeleteModelCache(ctx context.Context, id string) (bool, error)
 
 	Close() error
@@ -253,7 +263,7 @@ func (s *MemoryStore) ListVolumes(_ context.Context) ([]VolumeRecord, error) {
 	defer s.mu.RUnlock()
 	out := make([]VolumeRecord, 0, len(s.volumes))
 	for _, v := range s.volumes {
-		out = append(out, v)
+		out = append(out, cloneVolume(v))
 	}
 	return out, nil
 }
@@ -262,14 +272,27 @@ func (s *MemoryStore) GetVolume(_ context.Context, id string) (VolumeRecord, boo
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v, ok := s.volumes[id]
-	return v, ok, nil
+	if !ok {
+		return VolumeRecord{}, false, nil
+	}
+	return cloneVolume(v), true, nil
 }
 
 func (s *MemoryStore) SaveVolume(_ context.Context, v VolumeRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.volumes[v.ID] = v
+	s.volumes[v.ID] = cloneVolume(v)
 	return nil
+}
+
+func (s *MemoryStore) UpdateVolume(_ context.Context, v VolumeRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.volumes[v.ID]; !ok {
+		return false, nil
+	}
+	s.volumes[v.ID] = cloneVolume(v)
+	return true, nil
 }
 
 func (s *MemoryStore) DeleteVolume(_ context.Context, id string) (bool, error) {
@@ -287,16 +310,36 @@ func (s *MemoryStore) ListModelCache(_ context.Context) ([]ModelCacheRecord, err
 	defer s.mu.RUnlock()
 	out := make([]ModelCacheRecord, 0, len(s.models))
 	for _, m := range s.models {
-		out = append(out, m)
+		out = append(out, cloneModelCache(m))
 	}
 	return out, nil
+}
+
+func (s *MemoryStore) GetModelCache(_ context.Context, id string) (ModelCacheRecord, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.models[id]
+	if !ok {
+		return ModelCacheRecord{}, false, nil
+	}
+	return cloneModelCache(m), true, nil
 }
 
 func (s *MemoryStore) SaveModelCache(_ context.Context, m ModelCacheRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.models[m.ID] = m
+	s.models[m.ID] = cloneModelCache(m)
 	return nil
+}
+
+func (s *MemoryStore) UpdateModelCache(_ context.Context, m ModelCacheRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.models[m.ID]; !ok {
+		return false, nil
+	}
+	s.models[m.ID] = cloneModelCache(m)
+	return true, nil
 }
 
 func (s *MemoryStore) DeleteModelCache(_ context.Context, id string) (bool, error) {
@@ -386,4 +429,22 @@ func cloneRoleConfig(src *RoleConfig) *RoleConfig {
 		cp.EngineArgs = args
 	}
 	return &cp
+}
+
+func cloneVolume(v VolumeRecord) VolumeRecord {
+	if v.Status == "" {
+		v.Status = "ready"
+	}
+	return v
+}
+
+func cloneModelCache(m ModelCacheRecord) ModelCacheRecord {
+	if m.ScannedNodes != nil {
+		nodes := make([]string, len(m.ScannedNodes))
+		copy(nodes, m.ScannedNodes)
+		m.ScannedNodes = nodes
+	} else {
+		m.ScannedNodes = []string{}
+	}
+	return m
 }

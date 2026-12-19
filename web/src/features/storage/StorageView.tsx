@@ -1,8 +1,8 @@
 // Copyright 2026 GPUVortex Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Database, HardDrive, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Database, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
 import { api, type ClusterRecord, type ModelCacheRecord, type VolumeRecord } from '../../api/client';
 import {
   Badge,
@@ -16,18 +16,53 @@ import {
   TextInput,
 } from '../../ui';
 
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function formatScanTime(raw?: string): string {
+  if (!raw) return 'Not scanned yet';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
 export function StorageView() {
   const [clusters, setClusters] = useState<ClusterRecord[]>([]);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
   const [models, setModels] = useState<ModelCacheRecord[]>([]);
   const [clusterId, setClusterId] = useState('');
+  const [volumeId, setVolumeId] = useState('');
   const [name, setName] = useState('shared-models');
   const [kind, setKind] = useState<'local-disk' | 'nfs' | 'pvc'>('local-disk');
   const [path, setPath] = useState('/mnt/models');
   const [repoId, setRepoId] = useState('Qwen/Qwen3-8B');
   const [error, setError] = useState('');
+  const [scanNotice, setScanNotice] = useState('');
   const [creatingVolume, setCreatingVolume] = useState(false);
   const [cachingModel, setCachingModel] = useState(false);
+  const [scanningVolumeId, setScanningVolumeId] = useState('');
+  const [deletingVolumeId, setDeletingVolumeId] = useState('');
+  const [deletingModelId, setDeletingModelId] = useState('');
+
+  const clusterVolumes = useMemo(
+    () => (clusterId ? volumes.filter((v) => v.clusterId === clusterId) : volumes),
+    [volumes, clusterId],
+  );
+
+  const volumeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of volumes) map.set(v.id, v.name);
+    return map;
+  }, [volumes]);
 
   const refresh = useCallback(async () => {
     const [clsRes, volRes, mdlRes] = await Promise.all([
@@ -45,9 +80,30 @@ export function StorageView() {
     refresh().catch((err: unknown) => setError(err instanceof Error ? err.message : 'Load failed'));
   }, [refresh]);
 
+  useEffect(() => {
+    if (volumeId && clusterVolumes.some((v) => v.id === volumeId)) return;
+    setVolumeId(clusterVolumes[0]?.id || '');
+  }, [clusterVolumes, volumeId]);
+
+  const hasActiveJobs = useMemo(
+    () => models.some((m) => m.status === 'pending' || m.status === 'downloading'),
+    [models],
+  );
+
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = window.setInterval(() => {
+      refresh().catch(() => {
+        // Keep current view during transient poll errors.
+      });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveJobs, refresh]);
+
   async function handleCreateVolume(event: FormEvent) {
     event.preventDefault();
     setError('');
+    setScanNotice('');
     setCreatingVolume(true);
     try {
       await api.createVolume({
@@ -69,11 +125,17 @@ export function StorageView() {
   async function handleCacheModel(event: FormEvent) {
     event.preventDefault();
     setError('');
+    setScanNotice('');
+    const targetVolumeId = volumeId || clusterVolumes[0]?.id || volumes[0]?.id || '';
+    if (!targetVolumeId) {
+      setError('Create or select a storage volume before caching a model.');
+      return;
+    }
     setCachingModel(true);
     try {
       await api.createModel({
         clusterId,
-        volumeId: volumes[0]?.id || '',
+        volumeId: targetVolumeId,
         repoId,
         revision: 'main',
       });
@@ -85,9 +147,65 @@ export function StorageView() {
     }
   }
 
+  async function handleScanVolume(vol: VolumeRecord) {
+    setError('');
+    setScanNotice('');
+    setScanningVolumeId(vol.id);
+    try {
+      const res = await api.scanStorageVolume(vol.id);
+      setScanNotice(
+        `Scanned ${vol.name}: ${res.scannedNodes.length} node(s), ${res.updatedEntries} updated, ${res.healedCount} healed, ${res.staleCount} stale.`,
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Volume scan failed');
+    } finally {
+      setScanningVolumeId('');
+    }
+  }
+
+  async function handleDeleteVolume(vol: VolumeRecord) {
+    setError('');
+    setScanNotice('');
+    setDeletingVolumeId(vol.id);
+    try {
+      await api.deleteVolume(vol.id);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete volume failed');
+    } finally {
+      setDeletingVolumeId('');
+    }
+  }
+
+  async function handleDeleteModel(model: ModelCacheRecord) {
+    setError('');
+    setScanNotice('');
+    setDeletingModelId(model.id);
+    try {
+      await api.deleteModelCache(model.id);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete cached model failed');
+    } finally {
+      setDeletingModelId('');
+    }
+  }
+
+  const effectiveVolumeId = volumeId || clusterVolumes[0]?.id || '';
+
   return (
     <div className="space-y-6">
       <FormError message={error} />
+
+      {scanNotice && (
+        <div
+          role="status"
+          className="rounded-lg border border-ready/30 bg-ready-bg px-4 py-2.5 text-xs font-medium text-ready tabular-nums"
+        >
+          {scanNotice}
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Panel
@@ -163,7 +281,7 @@ export function StorageView() {
 
         <Panel
           title="Cache HuggingFace Model"
-          subtitle="Pre-warm model weights onto a registered storage volume."
+          subtitle="Pre-warm model weights onto a registered storage volume via a Kubernetes Job."
         >
           <form onSubmit={handleCacheModel} className="space-y-4">
             <div>
@@ -177,11 +295,24 @@ export function StorageView() {
               />
             </div>
 
-            <div className="rounded-lg border border-theme-border bg-theme-bg px-3 py-2.5 text-xs text-theme-muted">
-              Target volume:{' '}
-              <span className="font-mono text-theme-text">
-                {volumes[0]?.name || 'Default cluster volume'}
-              </span>
+            <div>
+              <FieldLabel htmlFor="cache-volume">Target Volume</FieldLabel>
+              <SelectInput
+                id="cache-volume"
+                value={effectiveVolumeId}
+                onChange={(e) => setVolumeId(e.target.value)}
+                disabled={clusterVolumes.length === 0}
+              >
+                {clusterVolumes.length === 0 ? (
+                  <option value="">No volumes registered for cluster</option>
+                ) : (
+                  clusterVolumes.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.capacity} · {v.kind})
+                    </option>
+                  ))
+                )}
+              </SelectInput>
             </div>
 
             <div className="flex justify-end">
@@ -189,7 +320,7 @@ export function StorageView() {
                 type="submit"
                 variant="primary"
                 size="md"
-                disabled={!clusterId}
+                disabled={!clusterId || !effectiveVolumeId}
                 isLoading={cachingModel}
               >
                 Download to Cache
@@ -224,21 +355,37 @@ export function StorageView() {
                     <Badge tone="neutral" size="xs">
                       {v.kind}
                     </Badge>
+                    <StatusBadge status={v.status || 'ready'} size="xs" />
                   </div>
-                  <div className="text-xs text-theme-muted font-mono">
-                    {v.capacity} · {v.path || 'dynamic'}
+                  <div className="text-xs text-theme-muted font-mono tabular-nums">
+                    {v.capacity} · {v.path || 'dynamic'} · Last scan: {formatScanTime(v.lastScanAt)}
                   </div>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => api.deleteVolume(v.id).then(refresh)}
-                  title="Delete volume"
-                  aria-label={`Delete volume ${v.name}`}
-                  className="hover:text-danger hover:bg-danger-bg shrink-0"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => handleScanVolume(v)}
+                    isLoading={scanningVolumeId === v.id}
+                    disabled={v.status === 'deleting' || deletingVolumeId === v.id}
+                    aria-label={`Scan volume ${v.name}`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Scan Volume</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => handleDeleteVolume(v)}
+                    isLoading={deletingVolumeId === v.id}
+                    disabled={scanningVolumeId === v.id}
+                    title="Delete volume"
+                    aria-label={`Delete volume ${v.name}`}
+                    className="hover:text-danger hover:bg-danger-bg shrink-0"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
               </div>
             ))}
           </div>
@@ -258,17 +405,51 @@ export function StorageView() {
           />
         ) : (
           <div className="divide-y divide-theme-border">
-            {models.map((m) => (
-              <div
-                key={m.id}
-                className="px-5 py-3.5 min-h-[52px] flex items-center justify-between gap-4 hover:bg-[var(--bg-hover)] transition-colors duration-[120ms]"
-              >
-                <span className="text-sm font-mono font-medium text-theme-text truncate">
-                  {m.repoId}@{m.revision}
-                </span>
-                <StatusBadge status={m.status} />
-              </div>
-            ))}
+            {models.map((m) => {
+              const sizeText = formatBytes(m.sizeBytes);
+              const volLabel = volumeNameById.get(m.volumeId) || m.volumeId;
+              const nodeCount = m.scannedNodes?.length || 0;
+              return (
+                <div
+                  key={m.id}
+                  className="px-5 py-3.5 min-h-[52px] space-y-2 hover:bg-[var(--bg-hover)] transition-colors duration-[120ms]"
+                >
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-mono font-medium text-theme-text truncate">
+                          {m.repoId}@{m.revision}
+                        </span>
+                        <StatusBadge status={m.status} />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono text-theme-muted tabular-nums">
+                        {volLabel && <span>{volLabel}</span>}
+                        {m.jobName && <span>· job: {m.jobName}</span>}
+                        {sizeText && <span>· {sizeText}</span>}
+                        {nodeCount > 0 && <span>· nodes: {m.scannedNodes?.join(', ')}</span>}
+                      </div>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => handleDeleteModel(m)}
+                      isLoading={deletingModelId === m.id}
+                      disabled={m.status === 'deleting'}
+                      aria-label={`Delete cached model ${m.repoId}@${m.revision}`}
+                      className="hover:text-danger hover:bg-danger-bg shrink-0"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Delete</span>
+                    </Button>
+                  </div>
+                  {m.failureDetail && (
+                    <pre className="rounded-lg border border-danger/30 bg-danger-bg px-3 py-2 text-xs font-mono text-danger whitespace-pre-wrap break-words">
+                      {m.failureDetail}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </Panel>

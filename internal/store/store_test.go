@@ -26,8 +26,8 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 3 {
-		t.Fatalf("expected schema version 3, got %d", ver)
+	if ver != 4 {
+		t.Fatalf("expected schema version 4, got %d", ver)
 	}
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -131,27 +131,34 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	}
 
 	vol := VolumeRecord{
-		ID:        "vol-1234",
-		ClusterID: cls.ID,
-		Name:      "weights-pvc",
-		Kind:      "pvc",
-		Namespace: "gpuvortex-storage",
-		Capacity:  "500Gi",
-		Path:      "/models",
-		CreatedAt: now,
+		ID:         "vol-1234",
+		ClusterID:  cls.ID,
+		Name:       "weights-pvc",
+		Kind:       "pvc",
+		Namespace:  "gpuvortex-storage",
+		Capacity:   "500Gi",
+		Path:       "/models",
+		Status:     "ready",
+		LastScanAt: now.Format(time.RFC3339Nano),
+		CreatedAt:  now,
 	}
 	if err := st.SaveVolume(ctx, vol); err != nil {
 		t.Fatalf("SaveVolume: %v", err)
 	}
 
 	mdl := ModelCacheRecord{
-		ID:        "mdl-1234",
-		ClusterID: cls.ID,
-		VolumeID:  vol.ID,
-		RepoID:    "Qwen/Qwen3-8B",
-		Revision:  "main",
-		Status:    "ready",
-		CreatedAt: now,
+		ID:            "mdl-1234",
+		ClusterID:     cls.ID,
+		VolumeID:      vol.ID,
+		RepoID:        "Qwen/Qwen3-8B",
+		Revision:      "main",
+		Status:        "ready",
+		JobName:       "gv-cache-dl-mdl-1234",
+		SizeBytes:     16106127360,
+		FailureDetail: "",
+		ScannedNodes:  []string{"gpu-node-0", "gpu-node-1"},
+		UpdatedAt:     now.Format(time.RFC3339Nano),
+		CreatedAt:     now,
 	}
 	if err := st.SaveModelCache(ctx, mdl); err != nil {
 		t.Fatalf("SaveModelCache: %v", err)
@@ -229,13 +236,42 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetVolume after restart: ok=%v err=%v", ok, err)
 	}
-	if gotVol.Kind != "pvc" || gotVol.Capacity != "500Gi" {
+	if gotVol.Kind != "pvc" || gotVol.Capacity != "500Gi" || gotVol.Status != "ready" || gotVol.LastScanAt != vol.LastScanAt {
 		t.Fatalf("volume mismatch after restart: %+v", gotVol)
+	}
+
+	gotMdl, ok, err := reopened.GetModelCache(ctx, mdl.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetModelCache after restart: ok=%v err=%v", ok, err)
+	}
+	if gotMdl.JobName != mdl.JobName || gotMdl.SizeBytes != mdl.SizeBytes || len(gotMdl.ScannedNodes) != 2 || gotMdl.UpdatedAt != mdl.UpdatedAt {
+		t.Fatalf("model cache v4 fields mismatch after restart: %+v", gotMdl)
 	}
 
 	models, err := reopened.ListModelCache(ctx)
 	if err != nil || len(models) != 1 || models[0].RepoID != "Qwen/Qwen3-8B" {
 		t.Fatalf("model cache mismatch after restart: %+v err=%v", models, err)
+	}
+
+	// UpdateVolume / UpdateModelCache update existing rows and never resurrect missing rows.
+	gotVol.Status = "deleting"
+	if updated, err := reopened.UpdateVolume(ctx, gotVol); err != nil || !updated {
+		t.Fatalf("UpdateVolume existing: updated=%v err=%v", updated, err)
+	}
+	if updated, err := reopened.UpdateVolume(ctx, VolumeRecord{ID: "vol-missing"}); err != nil || updated {
+		t.Fatalf("expected UpdateVolume false on missing row, got updated=%v err=%v", updated, err)
+	}
+	gotMdl.Status = "failed"
+	gotMdl.FailureDetail = "redacted failure"
+	if updated, err := reopened.UpdateModelCache(ctx, gotMdl); err != nil || !updated {
+		t.Fatalf("UpdateModelCache existing: updated=%v err=%v", updated, err)
+	}
+	if updated, err := reopened.UpdateModelCache(ctx, ModelCacheRecord{ID: "mdl-missing"}); err != nil || updated {
+		t.Fatalf("expected UpdateModelCache false on missing row, got updated=%v err=%v", updated, err)
+	}
+	afterUpdate, _, _ := reopened.GetModelCache(ctx, mdl.ID)
+	if afterUpdate.Status != "failed" || afterUpdate.FailureDetail != "redacted failure" {
+		t.Fatalf("expected updated model cache persisted, got %+v", afterUpdate)
 	}
 
 	// Upsert status update persists too.
@@ -307,6 +343,29 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 		 VALUES ('cls-v1', 'legacy-cluster', 'pre-v2', 0, '', 1, 'v1.30.0', '[]', '2026-01-01T00:00:00Z');`,
 		`INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, status, endpoint_url, manifest, created_at)
 		 VALUES ('dep-v1', 'legacy-dep', 'cls-v1', 'gpuvortex-run-legacy', 'Qwen/Qwen3-8B', 'dynamo-agg', 'vllm', 1, 1, 'ready', 'http://svc', '{}', '2026-01-01T00:00:00Z');`,
+		`CREATE TABLE volumes (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			capacity TEXT NOT NULL,
+			path TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE model_cache (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			volume_id TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			status TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`INSERT INTO volumes (id, cluster_id, name, kind, namespace, capacity, path, created_at)
+		 VALUES ('vol-v1', 'cls-v1', 'legacy-vol', 'nfs', 'gpuvortex-storage', '100Gi', '/mnt/nfs', '2026-01-01T00:00:00Z');`,
+		`INSERT INTO model_cache (id, cluster_id, volume_id, repo_id, revision, status, created_at)
+		 VALUES ('mdl-v1', 'cls-v1', 'vol-v1', 'Qwen/Qwen3-8B', 'main', 'ready', '2026-01-01T00:00:00Z');`,
 	}
 	for _, stmt := range legacyStmts {
 		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
@@ -320,11 +379,19 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v1 to v3: %v", err)
+		t.Fatalf("upgrade v1 to v4: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 3 {
-		t.Fatalf("expected upgraded schema version 3, got %d err=%v", ver, err)
+	if err != nil || ver != 4 {
+		t.Fatalf("expected upgraded schema version 4, got %d err=%v", ver, err)
+	}
+	legacyVol, ok, err := st.GetVolume(ctx, "vol-v1")
+	if err != nil || !ok || legacyVol.Status != "ready" || legacyVol.LastScanAt != "" {
+		t.Fatalf("expected defaulted v4 fields on legacy volume, got ok=%v err=%v vol=%+v", ok, err, legacyVol)
+	}
+	legacyMdl, ok, err := st.GetModelCache(ctx, "mdl-v1")
+	if err != nil || !ok || legacyMdl.JobName != "" || legacyMdl.SizeBytes != 0 || legacyMdl.ScannedNodes == nil || legacyMdl.UpdatedAt != "" {
+		t.Fatalf("expected defaulted v4 fields on legacy model cache, got ok=%v err=%v mdl=%+v", ok, err, legacyMdl)
 	}
 	legacy, ok, err := st.GetCluster(ctx, "cls-v1")
 	if err != nil || !ok {
@@ -477,12 +544,12 @@ func TestSQLiteMigrationV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v2 to v3: %v", err)
+		t.Fatalf("upgrade v2 to v4: %v", err)
 	}
 	defer st.Close()
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 3 {
-		t.Fatalf("expected upgraded schema version 3, got %d err=%v", ver, err)
+	if err != nil || ver != 4 {
+		t.Fatalf("expected upgraded schema version 4, got %d err=%v", ver, err)
 	}
 	gotDep, ok, err := st.GetDeployment(ctx, "dep-v2")
 	if err != nil || !ok {
@@ -592,5 +659,202 @@ func TestMemoryStoreCRUD(t *testing.T) {
 	gotPlan, ok, err := st.GetDeploymentPlan(ctx, "pln-mem")
 	if err != nil || !ok || gotPlan.Digest != "sha256:mem" {
 		t.Fatalf("GetDeploymentPlan: ok=%v err=%v plan=%+v", ok, err, gotPlan)
+	}
+
+	vol := VolumeRecord{
+		ID:        "vol-mem",
+		ClusterID: "cls-1",
+		Name:      "mem-vol",
+		Kind:      "nfs",
+		Namespace: "gpuvortex-storage",
+		Capacity:  "100Gi",
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.SaveVolume(ctx, vol); err != nil {
+		t.Fatalf("SaveVolume: %v", err)
+	}
+	gotVol, ok, err := st.GetVolume(ctx, "vol-mem")
+	if err != nil || !ok || gotVol.Status != "ready" {
+		t.Fatalf("expected default volume status ready, got ok=%v err=%v vol=%+v", ok, err, gotVol)
+	}
+	gotVol.Status = "deleting"
+	if updated, err := st.UpdateVolume(ctx, gotVol); err != nil || !updated {
+		t.Fatalf("UpdateVolume: updated=%v err=%v", updated, err)
+	}
+	if updated, err := st.UpdateVolume(ctx, VolumeRecord{ID: "vol-absent"}); err != nil || updated {
+		t.Fatalf("expected false updating missing volume, got updated=%v err=%v", updated, err)
+	}
+
+	mdl := ModelCacheRecord{
+		ID:           "mdl-mem",
+		ClusterID:    "cls-1",
+		VolumeID:     "vol-mem",
+		RepoID:       "Qwen/Qwen3-8B",
+		Revision:     "main",
+		Status:       "pending",
+		JobName:      "gv-cache-dl-mdl-mem",
+		ScannedNodes: []string{"node-a"},
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.SaveModelCache(ctx, mdl); err != nil {
+		t.Fatalf("SaveModelCache: %v", err)
+	}
+	mdl.ScannedNodes[0] = "mutated"
+	gotMdl, ok, err := st.GetModelCache(ctx, "mdl-mem")
+	if err != nil || !ok || gotMdl.ScannedNodes[0] != "node-a" {
+		t.Fatalf("expected deep-copied ScannedNodes, got ok=%v err=%v mdl=%+v", ok, err, gotMdl)
+	}
+	gotMdl.Status = "ready"
+	gotMdl.SizeBytes = 4096
+	if updated, err := st.UpdateModelCache(ctx, gotMdl); err != nil || !updated {
+		t.Fatalf("UpdateModelCache: updated=%v err=%v", updated, err)
+	}
+	if updated, err := st.UpdateModelCache(ctx, ModelCacheRecord{ID: "mdl-absent"}); err != nil || updated {
+		t.Fatalf("expected false updating missing model cache, got updated=%v err=%v", updated, err)
+	}
+	gotMdl2, _, _ := st.GetModelCache(ctx, "mdl-mem")
+	if gotMdl2.Status != "ready" || gotMdl2.SizeBytes != 4096 {
+		t.Fatalf("unexpected updated model cache: %+v", gotMdl2)
+	}
+}
+
+func TestSQLiteMigrationV3ToV4(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v3.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy v3 sqlite: %v", err)
+	}
+	seedStmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE clusters (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+			kubeconfig TEXT NOT NULL DEFAULT '',
+			ready INTEGER NOT NULL DEFAULT 0,
+			k8s_version TEXT NOT NULL DEFAULT '',
+			gpus_json TEXT NOT NULL DEFAULT '[]',
+			node_summary_json TEXT NOT NULL DEFAULT '{}',
+			inventory_level TEXT NOT NULL DEFAULT 'verified',
+			warnings_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			roles_json TEXT NOT NULL DEFAULT '{}',
+			autoscaling_json TEXT NOT NULL DEFAULT '{}',
+			plan_id TEXT NOT NULL DEFAULT '',
+			volume_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployment_plans (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			preflight_json TEXT NOT NULL,
+			capacity_json TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE volumes (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			capacity TEXT NOT NULL,
+			path TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE model_cache (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			volume_id TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			status TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-02T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-01-03T00:00:00Z');`,
+		`INSERT INTO volumes (id, cluster_id, name, kind, namespace, capacity, path, created_at)
+		 VALUES ('vol-v3', 'cls-1', 'v3-nfs', 'nfs', 'gpuvortex-storage', '200Gi', '/mnt/nfs', '2026-01-03T00:00:00Z');`,
+		`INSERT INTO model_cache (id, cluster_id, volume_id, repo_id, revision, status, created_at)
+		 VALUES ('mdl-v3', 'cls-1', 'vol-v3', 'Qwen/Qwen3-8B', 'main', 'failed', '2026-01-03T00:00:00Z');`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v3 schema: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy v3 db: %v", err)
+	}
+
+	st, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade v3 to v4: %v", err)
+	}
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver != 4 {
+		t.Fatalf("expected upgraded schema version 4, got %d err=%v", ver, err)
+	}
+	vol, ok, err := st.GetVolume(ctx, "vol-v3")
+	if err != nil || !ok || vol.Status != "ready" || vol.LastScanAt != "" {
+		t.Fatalf("expected default v4 fields on v3 volume, got ok=%v err=%v vol=%+v", ok, err, vol)
+	}
+	mdl, ok, err := st.GetModelCache(ctx, "mdl-v3")
+	if err != nil || !ok || mdl.Status != "failed" || mdl.ScannedNodes == nil || len(mdl.ScannedNodes) != 0 {
+		t.Fatalf("expected default v4 fields on v3 model_cache, got ok=%v err=%v mdl=%+v", ok, err, mdl)
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	vol.LastScanAt = nowStr
+	mdl.Status = "ready"
+	mdl.JobName = "gv-cache-dl-mdl-v3"
+	mdl.SizeBytes = 9999
+	mdl.ScannedNodes = []string{"node-1", "node-2"}
+	mdl.UpdatedAt = nowStr
+	if updated, err := st.UpdateVolume(ctx, vol); err != nil || !updated {
+		t.Fatalf("UpdateVolume after v3->v4: updated=%v err=%v", updated, err)
+	}
+	if updated, err := st.UpdateModelCache(ctx, mdl); err != nil || !updated {
+		t.Fatalf("UpdateModelCache after v3->v4: updated=%v err=%v", updated, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded v4 store: %v", err)
+	}
+
+	// Reopening is idempotent and preserves all v4 fields.
+	reopened, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen v4 store: %v", err)
+	}
+	defer reopened.Close()
+	gotVol, ok, err := reopened.GetVolume(ctx, "vol-v3")
+	if err != nil || !ok || gotVol.LastScanAt != nowStr {
+		t.Fatalf("unexpected volume after v4 reopen: ok=%v err=%v vol=%+v", ok, err, gotVol)
+	}
+	gotMdl, ok, err := reopened.GetModelCache(ctx, "mdl-v3")
+	if err != nil || !ok || gotMdl.JobName != "gv-cache-dl-mdl-v3" || gotMdl.SizeBytes != 9999 || len(gotMdl.ScannedNodes) != 2 || gotMdl.UpdatedAt != nowStr {
+		t.Fatalf("unexpected model_cache after v4 reopen: ok=%v err=%v mdl=%+v", ok, err, gotMdl)
 	}
 }

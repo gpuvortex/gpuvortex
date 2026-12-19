@@ -10,19 +10,10 @@ services:
       GPUVORTEX_SESSION_SECRET: "${GPUVORTEX_SESSION_SECRET:-}"
       GPUVORTEX_NAMESPACE_PREFIX: "gpuvortex-run-"
       GPUVORTEX_STORAGE_NAMESPACE: "gpuvortex-storage"
-    depends_on:
-      - postgres
-
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: gpuvortex
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-gpuvortex}"
-      POSTGRES_DB: gpuvortex
-    ports:
-      - "5432:5432"
+      GPUVORTEX_STORE_MODE: "sqlite"
+      GPUVORTEX_SQLITE_PATH: "/var/lib/gpuvortex/gpuvortex.db"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - gpuvortex-data:/var/lib/gpuvortex
 
 volumes:
-  pgdata:
+  gpuvortex-data:

@@ -3,6 +3,20 @@
 
 package storage
 
+import (
+	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/store"
+)
+
+const (
+	StatusPending     = "pending"
+	StatusDownloading = "downloading"
+	StatusReady       = "ready"
+	StatusStale       = "stale"
+	StatusDeleting    = "deleting"
+	StatusFailed      = "failed"
+)
+
 // CreateVolumeRequest defines a storage volume registration request.
 type CreateVolumeRequest struct {
 	ClusterID string `json:"clusterId"`
@@ -19,4 +33,24 @@ type CreateModelCacheRequest struct {
 	VolumeID  string `json:"volumeId"`
 	RepoID    string `json:"repoId"`
 	Revision  string `json:"revision"`
+}
+
+// DeleteModelCacheResponse reports the outcome of removing a cached model entry.
+type DeleteModelCacheResponse struct {
+	Deleted               bool   `json:"deleted"`
+	ID                    string `json:"id"`
+	SharedSourcePreserved bool   `json:"sharedSourcePreserved"`
+	JobName               string `json:"jobName"`
+}
+
+// VolumeScanResponse summarizes a storage volume scan and reconciliation pass.
+type VolumeScanResponse struct {
+	Volume         store.VolumeRecord       `json:"volume"`
+	ScannedAt      string                   `json:"scannedAt"`
+	ScannedNodes   []string                 `json:"scannedNodes"`
+	Artifacts      []k8s.VolumeScanArtifact `json:"artifacts"`
+	UpdatedEntries int                      `json:"updatedEntries"`
+	HealedCount    int                      `json:"healedCount"`
+	StaleCount     int                      `json:"staleCount"`
+	Items          []store.ModelCacheRecord `json:"items"`
 }

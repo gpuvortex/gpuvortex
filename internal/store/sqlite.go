@@ -147,6 +147,69 @@ var sqliteMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_deployment_plans_cluster ON deployment_plans(cluster_id);`,
 		},
 	},
+	{
+		version: 4,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS volumes (
+				id TEXT PRIMARY KEY,
+				cluster_id TEXT NOT NULL,
+				name TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				namespace TEXT NOT NULL,
+				capacity TEXT NOT NULL,
+				path TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_volumes_cluster ON volumes(cluster_id);`,
+			`CREATE TABLE IF NOT EXISTS model_cache (
+				id TEXT PRIMARY KEY,
+				cluster_id TEXT NOT NULL,
+				volume_id TEXT NOT NULL DEFAULT '',
+				repo_id TEXT NOT NULL,
+				revision TEXT NOT NULL,
+				status TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_model_cache_cluster ON model_cache(cluster_id);`,
+		},
+		columns: []columnAddition{
+			{
+				table:  "model_cache",
+				column: "job_name",
+				stmt:   `ALTER TABLE model_cache ADD COLUMN job_name TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "model_cache",
+				column: "size_bytes",
+				stmt:   `ALTER TABLE model_cache ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;`,
+			},
+			{
+				table:  "model_cache",
+				column: "failure_detail",
+				stmt:   `ALTER TABLE model_cache ADD COLUMN failure_detail TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "model_cache",
+				column: "scanned_nodes_json",
+				stmt:   `ALTER TABLE model_cache ADD COLUMN scanned_nodes_json TEXT NOT NULL DEFAULT '[]';`,
+			},
+			{
+				table:  "model_cache",
+				column: "updated_at",
+				stmt:   `ALTER TABLE model_cache ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "volumes",
+				column: "last_scan_at",
+				stmt:   `ALTER TABLE volumes ADD COLUMN last_scan_at TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "volumes",
+				column: "status",
+				stmt:   `ALTER TABLE volumes ADD COLUMN status TEXT NOT NULL DEFAULT 'ready';`,
+			},
+		},
+	},
 }
 
 // NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
@@ -535,7 +598,7 @@ func (s *SQLiteStore) GetDeploymentPlan(ctx context.Context, id string) (Deploym
 
 func (s *SQLiteStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, cluster_id, name, kind, namespace, capacity, path, created_at
+		SELECT id, cluster_id, name, kind, namespace, capacity, path, status, last_scan_at, created_at
 		FROM volumes
 		ORDER BY created_at DESC
 	`)
@@ -557,7 +620,7 @@ func (s *SQLiteStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
 
 func (s *SQLiteStore) GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, cluster_id, name, kind, namespace, capacity, path, created_at
+		SELECT id, cluster_id, name, kind, namespace, capacity, path, status, last_scan_at, created_at
 		FROM volumes
 		WHERE id = ?
 	`, id)
@@ -572,9 +635,10 @@ func (s *SQLiteStore) GetVolume(ctx context.Context, id string) (VolumeRecord, b
 }
 
 func (s *SQLiteStore) SaveVolume(ctx context.Context, v VolumeRecord) error {
+	norm := cloneVolume(v)
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO volumes (id, cluster_id, name, kind, namespace, capacity, path, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO volumes (id, cluster_id, name, kind, namespace, capacity, path, status, last_scan_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			cluster_id = excluded.cluster_id,
 			name = excluded.name,
@@ -582,18 +646,47 @@ func (s *SQLiteStore) SaveVolume(ctx context.Context, v VolumeRecord) error {
 			namespace = excluded.namespace,
 			capacity = excluded.capacity,
 			path = excluded.path,
+			status = excluded.status,
+			last_scan_at = excluded.last_scan_at,
 			created_at = excluded.created_at
 	`,
-		v.ID,
-		v.ClusterID,
-		v.Name,
-		v.Kind,
-		v.Namespace,
-		v.Capacity,
-		v.Path,
-		v.CreatedAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+		norm.ClusterID,
+		norm.Name,
+		norm.Kind,
+		norm.Namespace,
+		norm.Capacity,
+		norm.Path,
+		norm.Status,
+		norm.LastScanAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
+}
+
+func (s *SQLiteStore) UpdateVolume(ctx context.Context, v VolumeRecord) (bool, error) {
+	norm := cloneVolume(v)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE volumes
+		SET cluster_id = ?, name = ?, kind = ?, namespace = ?, capacity = ?, path = ?, status = ?, last_scan_at = ?, created_at = ?
+		WHERE id = ?
+	`,
+		norm.ClusterID,
+		norm.Name,
+		norm.Kind,
+		norm.Namespace,
+		norm.Capacity,
+		norm.Path,
+		norm.Status,
+		norm.LastScanAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *SQLiteStore) DeleteVolume(ctx context.Context, id string) (bool, error) {
@@ -607,7 +700,7 @@ func (s *SQLiteStore) DeleteVolume(ctx context.Context, id string) (bool, error)
 
 func (s *SQLiteStore) ListModelCache(ctx context.Context) ([]ModelCacheRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, cluster_id, volume_id, repo_id, revision, status, created_at
+		SELECT id, cluster_id, volume_id, repo_id, revision, status, job_name, size_bytes, failure_detail, scanned_nodes_json, updated_at, created_at
 		FROM model_cache
 		ORDER BY created_at DESC
 	`)
@@ -618,42 +711,98 @@ func (s *SQLiteStore) ListModelCache(ctx context.Context) ([]ModelCacheRecord, e
 
 	out := make([]ModelCacheRecord, 0)
 	for rows.Next() {
-		var m ModelCacheRecord
-		var createdRaw string
-		if err := rows.Scan(&m.ID, &m.ClusterID, &m.VolumeID, &m.RepoID, &m.Revision, &m.Status, &createdRaw); err != nil {
+		m, err := scanModelCache(rows)
+		if err != nil {
 			return nil, err
 		}
-		t, err := time.Parse(time.RFC3339Nano, createdRaw)
-		if err != nil {
-			return nil, fmt.Errorf("parse model_cache created_at: %w", err)
-		}
-		m.CreatedAt = t
 		out = append(out, m)
 	}
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) GetModelCache(ctx context.Context, id string) (ModelCacheRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, cluster_id, volume_id, repo_id, revision, status, job_name, size_bytes, failure_detail, scanned_nodes_json, updated_at, created_at
+		FROM model_cache
+		WHERE id = ?
+	`, id)
+	m, err := scanModelCache(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ModelCacheRecord{}, false, nil
+	}
+	if err != nil {
+		return ModelCacheRecord{}, false, err
+	}
+	return m, true, nil
+}
+
 func (s *SQLiteStore) SaveModelCache(ctx context.Context, m ModelCacheRecord) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO model_cache (id, cluster_id, volume_id, repo_id, revision, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+	norm := cloneModelCache(m)
+	nodesJSON, err := json.Marshal(norm.ScannedNodes)
+	if err != nil {
+		return fmt.Errorf("marshal scanned_nodes: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO model_cache (id, cluster_id, volume_id, repo_id, revision, status, job_name, size_bytes, failure_detail, scanned_nodes_json, updated_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			cluster_id = excluded.cluster_id,
 			volume_id = excluded.volume_id,
 			repo_id = excluded.repo_id,
 			revision = excluded.revision,
 			status = excluded.status,
+			job_name = excluded.job_name,
+			size_bytes = excluded.size_bytes,
+			failure_detail = excluded.failure_detail,
+			scanned_nodes_json = excluded.scanned_nodes_json,
+			updated_at = excluded.updated_at,
 			created_at = excluded.created_at
 	`,
-		m.ID,
-		m.ClusterID,
-		m.VolumeID,
-		m.RepoID,
-		m.Revision,
-		m.Status,
-		m.CreatedAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+		norm.ClusterID,
+		norm.VolumeID,
+		norm.RepoID,
+		norm.Revision,
+		norm.Status,
+		norm.JobName,
+		norm.SizeBytes,
+		norm.FailureDetail,
+		string(nodesJSON),
+		norm.UpdatedAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
+}
+
+func (s *SQLiteStore) UpdateModelCache(ctx context.Context, m ModelCacheRecord) (bool, error) {
+	norm := cloneModelCache(m)
+	nodesJSON, err := json.Marshal(norm.ScannedNodes)
+	if err != nil {
+		return false, fmt.Errorf("marshal scanned_nodes: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE model_cache
+		SET cluster_id = ?, volume_id = ?, repo_id = ?, revision = ?, status = ?, job_name = ?, size_bytes = ?, failure_detail = ?, scanned_nodes_json = ?, updated_at = ?, created_at = ?
+		WHERE id = ?
+	`,
+		norm.ClusterID,
+		norm.VolumeID,
+		norm.RepoID,
+		norm.Revision,
+		norm.Status,
+		norm.JobName,
+		norm.SizeBytes,
+		norm.FailureDetail,
+		string(nodesJSON),
+		norm.UpdatedAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *SQLiteStore) DeleteModelCache(ctx context.Context, id string) (bool, error) {
@@ -795,6 +944,8 @@ func scanVolume(row rowScanner) (VolumeRecord, error) {
 		&v.Namespace,
 		&v.Capacity,
 		&v.Path,
+		&v.Status,
+		&v.LastScanAt,
 		&createdRaw,
 	); err != nil {
 		return VolumeRecord{}, err
@@ -804,7 +955,39 @@ func scanVolume(row rowScanner) (VolumeRecord, error) {
 		return VolumeRecord{}, fmt.Errorf("parse volume created_at: %w", err)
 	}
 	v.CreatedAt = t
-	return v, nil
+	return cloneVolume(v), nil
+}
+
+func scanModelCache(row rowScanner) (ModelCacheRecord, error) {
+	var m ModelCacheRecord
+	var nodesJSON, createdRaw string
+	if err := row.Scan(
+		&m.ID,
+		&m.ClusterID,
+		&m.VolumeID,
+		&m.RepoID,
+		&m.Revision,
+		&m.Status,
+		&m.JobName,
+		&m.SizeBytes,
+		&m.FailureDetail,
+		&nodesJSON,
+		&m.UpdatedAt,
+		&createdRaw,
+	); err != nil {
+		return ModelCacheRecord{}, err
+	}
+	if strings.TrimSpace(nodesJSON) != "" {
+		if err := json.Unmarshal([]byte(nodesJSON), &m.ScannedNodes); err != nil {
+			return ModelCacheRecord{}, fmt.Errorf("unmarshal scanned_nodes_json: %w", err)
+		}
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return ModelCacheRecord{}, fmt.Errorf("parse model_cache created_at: %w", err)
+	}
+	m.CreatedAt = t
+	return cloneModelCache(m), nil
 }
 
 func boolToInt(b bool) int {
