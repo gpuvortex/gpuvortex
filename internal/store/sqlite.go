@@ -229,6 +229,27 @@ var sqliteMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_estimate_runs_created ON estimate_runs(created_at);`,
 		},
 	},
+	{
+		version: 6,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS simulation_runs (
+				id TEXT PRIMARY KEY,
+				deployment_id TEXT NOT NULL,
+				cluster_id TEXT NOT NULL,
+				namespace TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL,
+				runner_pod_name TEXT NOT NULL DEFAULT '',
+				config_json TEXT NOT NULL,
+				client_metrics_json TEXT NOT NULL DEFAULT '{}',
+				artifacts_json TEXT NOT NULL DEFAULT '[]',
+				failure_detail TEXT NOT NULL DEFAULT '',
+				started_at TEXT NOT NULL DEFAULT '',
+				finished_at TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_simulation_runs_deployment ON simulation_runs(deployment_id);`,
+		},
+	},
 }
 
 // NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
@@ -903,6 +924,158 @@ func (s *SQLiteStore) ListEstimateRuns(ctx context.Context) ([]EstimateRun, erro
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) CreateSimulationRun(ctx context.Context, r SimulationRun) error {
+	norm := cloneSimulationRun(r)
+	cfgJSON, err := json.Marshal(norm.Config)
+	if err != nil {
+		return fmt.Errorf("marshal simulation config: %w", err)
+	}
+	metricsJSON := "{}"
+	if norm.ClientMetrics != nil {
+		b, err := json.Marshal(norm.ClientMetrics)
+		if err != nil {
+			return fmt.Errorf("marshal simulation client_metrics: %w", err)
+		}
+		metricsJSON = string(b)
+	}
+	artifactsJSON, err := json.Marshal(norm.Artifacts)
+	if err != nil {
+		return fmt.Errorf("marshal simulation artifacts: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO simulation_runs (
+			id, deployment_id, cluster_id, namespace, status, runner_pod_name,
+			config_json, client_metrics_json, artifacts_json, failure_detail,
+			started_at, finished_at, created_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			deployment_id = excluded.deployment_id,
+			cluster_id = excluded.cluster_id,
+			namespace = excluded.namespace,
+			status = excluded.status,
+			runner_pod_name = excluded.runner_pod_name,
+			config_json = excluded.config_json,
+			client_metrics_json = excluded.client_metrics_json,
+			artifacts_json = excluded.artifacts_json,
+			failure_detail = excluded.failure_detail,
+			started_at = excluded.started_at,
+			finished_at = excluded.finished_at,
+			created_at = excluded.created_at
+	`,
+		norm.ID,
+		norm.DeploymentID,
+		norm.ClusterID,
+		norm.Namespace,
+		norm.Status,
+		norm.RunnerPodName,
+		string(cfgJSON),
+		metricsJSON,
+		string(artifactsJSON),
+		norm.FailureDetail,
+		norm.StartedAt,
+		norm.FinishedAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetSimulationRun(ctx context.Context, id string) (SimulationRun, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, deployment_id, cluster_id, namespace, status, runner_pod_name,
+		       config_json, client_metrics_json, artifacts_json, failure_detail,
+		       started_at, finished_at, created_at
+		FROM simulation_runs
+		WHERE id = ?
+	`, id)
+	r, err := scanSimulationRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SimulationRun{}, false, nil
+	}
+	if err != nil {
+		return SimulationRun{}, false, err
+	}
+	return r, true, nil
+}
+
+func (s *SQLiteStore) ListSimulationRuns(ctx context.Context) ([]SimulationRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, deployment_id, cluster_id, namespace, status, runner_pod_name,
+		       config_json, client_metrics_json, artifacts_json, failure_detail,
+		       started_at, finished_at, created_at
+		FROM simulation_runs
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]SimulationRun, 0)
+	for rows.Next() {
+		r, err := scanSimulationRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateSimulationRun(ctx context.Context, r SimulationRun) (bool, error) {
+	norm := cloneSimulationRun(r)
+	cfgJSON, err := json.Marshal(norm.Config)
+	if err != nil {
+		return false, fmt.Errorf("marshal simulation config: %w", err)
+	}
+	metricsJSON := "{}"
+	if norm.ClientMetrics != nil {
+		b, err := json.Marshal(norm.ClientMetrics)
+		if err != nil {
+			return false, fmt.Errorf("marshal simulation client_metrics: %w", err)
+		}
+		metricsJSON = string(b)
+	}
+	artifactsJSON, err := json.Marshal(norm.Artifacts)
+	if err != nil {
+		return false, fmt.Errorf("marshal simulation artifacts: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE simulation_runs
+		SET deployment_id = ?, cluster_id = ?, namespace = ?, status = ?, runner_pod_name = ?,
+		    config_json = ?, client_metrics_json = ?, artifacts_json = ?, failure_detail = ?,
+		    started_at = ?, finished_at = ?, created_at = ?
+		WHERE id = ?
+	`,
+		norm.DeploymentID,
+		norm.ClusterID,
+		norm.Namespace,
+		norm.Status,
+		norm.RunnerPodName,
+		string(cfgJSON),
+		metricsJSON,
+		string(artifactsJSON),
+		norm.FailureDetail,
+		norm.StartedAt,
+		norm.FinishedAt,
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) DeleteSimulationRun(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM simulation_runs WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
@@ -1103,6 +1276,51 @@ func scanEstimateRun(row rowScanner) (EstimateRun, error) {
 	}
 	r.CreatedAt = t
 	return cloneEstimateRun(r), nil
+}
+
+func scanSimulationRun(row rowScanner) (SimulationRun, error) {
+	var r SimulationRun
+	var cfgJSON, metricsJSON, artifactsJSON, createdRaw string
+	if err := row.Scan(
+		&r.ID,
+		&r.DeploymentID,
+		&r.ClusterID,
+		&r.Namespace,
+		&r.Status,
+		&r.RunnerPodName,
+		&cfgJSON,
+		&metricsJSON,
+		&artifactsJSON,
+		&r.FailureDetail,
+		&r.StartedAt,
+		&r.FinishedAt,
+		&createdRaw,
+	); err != nil {
+		return SimulationRun{}, err
+	}
+	if strings.TrimSpace(cfgJSON) != "" {
+		if err := json.Unmarshal([]byte(cfgJSON), &r.Config); err != nil {
+			return SimulationRun{}, fmt.Errorf("unmarshal simulation config_json: %w", err)
+		}
+	}
+	if trimmed := strings.TrimSpace(metricsJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var m ClientMetrics
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return SimulationRun{}, fmt.Errorf("unmarshal simulation client_metrics_json: %w", err)
+		}
+		r.ClientMetrics = &m
+	}
+	if strings.TrimSpace(artifactsJSON) != "" {
+		if err := json.Unmarshal([]byte(artifactsJSON), &r.Artifacts); err != nil {
+			return SimulationRun{}, fmt.Errorf("unmarshal simulation artifacts_json: %w", err)
+		}
+	}
+	t, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return SimulationRun{}, fmt.Errorf("parse simulation created_at: %w", err)
+	}
+	r.CreatedAt = t
+	return cloneSimulationRun(r), nil
 }
 
 func boolToInt(b bool) int {

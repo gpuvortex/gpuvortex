@@ -76,6 +76,7 @@ func main() {
 			"addr", cfg.Addr,
 			"k8sMode", cfg.K8sMode,
 			"storeMode", cfg.StoreMode,
+			"simulationMode", cfg.SimulationMode,
 			"namespacePrefix", cfg.NamespacePrefix,
 			"namespacePoolMode", cfg.NamespacePoolMode,
 			"namespacePoolPrefix", cfg.NamespacePoolPrefix,

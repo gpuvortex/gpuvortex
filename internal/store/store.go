@@ -135,6 +135,54 @@ type EstimateRun struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 
+// SimulationConfig defines parameters for a client-side AIPerf simulation run.
+type SimulationConfig struct {
+	DeploymentID          string `json:"deploymentId"`
+	TraceID               string `json:"traceId"`
+	Concurrency           int    `json:"concurrency"`
+	RequestCount          int    `json:"requestCount"`
+	InputTokens           int    `json:"inputTokens"`
+	OutputTokens          int    `json:"outputTokens"`
+	Streaming             bool   `json:"streaming"`
+	TargetURL             string `json:"targetUrl,omitempty"`
+	StartupTimeoutSeconds int    `json:"startupTimeoutSeconds,omitempty"`
+}
+
+// ClientMetrics captures client-side latency, throughput, and reliability results from a simulation run.
+type ClientMetrics struct {
+	TTFTAvgMs              float64 `json:"ttftAvgMs"`
+	TTFTP95Ms              float64 `json:"ttftP95Ms"`
+	TTFTP99Ms              float64 `json:"ttftP99Ms"`
+	TPOTAvgMs              float64 `json:"tpotAvgMs"`
+	TPOTP95Ms              float64 `json:"tpotP95Ms"`
+	TPOTP99Ms              float64 `json:"tpotP99Ms"`
+	E2EAvgMs               float64 `json:"e2eAvgMs"`
+	E2EP95Ms               float64 `json:"e2eP95Ms"`
+	E2EP99Ms               float64 `json:"e2eP99Ms"`
+	OutputThroughputTokSec float64 `json:"outputThroughputTokSec"`
+	RequestRateRps         float64 `json:"requestRateRps"`
+	CompletedRequests      int     `json:"completedRequests"`
+	FailedRequests         int     `json:"failedRequests"`
+	ErrorRate              float64 `json:"errorRate"`
+}
+
+// SimulationRun persists an AIPerf simulation run and its collected client metrics.
+type SimulationRun struct {
+	ID            string           `json:"id"`
+	DeploymentID  string           `json:"deploymentId"`
+	ClusterID     string           `json:"clusterId"`
+	Namespace     string           `json:"namespace"`
+	Status        string           `json:"status"`
+	Config        SimulationConfig `json:"config"`
+	ClientMetrics *ClientMetrics   `json:"clientMetrics,omitempty"`
+	Artifacts     []string         `json:"artifacts"`
+	FailureDetail string           `json:"failureDetail,omitempty"`
+	RunnerPodName string           `json:"runnerPodName,omitempty"`
+	StartedAt     string           `json:"startedAt,omitempty"`
+	FinishedAt    string           `json:"finishedAt,omitempty"`
+	CreatedAt     time.Time        `json:"createdAt"`
+}
+
 // Store defines the persistence contract for GPUVortex control-plane state.
 type Store interface {
 	ListClusters(ctx context.Context) ([]ClusterRecord, error)
@@ -166,29 +214,37 @@ type Store interface {
 	GetEstimateRun(ctx context.Context, id string) (EstimateRun, bool, error)
 	ListEstimateRuns(ctx context.Context) ([]EstimateRun, error)
 
+	CreateSimulationRun(ctx context.Context, r SimulationRun) error
+	GetSimulationRun(ctx context.Context, id string) (SimulationRun, bool, error)
+	ListSimulationRuns(ctx context.Context) ([]SimulationRun, error)
+	UpdateSimulationRun(ctx context.Context, r SimulationRun) (bool, error)
+	DeleteSimulationRun(ctx context.Context, id string) (bool, error)
+
 	Close() error
 }
 
 // MemoryStore is a thread-safe in-memory repository for local control-plane state.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	clusters     map[string]ClusterRecord
-	deployments  map[string]DeploymentRecord
-	plans        map[string]DeploymentPlan
-	volumes      map[string]VolumeRecord
-	models       map[string]ModelCacheRecord
-	estimateRuns map[string]EstimateRun
+	mu             sync.RWMutex
+	clusters       map[string]ClusterRecord
+	deployments    map[string]DeploymentRecord
+	plans          map[string]DeploymentPlan
+	volumes        map[string]VolumeRecord
+	models         map[string]ModelCacheRecord
+	estimateRuns   map[string]EstimateRun
+	simulationRuns map[string]SimulationRun
 }
 
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		clusters:     make(map[string]ClusterRecord),
-		deployments:  make(map[string]DeploymentRecord),
-		plans:        make(map[string]DeploymentPlan),
-		volumes:      make(map[string]VolumeRecord),
-		models:       make(map[string]ModelCacheRecord),
-		estimateRuns: make(map[string]EstimateRun),
+		clusters:       make(map[string]ClusterRecord),
+		deployments:    make(map[string]DeploymentRecord),
+		plans:          make(map[string]DeploymentPlan),
+		volumes:        make(map[string]VolumeRecord),
+		models:         make(map[string]ModelCacheRecord),
+		estimateRuns:   make(map[string]EstimateRun),
+		simulationRuns: make(map[string]SimulationRun),
 	}
 }
 
@@ -407,6 +463,52 @@ func (s *MemoryStore) ListEstimateRuns(_ context.Context) ([]EstimateRun, error)
 	return out, nil
 }
 
+func (s *MemoryStore) CreateSimulationRun(_ context.Context, r SimulationRun) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.simulationRuns[r.ID] = cloneSimulationRun(r)
+	return nil
+}
+
+func (s *MemoryStore) GetSimulationRun(_ context.Context, id string) (SimulationRun, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.simulationRuns[id]
+	if !ok {
+		return SimulationRun{}, false, nil
+	}
+	return cloneSimulationRun(r), true, nil
+}
+
+func (s *MemoryStore) ListSimulationRuns(_ context.Context) ([]SimulationRun, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]SimulationRun, 0, len(s.simulationRuns))
+	for _, r := range s.simulationRuns {
+		out = append(out, cloneSimulationRun(r))
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) UpdateSimulationRun(_ context.Context, r SimulationRun) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.simulationRuns[r.ID]; !ok {
+		return false, nil
+	}
+	s.simulationRuns[r.ID] = cloneSimulationRun(r)
+	return true, nil
+}
+
+func (s *MemoryStore) DeleteSimulationRun(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.simulationRuns[id]
+	if ok {
+		delete(s.simulationRuns, id)
+	}
+	return ok, nil
+}
 func (s *MemoryStore) Close() error {
 	return nil
 }
@@ -510,6 +612,21 @@ func cloneEstimateRun(r EstimateRun) EstimateRun {
 	}
 	if r.ResultJSON == "" {
 		r.ResultJSON = "{}"
+	}
+	return r
+}
+
+func cloneSimulationRun(r SimulationRun) SimulationRun {
+	if r.ClientMetrics != nil {
+		m := *r.ClientMetrics
+		r.ClientMetrics = &m
+	}
+	if r.Artifacts != nil {
+		arts := make([]string, len(r.Artifacts))
+		copy(arts, r.Artifacts)
+		r.Artifacts = arts
+	} else {
+		r.Artifacts = []string{}
 	}
 	return r
 }

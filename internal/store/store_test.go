@@ -26,8 +26,8 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 5 {
-		t.Fatalf("expected schema version 5, got %d", ver)
+	if ver != 6 {
+		t.Fatalf("expected schema version 6, got %d", ver)
 	}
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -195,6 +195,49 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 		t.Fatalf("CreateEstimateRun recommend: %v", err)
 	}
 
+	sim := SimulationRun{
+		ID:            "sim-1234",
+		DeploymentID:  dep.ID,
+		ClusterID:     cls.ID,
+		Namespace:     dep.Namespace,
+		Status:        "succeeded",
+		RunnerPodName: "gv-sim-sim-1234",
+		Config: SimulationConfig{
+			DeploymentID:          dep.ID,
+			TraceID:               "chat-short-1k",
+			Concurrency:           8,
+			RequestCount:          64,
+			InputTokens:           512,
+			OutputTokens:          256,
+			Streaming:             true,
+			TargetURL:             dep.EndpointURL,
+			StartupTimeoutSeconds: 120,
+		},
+		ClientMetrics: &ClientMetrics{
+			TTFTAvgMs:              42.5,
+			TTFTP95Ms:              68.2,
+			TTFTP99Ms:              84.9,
+			TPOTAvgMs:              11.3,
+			TPOTP95Ms:              15.7,
+			TPOTP99Ms:              18.4,
+			E2EAvgMs:               2934.0,
+			E2EP95Ms:               3450.2,
+			E2EP99Ms:               3910.6,
+			OutputThroughputTokSec: 682.4,
+			RequestRateRps:         2.66,
+			CompletedRequests:      64,
+			FailedRequests:         0,
+			ErrorRate:              0,
+		},
+		Artifacts:  []string{"profile_export_aiperf.json"},
+		StartedAt:  now.Format(time.RFC3339Nano),
+		FinishedAt: now.Add(24 * time.Second).Format(time.RFC3339Nano),
+		CreatedAt:  now,
+	}
+	if err := st.CreateSimulationRun(ctx, sim); err != nil {
+		t.Fatalf("CreateSimulationRun: %v", err)
+	}
+
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -300,6 +343,35 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	}
 	if estRuns[0].ErrorDetail != "provider error" || estRuns[0].Status != "failed" {
 		t.Fatalf("expected failed estimate run errorDetail preserved, got %+v", estRuns[0])
+	}
+
+	gotSim, ok, err := reopened.GetSimulationRun(ctx, sim.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetSimulationRun after restart: ok=%v err=%v", ok, err)
+	}
+	if gotSim.DeploymentID != dep.ID || gotSim.RunnerPodName != sim.RunnerPodName || gotSim.Config.TraceID != "chat-short-1k" || gotSim.Config.StartupTimeoutSeconds != 120 {
+		t.Fatalf("simulation run mismatch after restart: %+v", gotSim)
+	}
+	if gotSim.ClientMetrics == nil || gotSim.ClientMetrics.TTFTAvgMs != 42.5 || gotSim.ClientMetrics.CompletedRequests != 64 || len(gotSim.Artifacts) != 1 || gotSim.Artifacts[0] != "profile_export_aiperf.json" {
+		t.Fatalf("simulation metrics/artifacts mismatch after restart: %+v", gotSim)
+	}
+	sims, err := reopened.ListSimulationRuns(ctx)
+	if err != nil || len(sims) != 1 || sims[0].ID != sim.ID {
+		t.Fatalf("ListSimulationRuns after restart: %+v err=%v", sims, err)
+	}
+	gotSim.Status = "stopped"
+	gotSim.FailureDetail = "cancelled by operator"
+	if updated, err := reopened.UpdateSimulationRun(ctx, gotSim); err != nil || !updated {
+		t.Fatalf("UpdateSimulationRun existing: updated=%v err=%v", updated, err)
+	}
+	if updated, err := reopened.UpdateSimulationRun(ctx, SimulationRun{ID: "sim-missing"}); err != nil || updated {
+		t.Fatalf("expected UpdateSimulationRun false on missing row, got updated=%v err=%v", updated, err)
+	}
+	if deleted, err := reopened.DeleteSimulationRun(ctx, sim.ID); err != nil || !deleted {
+		t.Fatalf("DeleteSimulationRun: deleted=%v err=%v", deleted, err)
+	}
+	if deleted, err := reopened.DeleteSimulationRun(ctx, sim.ID); err != nil || deleted {
+		t.Fatalf("expected false deleting missing simulation run, got deleted=%v err=%v", deleted, err)
 	}
 
 	// UpdateVolume / UpdateModelCache update existing rows and never resurrect missing rows.
@@ -428,11 +500,11 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v1 to v5: %v", err)
+		t.Fatalf("upgrade v1 to v6: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("expected upgraded schema version 5, got %d err=%v", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
 	}
 	legacyVol, ok, err := st.GetVolume(ctx, "vol-v1")
 	if err != nil || !ok || legacyVol.Status != "ready" || legacyVol.LastScanAt != "" {
@@ -523,7 +595,25 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 		CreatedAt:      now,
 	}
 	if err := st.CreateEstimateRun(ctx, estV5); err != nil {
-		t.Fatalf("CreateEstimateRun after v1->v5: %v", err)
+		t.Fatalf("CreateEstimateRun after v1->v6: %v", err)
+	}
+	simV6 := SimulationRun{
+		ID:           "sim-from-v1",
+		DeploymentID: "dep-v3",
+		ClusterID:    "cls-v2",
+		Namespace:    "gpuvortex-run-pd",
+		Status:       "succeeded",
+		Config: SimulationConfig{
+			DeploymentID: "dep-v3",
+			TraceID:      "chat-short-1k",
+			Concurrency:  4,
+			RequestCount: 16,
+		},
+		Artifacts: []string{"profile_export_aiperf.json"},
+		CreatedAt: now,
+	}
+	if err := st.CreateSimulationRun(ctx, simV6); err != nil {
+		t.Fatalf("CreateSimulationRun after v1->v6: %v", err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("close upgraded store: %v", err)
@@ -553,6 +643,10 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 	gotEstV5, ok, err := reopened.GetEstimateRun(ctx, "est-from-v1")
 	if err != nil || !ok || gotEstV5.Status != "succeeded" || gotEstV5.RuntimeProfile != "aisimulate-engine-replay-v1" {
 		t.Fatalf("unexpected est-from-v1 after reopen: ok=%v err=%v est=%+v", ok, err, gotEstV5)
+	}
+	gotSimV6, ok, err := reopened.GetSimulationRun(ctx, "sim-from-v1")
+	if err != nil || !ok || gotSimV6.Status != "succeeded" || gotSimV6.Config.TraceID != "chat-short-1k" {
+		t.Fatalf("unexpected sim-from-v1 after reopen: ok=%v err=%v sim=%+v", ok, err, gotSimV6)
 	}
 }
 
@@ -612,12 +706,12 @@ func TestSQLiteMigrationV2ToV3(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v2 to v5: %v", err)
+		t.Fatalf("upgrade v2 to v6: %v", err)
 	}
 	defer st.Close()
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("expected upgraded schema version 5, got %d err=%v", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
 	}
 	gotDep, ok, err := st.GetDeployment(ctx, "dep-v2")
 	if err != nil || !ok {
@@ -818,6 +912,49 @@ func TestMemoryStoreCRUD(t *testing.T) {
 	if err != nil || len(estList) != 2 || estList[0].ID != "est-b" || estList[1].ID != "est-a" {
 		t.Fatalf("expected estimate runs sorted newest-first, got %+v err=%v", estList, err)
 	}
+
+	sim := SimulationRun{
+		ID:           "sim-mem",
+		DeploymentID: "dep-mem",
+		ClusterID:    "cls-1",
+		Namespace:    "gpuvortex-run-mem",
+		Status:       "pending",
+		Config: SimulationConfig{
+			DeploymentID: "dep-mem",
+			TraceID:      "chat-short-1k",
+			Concurrency:  4,
+			RequestCount: 32,
+		},
+		ClientMetrics: &ClientMetrics{TTFTAvgMs: 12.5, CompletedRequests: 32},
+		Artifacts:     []string{"profile_export_aiperf.json"},
+		CreatedAt:     time.Now().UTC(),
+	}
+	if err := st.CreateSimulationRun(ctx, sim); err != nil {
+		t.Fatalf("CreateSimulationRun: %v", err)
+	}
+	// Mutating caller pointers/slices must not leak into MemoryStore.
+	sim.ClientMetrics.TTFTAvgMs = 999.0
+	sim.Artifacts[0] = "mutated"
+	gotSim, ok, err := st.GetSimulationRun(ctx, "sim-mem")
+	if err != nil || !ok || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.TTFTAvgMs != 12.5 || gotSim.Artifacts[0] != "profile_export_aiperf.json" {
+		t.Fatalf("expected deep-copied SimulationRun, got ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+	gotSim.Status = "succeeded"
+	if updated, err := st.UpdateSimulationRun(ctx, gotSim); err != nil || !updated {
+		t.Fatalf("UpdateSimulationRun: updated=%v err=%v", updated, err)
+	}
+	if updated, err := st.UpdateSimulationRun(ctx, SimulationRun{ID: "sim-absent"}); err != nil || updated {
+		t.Fatalf("expected false updating missing simulation run, got updated=%v err=%v", updated, err)
+	}
+	if list, err := st.ListSimulationRuns(ctx); err != nil || len(list) != 1 || list[0].Status != "succeeded" {
+		t.Fatalf("ListSimulationRuns: %+v err=%v", list, err)
+	}
+	if deleted, err := st.DeleteSimulationRun(ctx, "sim-mem"); err != nil || !deleted {
+		t.Fatalf("DeleteSimulationRun: deleted=%v err=%v", deleted, err)
+	}
+	if _, ok, _ := st.GetSimulationRun(ctx, "sim-mem"); ok {
+		t.Fatal("expected simulation run to be deleted")
+	}
 }
 
 func TestSQLiteMigrationV3ToV4(t *testing.T) {
@@ -913,11 +1050,11 @@ func TestSQLiteMigrationV3ToV4(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v3 to v5: %v", err)
+		t.Fatalf("upgrade v3 to v6: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("expected upgraded schema version 5, got %d err=%v", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
 	}
 	vol, ok, err := st.GetVolume(ctx, "vol-v3")
 	if err != nil || !ok || vol.Status != "ready" || vol.LastScanAt != "" {
@@ -1068,11 +1205,11 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 
 	st, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v4 to v5: %v", err)
+		t.Fatalf("upgrade v4 to v6: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("expected upgraded schema version 5, got %d err=%v", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
 	}
 	// Existing v4 rows stay completely intact.
 	if _, ok, err := st.GetCluster(ctx, "cls-v4"); err != nil || !ok {
@@ -1122,25 +1259,236 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 	if err := st.CreateEstimateRun(ctx, run2); err != nil {
 		t.Fatalf("CreateEstimateRun run2: %v", err)
 	}
+	simRun := SimulationRun{
+		ID:            "sim-v6",
+		DeploymentID:  "dep-v4",
+		ClusterID:     "cls-v4",
+		Namespace:     "gpuvortex-run-v4",
+		Status:        "pending",
+		RunnerPodName: "gv-sim-sim-v6",
+		Config: SimulationConfig{
+			DeploymentID: "dep-v4",
+			TraceID:      "rag-shared-prefix-4k",
+			Concurrency:  16,
+			RequestCount: 128,
+			InputTokens:  4096,
+			OutputTokens: 256,
+			Streaming:    true,
+		},
+		Artifacts: []string{},
+		CreatedAt: now,
+	}
+	if err := st.CreateSimulationRun(ctx, simRun); err != nil {
+		t.Fatalf("CreateSimulationRun after v4->v6: %v", err)
+	}
+	simRun.Status = "succeeded"
+	simRun.ClientMetrics = &ClientMetrics{
+		TTFTAvgMs:              55.0,
+		OutputThroughputTokSec: 1200.5,
+		CompletedRequests:      128,
+	}
+	simRun.Artifacts = []string{"profile_export_aiperf.json", "inputs.json"}
+	if updated, err := st.UpdateSimulationRun(ctx, simRun); err != nil || !updated {
+		t.Fatalf("UpdateSimulationRun after v4->v6: updated=%v err=%v", updated, err)
+	}
 	if err := st.Close(); err != nil {
-		t.Fatalf("close upgraded v5 store: %v", err)
+		t.Fatalf("close upgraded v6 store: %v", err)
 	}
 
-	// Reopening is idempotent and preserves v5 estimate_runs across restart.
+	// Reopening is idempotent and preserves estimate_runs, simulation_runs, and pre-existing v4 rows.
 	reopened, err := NewSQLiteStore(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen v5 store: %v", err)
+		t.Fatalf("reopen v6 store: %v", err)
 	}
 	defer reopened.Close()
 	ver2, err := reopened.SchemaVersion(ctx)
-	if err != nil || ver2 != 5 {
-		t.Fatalf("expected schema version 5 after reopen, got %d err=%v", ver2, err)
+	if err != nil || ver2 != 6 {
+		t.Fatalf("expected schema version 6 after reopen, got %d err=%v", ver2, err)
 	}
 	runs, err := reopened.ListEstimateRuns(ctx)
 	if err != nil || len(runs) != 2 || runs[0].ID != "est-v4-2" || runs[1].ID != "est-v4-1" {
-		t.Fatalf("unexpected estimate runs after v5 reopen: %+v err=%v", runs, err)
+		t.Fatalf("unexpected estimate runs after v6 reopen: %+v err=%v", runs, err)
 	}
 	if runs[0].Status != "canceled" || runs[0].ErrorDetail != "context canceled" {
 		t.Fatalf("unexpected canceled run after reopen: %+v", runs[0])
+	}
+	gotDep, ok, err := reopened.GetDeployment(ctx, "dep-v4")
+	if err != nil || !ok || gotDep.Name != "v4-dep" {
+		t.Fatalf("expected legacy v4 deployment preserved, got ok=%v err=%v dep=%+v", ok, err, gotDep)
+	}
+	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v6")
+	if err != nil || !ok || gotSim.Status != "succeeded" || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.CompletedRequests != 128 || len(gotSim.Artifacts) != 2 {
+		t.Fatalf("unexpected simulation run after v6 reopen: ok=%v err=%v sim=%+v", ok, err, gotSim)
+	}
+}
+
+func TestSQLiteMigrationV5ToV6(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v5.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy v5 sqlite: %v", err)
+	}
+	seedStmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE clusters (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+			kubeconfig TEXT NOT NULL DEFAULT '',
+			ready INTEGER NOT NULL DEFAULT 0,
+			k8s_version TEXT NOT NULL DEFAULT '',
+			gpus_json TEXT NOT NULL DEFAULT '[]',
+			node_summary_json TEXT NOT NULL DEFAULT '{}',
+			inventory_level TEXT NOT NULL DEFAULT 'verified',
+			warnings_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			roles_json TEXT NOT NULL DEFAULT '{}',
+			autoscaling_json TEXT NOT NULL DEFAULT '{}',
+			plan_id TEXT NOT NULL DEFAULT '',
+			volume_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployment_plans (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			preflight_json TEXT NOT NULL,
+			capacity_json TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE volumes (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			capacity TEXT NOT NULL,
+			path TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'ready',
+			last_scan_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE model_cache (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			volume_id TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			status TEXT NOT NULL,
+			job_name TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			failure_detail TEXT NOT NULL DEFAULT '',
+			scanned_nodes_json TEXT NOT NULL DEFAULT '[]',
+			updated_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE estimate_runs (
+			id TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			cluster_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			result_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL,
+			runtime_profile TEXT NOT NULL,
+			engine_version TEXT NOT NULL DEFAULT '',
+			error_detail TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX idx_estimate_runs_created ON estimate_runs(created_at);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-02T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-01-03T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-01-04T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2026-01-05T00:00:00Z');`,
+		`INSERT INTO estimate_runs (id, kind, cluster_id, model, request_json, result_json, status, runtime_profile, engine_version, error_detail, created_at)
+		 VALUES ('est-v5-seed', 'replay', 'cls-v5', 'Qwen/Qwen3-8B', '{"model":"Qwen/Qwen3-8B"}', '{"ttftMs":18.4}', 'succeeded', 'aisimulate-engine-replay-v1', '0.8.4', '', '2026-01-05T00:00:00Z');`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v5 schema: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy v5 db: %v", err)
+	}
+
+	st, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade v5 to v6: %v", err)
+	}
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver != 6 {
+		t.Fatalf("expected upgraded schema version 6, got %d err=%v", ver, err)
+	}
+	gotEst, ok, err := st.GetEstimateRun(ctx, "est-v5-seed")
+	if err != nil || !ok || gotEst.Model != "Qwen/Qwen3-8B" || gotEst.ResultJSON != `{"ttftMs":18.4}` {
+		t.Fatalf("expected seeded v5 estimate_run intact, ok=%v err=%v est=%+v", ok, err, gotEst)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sim := SimulationRun{
+		ID:            "sim-v5-to-v6",
+		DeploymentID:  "dep-v5",
+		ClusterID:     "cls-v5",
+		Namespace:     "gpuvortex-run-v5",
+		Status:        "pending",
+		RunnerPodName: "gv-sim-sim-v5-to-v6",
+		Config: SimulationConfig{
+			DeploymentID: "dep-v5",
+			TraceID:      "chat-short-1k",
+			Concurrency:  8,
+			RequestCount: 32,
+		},
+		Artifacts: []string{},
+		CreatedAt: now,
+	}
+	if err := st.CreateSimulationRun(ctx, sim); err != nil {
+		t.Fatalf("CreateSimulationRun after v5->v6: %v", err)
+	}
+	sim.Status = "succeeded"
+	sim.ClientMetrics = &ClientMetrics{TTFTAvgMs: 22.1, CompletedRequests: 32}
+	if updated, err := st.UpdateSimulationRun(ctx, sim); err != nil || !updated {
+		t.Fatalf("UpdateSimulationRun after v5->v6: updated=%v err=%v", updated, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded v5->v6 store: %v", err)
+	}
+
+	reopened, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen v6 store after v5 upgrade: %v", err)
+	}
+	defer reopened.Close()
+	if ver2, err := reopened.SchemaVersion(ctx); err != nil || ver2 != 6 {
+		t.Fatalf("expected schema version 6 on reopen, got %d err=%v", ver2, err)
+	}
+	gotEst2, ok, err := reopened.GetEstimateRun(ctx, "est-v5-seed")
+	if err != nil || !ok || gotEst2.Status != "succeeded" {
+		t.Fatalf("expected estimate_run preserved after reopen, ok=%v err=%v est=%+v", ok, err, gotEst2)
+	}
+	gotSim, ok, err := reopened.GetSimulationRun(ctx, "sim-v5-to-v6")
+	if err != nil || !ok || gotSim.Status != "succeeded" || gotSim.ClientMetrics == nil || gotSim.ClientMetrics.CompletedRequests != 32 {
+		t.Fatalf("expected simulation_run preserved after reopen, ok=%v err=%v sim=%+v", ok, err, gotSim)
 	}
 }

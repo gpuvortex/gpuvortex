@@ -76,10 +76,11 @@ type KubeClient struct {
 	storageNamespace    string
 	factory             ClientFactory
 
-	mu          sync.RWMutex
-	bundles     map[string]ClientBundle
-	poolLocksMu sync.Mutex
-	poolLocks   map[string]*sync.Mutex
+	mu                 sync.RWMutex
+	bundles            map[string]ClientBundle
+	poolLocksMu        sync.Mutex
+	poolLocks          map[string]*sync.Mutex
+	runnerPollInterval time.Duration
 }
 
 // NewKubeClient creates a live ClusterClient using defaultKubeconfig, KUBECONFIG, ~/.kube/config, or in-cluster config.
@@ -129,6 +130,26 @@ func (c *KubeClient) SetNamespacePoolPrefix(prefix string) {
 	c.mu.Lock()
 	c.poolNamespacePrefix = p
 	c.mu.Unlock()
+}
+
+// SetRunnerPollInterval overrides the polling cadence used by WaitRunnerStarted (intended for tests).
+func (c *KubeClient) SetRunnerPollInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.runnerPollInterval = d
+	c.mu.Unlock()
+}
+
+func (c *KubeClient) pollInterval() time.Duration {
+	c.mu.RLock()
+	d := c.runnerPollInterval
+	c.mu.RUnlock()
+	if d <= 0 {
+		return 250 * time.Millisecond
+	}
+	return d
 }
 
 func (c *KubeClient) clientsFor(kubeconfig string) (ClientBundle, error) {
@@ -1835,6 +1856,379 @@ func (c *KubeClient) ProbeMonitoringStack(ctx context.Context, kubeconfig string
 	}
 
 	return results, uniqueStrings(warnings), nil
+}
+
+const (
+	defaultRunnerStartupTimeout = 600 * time.Second
+	runnerDiagTimeout           = 5 * time.Second
+	runnerArtifactsMountPath    = "/tmp/aiperf-artifacts"
+	simulationDomainLabelValue  = "simulation"
+)
+
+func (c *KubeClient) CreateRunnerPod(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error) {
+	ns := strings.TrimSpace(req.Namespace)
+	if err := c.validateWorkloadNamespace(ns); err != nil {
+		return RunnerPodStatus{}, err
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return RunnerPodStatus{}, errors.New("runner pod name is required")
+	}
+	img := strings.TrimSpace(req.Image)
+	if img == "" {
+		return RunnerPodStatus{}, errors.New("runner pod image is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return RunnerPodStatus{}, err
+	}
+
+	labels := map[string]string{
+		managedByLabelKey:            managedByLabelValue,
+		labelDomain:                  simulationDomainLabelValue,
+		"app.kubernetes.io/component": "simulation-runner",
+	}
+	for k, v := range req.Labels {
+		if strings.TrimSpace(k) != "" {
+			labels[k] = v
+		}
+	}
+
+	envKeys := make([]string, 0, len(req.Env))
+	for k := range req.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	envVars := make([]corev1.EnvVar, 0, len(envKeys))
+	for _, k := range envKeys {
+		envVars = append(envVars, corev1.EnvVar{Name: k, Value: req.Env[k]})
+	}
+
+	safeTaints := FilterSafeStaticTolerations(req.StaticTolerations)
+	tolerations := make([]corev1.Toleration, 0, len(safeTaints))
+	for _, t := range safeTaints {
+		tol := corev1.Toleration{
+			Key:    t.Key,
+			Effect: corev1.TaintEffect(t.Effect),
+		}
+		if t.Value != "" {
+			tol.Operator = corev1.TolerationOpEqual
+			tol.Value = t.Value
+		} else {
+			tol.Operator = corev1.TolerationOpExists
+		}
+		tolerations = append(tolerations, tol)
+	}
+
+	automount := false
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			Labels:    labels,
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy:                corev1.RestartPolicyNever,
+			AutomountServiceAccountToken: &automount,
+			Tolerations:                  tolerations,
+			Containers: []corev1.Container{
+				{
+					Name:    RunnerContainerName,
+					Image:   img,
+					Command: cloneStrings(req.Command),
+					Args:    cloneStrings(req.Args),
+					Env:     envVars,
+					VolumeMounts: []corev1.VolumeMount{
+						{
+							Name:      "artifacts",
+							MountPath: runnerArtifactsMountPath,
+						},
+					},
+				},
+			},
+			Volumes: []corev1.Volume{
+				{
+					Name: "artifacts",
+					VolumeSource: corev1.VolumeSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{},
+					},
+				},
+			},
+		},
+	}
+
+	created, err := bundle.Typed.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{})
+	if err != nil {
+		return RunnerPodStatus{}, wrapKubeError("create runner pod "+ns+"/"+name, err)
+	}
+	return buildRunnerPodStatus(created, nil), nil
+}
+
+func (c *KubeClient) WaitRunnerStarted(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error) {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if ns == "" || name == "" {
+		return RunnerPodStatus{}, errors.New("namespace and podName are required")
+	}
+	if timeout <= 0 {
+		timeout = defaultRunnerStartupTimeout
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return RunnerPodStatus{}, err
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	interval := c.pollInterval()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	var lastStatus RunnerPodStatus
+	for {
+		pod, getErr := bundle.Typed.CoreV1().Pods(ns).Get(waitCtx, name, metav1.GetOptions{})
+		if getErr == nil {
+			st, state, headline := evaluateRunnerPod(pod)
+			lastStatus = st
+			switch state {
+			case runnerCheckStarted:
+				return sanitizeRunnerPodStatus(st), nil
+			case runnerCheckFailed:
+				diagCtx, diagCancel := context.WithTimeout(context.Background(), runnerDiagTimeout)
+				events := c.recentPodEvents(diagCtx, kubeconfig, ns, name, 3)
+				diagCancel()
+				st.RecentEvents = events
+				st.FailureDetail = formatRunnerFailureDetail(headline, st)
+				st = sanitizeRunnerPodStatus(st)
+				return st, fmt.Errorf("runner pod %s/%s failed before starting: %s", ns, name, st.FailureDetail)
+			}
+		} else if waitCtx.Err() == nil && !apierrors.IsNotFound(getErr) {
+			return lastStatus, wrapKubeError("get runner pod "+ns+"/"+name, getErr)
+		}
+
+		select {
+		case <-waitCtx.Done():
+			diagCtx, diagCancel := context.WithTimeout(context.Background(), runnerDiagTimeout)
+			if latestPod, latestErr := bundle.Typed.CoreV1().Pods(ns).Get(diagCtx, name, metav1.GetOptions{}); latestErr == nil {
+				lastStatus, _, _ = evaluateRunnerPod(latestPod)
+			}
+			lastStatus.Name = name
+			lastStatus.Namespace = ns
+			lastStatus.RecentEvents = c.recentPodEvents(diagCtx, kubeconfig, ns, name, 3)
+			diagCancel()
+
+			if ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				lastStatus.FailureDetail = formatRunnerFailureDetail(
+					fmt.Sprintf("runner container %q did not enter Running state within %s", RunnerContainerName, timeout),
+					lastStatus,
+				)
+				lastStatus = sanitizeRunnerPodStatus(lastStatus)
+				return lastStatus, fmt.Errorf("%w: %s", ErrRunnerStartupTimeout, lastStatus.FailureDetail)
+			}
+			lastStatus.FailureDetail = formatRunnerFailureDetail(
+				fmt.Sprintf("waiting for runner container %q cancelled", RunnerContainerName),
+				lastStatus,
+			)
+			lastStatus = sanitizeRunnerPodStatus(lastStatus)
+			return lastStatus, fmt.Errorf("wait runner pod %s/%s: %w", ns, name, waitCtx.Err())
+		case <-timer.C:
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (c *KubeClient) CopyPodArtifacts(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error) {
+	ns := strings.TrimSpace(namespace)
+	if err := c.validateWorkloadNamespace(ns); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(podName)
+	if name == "" {
+		return nil, errors.New("runner pod name is required")
+	}
+	if strings.TrimSpace(destDir) == "" {
+		return nil, errors.New("artifact destination directory is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+
+	limit := int64(maxArtifactStreamBytes)
+	opts := &corev1.PodLogOptions{
+		Container:  RunnerContainerName,
+		LimitBytes: &limit,
+	}
+	stream, err := bundle.Typed.CoreV1().Pods(ns).GetLogs(name, opts).Stream(ctx)
+	if err != nil {
+		return nil, wrapKubeError("stream runner artifacts "+ns+"/"+name, err)
+	}
+	defer stream.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(stream, maxArtifactStreamBytes+1))
+	if err != nil {
+		return nil, wrapKubeError("read runner artifacts "+ns+"/"+name, err)
+	}
+	return ExtractPodArtifactsFromStream(raw, destDir)
+}
+
+func (c *KubeClient) DeletePod(ctx context.Context, kubeconfig, namespace, podName string) error {
+	ns := strings.TrimSpace(namespace)
+	if err := c.validateWorkloadNamespace(ns); err != nil {
+		return err
+	}
+	name := strings.TrimSpace(podName)
+	if name == "" {
+		return errors.New("pod name is required")
+	}
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return err
+	}
+	err = bundle.Typed.CoreV1().Pods(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return wrapKubeError("delete pod "+ns+"/"+name, err)
+	}
+	return nil
+}
+
+type runnerCheckState int
+
+const (
+	runnerCheckPending runnerCheckState = iota
+	runnerCheckStarted
+	runnerCheckFailed
+)
+
+func evaluateRunnerPod(pod *corev1.Pod) (RunnerPodStatus, runnerCheckState, string) {
+	st := buildRunnerPodStatus(pod, nil)
+	if pod == nil {
+		return st, runnerCheckPending, ""
+	}
+
+	// Check init container failures early (never treat a running init container as runner started).
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.State.Waiting != nil && isFatalWaitingReason(cs.State.Waiting.Reason) {
+			st.WaitingReason = cs.State.Waiting.Reason
+			st.WaitingMessage = redact.Sanitize(cs.State.Waiting.Message)
+			return sanitizeRunnerPodStatus(st), runnerCheckFailed, fmt.Sprintf("init container %q failed (%s)", cs.Name, cs.State.Waiting.Reason)
+		}
+		if cs.State.Terminated != nil && (cs.State.Terminated.ExitCode != 0 || cs.State.Terminated.Reason == "OOMKilled") {
+			st.ExitCode = cs.State.Terminated.ExitCode
+			st.WaitingReason = cs.State.Terminated.Reason
+			st.WaitingMessage = redact.Sanitize(cs.State.Terminated.Message)
+			return sanitizeRunnerPodStatus(st), runnerCheckFailed, fmt.Sprintf("init container %q terminated (%s exit=%d)", cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode)
+		}
+	}
+
+	// Explicitly inspect ONLY the container named "runner".
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != RunnerContainerName {
+			continue
+		}
+		if cs.State.Running != nil {
+			st.RunnerContainerRunning = true
+			return sanitizeRunnerPodStatus(st), runnerCheckStarted, ""
+		}
+		if cs.State.Terminated != nil {
+			st.RunnerContainerTerminated = true
+			st.ExitCode = cs.State.Terminated.ExitCode
+			if cs.State.Terminated.ExitCode == 0 && cs.State.Terminated.Reason != "OOMKilled" && pod.Status.Phase != corev1.PodFailed {
+				return sanitizeRunnerPodStatus(st), runnerCheckStarted, ""
+			}
+			reason := cs.State.Terminated.Reason
+			if reason == "" {
+				reason = "Error"
+			}
+			st.WaitingReason = reason
+			st.WaitingMessage = redact.Sanitize(cs.State.Terminated.Message)
+			return sanitizeRunnerPodStatus(st), runnerCheckFailed, fmt.Sprintf("runner container terminated (%s exit=%d)", reason, cs.State.Terminated.ExitCode)
+		}
+		if cs.State.Waiting != nil {
+			reason := cs.State.Waiting.Reason
+			msg := redact.Sanitize(cs.State.Waiting.Message)
+			st.WaitingReason = reason
+			st.WaitingMessage = msg
+			if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+				st.ExitCode = cs.LastTerminationState.Terminated.ExitCode
+				return sanitizeRunnerPodStatus(st), runnerCheckFailed, fmt.Sprintf("runner container killed (%s exit=%d)", cs.LastTerminationState.Terminated.Reason, cs.LastTerminationState.Terminated.ExitCode)
+			}
+			if isFatalWaitingReason(reason) {
+				if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.ExitCode != 0 {
+					st.ExitCode = cs.LastTerminationState.Terminated.ExitCode
+				}
+				return sanitizeRunnerPodStatus(st), runnerCheckFailed, fmt.Sprintf("runner container failed before starting (%s)", reason)
+			}
+		}
+	}
+
+	if pod.Status.Phase == corev1.PodFailed {
+		if st.WaitingReason == "" {
+			st.WaitingReason = pod.Status.Reason
+		}
+		if st.WaitingMessage == "" {
+			st.WaitingMessage = redact.Sanitize(pod.Status.Message)
+		}
+		return sanitizeRunnerPodStatus(st), runnerCheckFailed, "runner pod entered Failed phase"
+	}
+
+	return sanitizeRunnerPodStatus(st), runnerCheckPending, ""
+}
+
+func buildRunnerPodStatus(pod *corev1.Pod, events []ClusterEvent) RunnerPodStatus {
+	if pod == nil {
+		return RunnerPodStatus{
+			Conditions:   []PodCondition{},
+			RecentEvents: cloneClusterEvents(events),
+		}
+	}
+	conditions := make([]PodCondition, 0, len(pod.Status.Conditions))
+	for _, cond := range pod.Status.Conditions {
+		conditions = append(conditions, PodCondition{
+			Type:    string(cond.Type),
+			Status:  string(cond.Status),
+			Reason:  cond.Reason,
+			Message: redact.Sanitize(cond.Message),
+		})
+	}
+	return RunnerPodStatus{
+		Name:         pod.Name,
+		Namespace:    pod.Namespace,
+		Phase:        string(pod.Status.Phase),
+		Conditions:   conditions,
+		RecentEvents: cloneClusterEvents(events),
+	}
+}
+
+func isFatalWaitingReason(reason string) bool {
+	switch reason {
+	case "ImagePullBackOff",
+		"ErrImagePull",
+		"InvalidImageName",
+		"CrashLoopBackOff",
+		"CreateContainerConfigError",
+		"CreateContainerError",
+		"RunContainerError",
+		"OOMKilled":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *KubeClient) recentPodEvents(ctx context.Context, kubeconfig, namespace, podName string, limit int) []ClusterEvent {
+	events, err := c.ListEvents(ctx, kubeconfig, namespace)
+	if err != nil || len(events) == 0 {
+		return []ClusterEvent{}
+	}
+	filtered := make([]ClusterEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.InvolvedName == podName {
+			filtered = append(filtered, ev)
+		}
+	}
+	return lastSanitizedEvents(filtered, limit)
 }
 
 func monitoringNSPriority(ns string) int {

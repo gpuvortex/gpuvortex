@@ -4,17 +4,24 @@
 package k8s
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -1835,5 +1842,569 @@ func TestStubClientLeasePoolAndMonitoringParity(t *testing.T) {
 		if !c.Detected || c.Status != "ready" {
 			t.Fatalf("expected ready default stub component, got %+v", c)
 		}
+	}
+}
+
+func makeTarArchive(t *testing.T, entries []struct {
+	name     string
+	body     string
+	typeflag byte
+	linkname string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: tf,
+			Mode:     0o644,
+			Linkname: e.linkname,
+		}
+		if tf == tar.TypeReg || tf == tar.TypeRegA {
+			hdr.Size = int64(len(e.body))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %q: %v", e.name, err)
+		}
+		if tf == tar.TypeReg || tf == tar.TypeRegA {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("write tar body %q: %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeBase64TarGzLog(t *testing.T, tarData []byte) string {
+	t.Helper()
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(tarData); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+	return "aiperf completed\n" + ArtifactTarGzBeginMarker + "\n" + encoded + "\n" + ArtifactTarGzEndMarker + "\n"
+}
+
+func TestKubeClientRunnerPodLifecycleAndTolerations(t *testing.T) {
+	ctx := context.Background()
+	client, typed, _ := newFakeKubeClient()
+	client.SetRunnerPollInterval(10 * time.Millisecond)
+
+	ns := "gpuvortex-run-sim"
+	if _, err := client.CreateRunnerPod(ctx, "", RunnerPodRequest{
+		Name:      "bad-ns-pod",
+		Namespace: "kube-system",
+		Image:     "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+	}); err == nil {
+		t.Fatal("expected CreateRunnerPod to reject protected namespace")
+	}
+
+	st, err := client.CreateRunnerPod(ctx, "", RunnerPodRequest{
+		Name:      "gv-sim-001",
+		Namespace: ns,
+		Image:     "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+		Command:   []string{"sh", "-c"},
+		Args:      []string{"echo ok"},
+		Env:       map[string]string{"AIPERF_URL": "http://dynamo-frontend.gpuvortex-run-sim.svc.cluster.local:8000"},
+		StaticTolerations: []NodeTaint{
+			{Key: "nvidia.com/gpu", Value: "present", Effect: "NoSchedule"},
+			{Key: "node.kubernetes.io/not-ready", Effect: "NoSchedule"},
+			{Key: "maintenance", Value: "drain", Effect: "NoExecute"},
+		},
+		Labels: map[string]string{"gpuvortex.ai/simulation-id": "sim-001"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRunnerPod: %v", err)
+	}
+	if st.Name != "gv-sim-001" || st.Namespace != ns {
+		t.Fatalf("unexpected initial runner pod status: %+v", st)
+	}
+
+	pod, err := typed.CoreV1().Pods(ns).Get(ctx, "gv-sim-001", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get created runner pod: %v", err)
+	}
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		t.Fatalf("expected RestartPolicyNever, got %s", pod.Spec.RestartPolicy)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatal("expected AutomountServiceAccountToken=false")
+	}
+	if len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Name != RunnerContainerName {
+		t.Fatalf("expected single container named %q, got %+v", RunnerContainerName, pod.Spec.Containers)
+	}
+	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != "nvidia.com/gpu" {
+		t.Fatalf("expected only safe static toleration, got %+v", pod.Spec.Tolerations)
+	}
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		p, gerr := typed.CoreV1().Pods(ns).Get(context.Background(), "gv-sim-001", metav1.GetOptions{})
+		if gerr != nil {
+			return
+		}
+		p.Status.Phase = corev1.PodRunning
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:  RunnerContainerName,
+				Ready: true,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			},
+		}
+		_, _ = typed.CoreV1().Pods(ns).UpdateStatus(context.Background(), p, metav1.UpdateOptions{})
+	}()
+
+	started, err := client.WaitRunnerStarted(ctx, "", ns, "gv-sim-001", 2*time.Second)
+	if err != nil {
+		t.Fatalf("WaitRunnerStarted: %v", err)
+	}
+	if !started.RunnerContainerRunning || started.Phase != "Running" {
+		t.Fatalf("expected runner container running, got %+v", started)
+	}
+
+	// DeletePod succeeds and is idempotent on 404.
+	if err := client.DeletePod(ctx, "", ns, "gv-sim-001"); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	if err := client.DeletePod(ctx, "", ns, "gv-sim-001"); err != nil {
+		t.Fatalf("expected idempotent DeletePod on 404, got %v", err)
+	}
+}
+
+func TestKubeClientWaitRunnerStartedRejectsInitOnlyAndCollectsTimeoutDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-timeout"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	objs := []runtime.Object{
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "gv-sim-init", Namespace: ns},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+					{Type: corev1.PodReady, Status: corev1.ConditionFalse, Reason: "ContainersNotReady", Message: "runner not running password=topsecretpass"},
+				},
+				InitContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:  "init-wait",
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					},
+				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:  "sidecar",
+						Ready: true,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					},
+					{
+						Name:  RunnerContainerName,
+						Ready: false,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "PodInitializing",
+								Message: "waiting on init container Authorization: Bearer runner-secret-token",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	// Seed 5 events; only the newest 3 must be returned, all sanitized.
+	for i := 1; i <= 5; i++ {
+		msg := fmt.Sprintf("event-%d pulling https://u:pw%d@registry.local/img", i, i)
+		if i == 5 {
+			msg = "event-5 failed HF_TOKEN=hf_secrettoken1234567890"
+		}
+		objs = append(objs, &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("ev-%d", i), Namespace: ns},
+			Type:           "Warning",
+			Reason:         fmt.Sprintf("Reason%d", i),
+			Message:        msg,
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "gv-sim-init"},
+			Count:          1,
+			FirstTimestamp: metav1.NewTime(now.Add(time.Duration(i) * time.Second)),
+			LastTimestamp:  metav1.NewTime(now.Add(time.Duration(i) * time.Second)),
+		})
+	}
+
+	client, _, _ := newFakeKubeClient(objs...)
+	client.SetRunnerPollInterval(10 * time.Millisecond)
+
+	st, err := client.WaitRunnerStarted(ctx, "", ns, "gv-sim-init", 70*time.Millisecond)
+	if !errors.Is(err, ErrRunnerStartupTimeout) {
+		t.Fatalf("expected ErrRunnerStartupTimeout, got %v (status=%+v)", err, st)
+	}
+	if st.RunnerContainerRunning {
+		t.Fatal("must NOT report runner started when only init/sidecar containers are running")
+	}
+	if len(st.RecentEvents) != 3 {
+		t.Fatalf("expected exactly 3 most recent events, got %d: %+v", len(st.RecentEvents), st.RecentEvents)
+	}
+	if st.RecentEvents[0].Reason != "Reason5" || st.RecentEvents[1].Reason != "Reason4" || st.RecentEvents[2].Reason != "Reason3" {
+		t.Fatalf("expected events sorted newest-first [Reason5 Reason4 Reason3], got %+v", st.RecentEvents)
+	}
+	if redact.ContainsPlaintextSecret(st.FailureDetail) {
+		t.Fatalf("FailureDetail leaked plaintext secret: %q", st.FailureDetail)
+	}
+	for _, secret := range []string{"topsecretpass", "runner-secret-token", "hf_secrettoken1234567890", "u:pw5@", "u:pw4@", "u:pw3@"} {
+		if strings.Contains(st.FailureDetail, secret) {
+			t.Fatalf("FailureDetail leaked %q: %q", secret, st.FailureDetail)
+		}
+	}
+	if !strings.Contains(st.FailureDetail, "PodInitializing") || !strings.Contains(st.FailureDetail, "Reason5") {
+		t.Fatalf("expected rich diagnostics in FailureDetail: %q", st.FailureDetail)
+	}
+}
+
+func TestKubeClientWaitRunnerStartedEarlyFailures(t *testing.T) {
+	ns := "gpuvortex-run-early-fail"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	cases := []struct {
+		name      string
+		podStatus corev1.PodStatus
+		wantToken string
+	}{
+		{
+			name: "ImagePullBackOff",
+			podStatus: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: RunnerContainerName,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "ImagePullBackOff",
+								Message: "Back-off pulling https://user:pullsecret@nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+							},
+						},
+					},
+				},
+			},
+			wantToken: "ImagePullBackOff",
+		},
+		{
+			name: "ErrImagePull",
+			podStatus: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: RunnerContainerName,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "ErrImagePull",
+								Message: "unauthorized token=rawpulltok",
+							},
+						},
+					},
+				},
+			},
+			wantToken: "ErrImagePull",
+		},
+		{
+			name: "CrashLoopBackOff",
+			podStatus: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: RunnerContainerName,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "CrashLoopBackOff",
+								Message: "back-off restarting failed container Bearer crashsecret",
+							},
+						},
+						LastTerminationState: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{Reason: "Error", ExitCode: 2},
+						},
+					},
+				},
+			},
+			wantToken: "CrashLoopBackOff",
+		},
+		{
+			name: "OOMKilled",
+			podStatus: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: RunnerContainerName,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "restarting"},
+						},
+						LastTerminationState: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137},
+						},
+					},
+				},
+			},
+			wantToken: "OOMKilled",
+		},
+		{
+			name: "NonZeroExit",
+			podStatus: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: RunnerContainerName,
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{
+								Reason:   "Error",
+								ExitCode: 13,
+								Message:  "bad config api_key=secretkey99",
+							},
+						},
+					},
+				},
+			},
+			wantToken: "exitCode=13",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			podName := "gv-sim-" + strings.ToLower(tc.name)
+			client, _, _ := newFakeKubeClient(
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: ns},
+					Status:     tc.podStatus,
+				},
+				&corev1.Event{
+					ObjectMeta:     metav1.ObjectMeta{Name: "ev-1", Namespace: ns},
+					Type:           "Warning",
+					Reason:         "Failed",
+					Message:        "pull failed Bearer evsecret99",
+					InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: podName},
+					LastTimestamp:  metav1.NewTime(now),
+				},
+			)
+			client.SetRunnerPollInterval(10 * time.Millisecond)
+			start := time.Now()
+			st, err := client.WaitRunnerStarted(context.Background(), "", ns, podName, 5*time.Second)
+			if err == nil {
+				t.Fatalf("expected early failure for %s, got nil", tc.name)
+			}
+			if errors.Is(err, ErrRunnerStartupTimeout) {
+				t.Fatalf("expected early failure instead of timeout for %s: %v", tc.name, err)
+			}
+			if time.Since(start) > 1*time.Second {
+				t.Fatalf("expected fast failure for %s, took %s", tc.name, time.Since(start))
+			}
+			if st.RunnerContainerRunning {
+				t.Fatalf("expected RunnerContainerRunning=false for %s", tc.name)
+			}
+			if !strings.Contains(st.FailureDetail, tc.wantToken) {
+				t.Fatalf("expected %q in FailureDetail %q", tc.wantToken, st.FailureDetail)
+			}
+			if redact.ContainsPlaintextSecret(st.FailureDetail) {
+				t.Fatalf("FailureDetail leaked secret for %s: %q", tc.name, st.FailureDetail)
+			}
+			if len(st.RecentEvents) != 1 {
+				t.Fatalf("expected 1 sanitized event for %s, got %+v", tc.name, st.RecentEvents)
+			}
+		})
+	}
+}
+
+func TestKubeClientCopyPodArtifactsAndPathTraversal(t *testing.T) {
+	ctx := context.Background()
+	ns := "gpuvortex-run-artifacts"
+	var payload string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.RawQuery, "container="+RunnerContainerName) {
+			http.Error(w, "missing runner container param", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("NewForConfig: %v", err)
+	}
+	client := NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (ClientBundle, error) {
+		return ClientBundle{Typed: cs}, nil
+	})
+
+	// 1. Valid multi-file base64 tar.gz extraction.
+	validTar := makeTarArchive(t, []struct {
+		name     string
+		body     string
+		typeflag byte
+		linkname string
+	}{
+		{name: "profile_export_aiperf.json", body: `{"time_to_first_token":{"avg":31.2,"unit":"ms"}}`},
+		{name: "sub/inputs.json", body: `{"requests":16}`},
+	})
+	payload = makeBase64TarGzLog(t, validTar)
+	dest := filepath.Join(t.TempDir(), "out")
+	files, err := client.CopyPodArtifacts(ctx, "", ns, "gv-sim-ok", dest)
+	if err != nil {
+		t.Fatalf("CopyPodArtifacts valid: %v", err)
+	}
+	if len(files) != 2 || files[0] != "profile_export_aiperf.json" || files[1] != "sub/inputs.json" {
+		t.Fatalf("unexpected extracted files: %v", files)
+	}
+	raw, err := os.ReadFile(filepath.Join(dest, "sub", "inputs.json"))
+	if err != nil || string(raw) != `{"requests":16}` {
+		t.Fatalf("unexpected extracted content: %q err=%v", string(raw), err)
+	}
+
+	// 2. Reject traversal, absolute paths, symlinks, and hard links.
+	attacks := []struct {
+		name  string
+		entry struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}
+	}{
+		{name: "parent_traversal", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "../escape.txt", body: "bad"}},
+		{name: "nested_traversal", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "a/../../escape.txt", body: "bad"}},
+		{name: "absolute_path", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "/etc/passwd", body: "bad"}},
+		{name: "symlink", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "link", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"}},
+		{name: "hardlink", entry: struct {
+			name     string
+			body     string
+			typeflag byte
+			linkname string
+		}{name: "hlink", typeflag: tar.TypeLink, linkname: "/etc/passwd"}},
+	}
+	for _, atk := range attacks {
+		t.Run(atk.name, func(t *testing.T) {
+			parent := t.TempDir()
+			atkDest := filepath.Join(parent, "dest")
+			payload = makeBase64TarGzLog(t, makeTarArchive(t, []struct {
+				name     string
+				body     string
+				typeflag byte
+				linkname string
+			}{atk.entry}))
+			if _, err := client.CopyPodArtifacts(ctx, "", ns, "gv-sim-bad", atkDest); err == nil {
+				t.Fatalf("expected CopyPodArtifacts to reject %s", atk.name)
+			}
+			if _, statErr := os.Stat(filepath.Join(parent, "escape.txt")); !os.IsNotExist(statErr) {
+				t.Fatalf("attack %s escaped destination directory", atk.name)
+			}
+		})
+	}
+
+	// 3. Reject pre-existing symlink inside destDir.
+	parent := t.TempDir()
+	outsideFile := filepath.Join(parent, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	symDest := filepath.Join(parent, "dest")
+	if err := os.MkdirAll(symDest, 0o750); err != nil {
+		t.Fatalf("mkdir symDest: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symDest, "profile_export_aiperf.json")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	payload = makeBase64TarGzLog(t, validTar)
+	if _, err := client.CopyPodArtifacts(ctx, "", ns, "gv-sim-sym", symDest); err == nil {
+		t.Fatal("expected CopyPodArtifacts to reject pre-existing symlink in destDir")
+	}
+	after, _ := os.ReadFile(outsideFile)
+	if string(after) != "untouched" {
+		t.Fatalf("outside file was modified through symlink: %q", string(after))
+	}
+}
+
+func TestStubClientRunnerPodParity(t *testing.T) {
+	ctx := context.Background()
+	stub := NewStubClient()
+	ns := "gpuvortex-run-stub-sim"
+
+	// Default lifecycle.
+	if _, err := stub.CreateRunnerPod(ctx, "", RunnerPodRequest{
+		Name:      "gv-sim-ok",
+		Namespace: ns,
+		Image:     "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+	}); err != nil {
+		t.Fatalf("stub CreateRunnerPod: %v", err)
+	}
+	st, err := stub.WaitRunnerStarted(ctx, "", ns, "gv-sim-ok", time.Second)
+	if err != nil || !st.RunnerContainerRunning {
+		t.Fatalf("expected stub runner started, got st=%+v err=%v", st, err)
+	}
+	dest := filepath.Join(t.TempDir(), "artifacts")
+	files, err := stub.CopyPodArtifacts(ctx, "", ns, "gv-sim-ok", dest)
+	if err != nil || len(files) != 1 || files[0] != "profile_export_aiperf.json" {
+		t.Fatalf("unexpected stub CopyPodArtifacts: files=%v err=%v", files, err)
+	}
+	if err := stub.DeletePod(ctx, "", ns, "gv-sim-ok"); err != nil {
+		t.Fatalf("stub DeletePod: %v", err)
+	}
+
+	// Path traversal rejected on StubClient too.
+	stub.SetRunnerArtifacts(ns, "gv-sim-badpath", map[string][]byte{"../escape.txt": []byte("nope")})
+	if _, err := stub.CopyPodArtifacts(ctx, "", ns, "gv-sim-badpath", t.TempDir()); err == nil {
+		t.Fatal("expected stub CopyPodArtifacts to reject traversal path")
+	}
+
+	// Injected ImagePullBackOff redacts secrets.
+	stub.InjectRunnerImagePullBackOff(ns, "gv-sim-pull", "pull failed Bearer supersecretpull", []ClusterEvent{
+		{Type: "Warning", Reason: "Failed", Message: "HF_TOKEN=hf_pullsecret123456", LastSeen: time.Now().UTC()},
+	})
+	_, _ = stub.CreateRunnerPod(ctx, "", RunnerPodRequest{
+		Name:      "gv-sim-pull",
+		Namespace: ns,
+		Image:     "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+	})
+	pullSt, err := stub.WaitRunnerStarted(ctx, "", ns, "gv-sim-pull", time.Second)
+	if err == nil || !strings.Contains(pullSt.FailureDetail, "ImagePullBackOff") || redact.ContainsPlaintextSecret(pullSt.FailureDetail) {
+		t.Fatalf("unexpected stub ImagePullBackOff result: st=%+v err=%v", pullSt, err)
+	}
+
+	// Injected startup timeout returns ErrRunnerStartupTimeout.
+	stub.InjectRunnerStartupTimeout(ns, "gv-sim-to", nil)
+	_, _ = stub.CreateRunnerPod(ctx, "", RunnerPodRequest{
+		Name:      "gv-sim-to",
+		Namespace: ns,
+		Image:     "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0",
+	})
+	_, err = stub.WaitRunnerStarted(ctx, "", ns, "gv-sim-to", time.Second)
+	if !errors.Is(err, ErrRunnerStartupTimeout) {
+		t.Fatalf("expected ErrRunnerStartupTimeout from stub, got %v", err)
 	}
 }
