@@ -18,6 +18,7 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	t.Setenv("GPUVORTEX_DELETE_SYNC_TIMEOUT_SECONDS", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_MODE", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_URL", "")
+	t.Setenv("GPUVORTEX_AISIMULATE_TOKEN", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_BIN", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "")
@@ -38,7 +39,7 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	if cfg.PrometheusURL != "" || cfg.DeleteSyncTimeoutSeconds != DefaultDeleteSyncTimeoutSeconds {
 		t.Fatalf("unexpected default telemetry/delete settings: prom=%q timeout=%d", cfg.PrometheusURL, cfg.DeleteSyncTimeoutSeconds)
 	}
-	if cfg.AISimulateMode != AISimulateModeStub || cfg.AISimulateURL != "" || cfg.AISimulateBin != "" || cfg.AISimulateMaxConcurrency != DefaultAISimulateMaxConcurrency || cfg.AISimulateTimeoutSeconds != DefaultAISimulateTimeoutSeconds {
+	if cfg.AISimulateMode != AISimulateModeStub || cfg.AISimulateURL != "" || cfg.AISimulateToken != "" || cfg.AISimulateBin != "" || cfg.AISimulateMaxConcurrency != DefaultAISimulateMaxConcurrency || cfg.AISimulateTimeoutSeconds != DefaultAISimulateTimeoutSeconds {
 		t.Fatalf("unexpected default aisimulate settings: %+v", cfg)
 	}
 
@@ -54,6 +55,7 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 		"--delete-sync-timeout-seconds=60",
 		"--aisimulate-mode=http",
 		"--aisimulate-url=http://aisim.internal:9001/",
+		"--aisimulate-token=sidecar-flag-token",
 		"--aisimulate-bin=/usr/local/bin/aisimulate",
 		"--aisimulate-max-concurrency=4",
 		"--aisimulate-timeout-seconds=90",
@@ -73,7 +75,7 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	if cfg.PrometheusURL != "http://prom.monitoring.svc:9090" || cfg.DeleteSyncTimeoutSeconds != 60 {
 		t.Fatalf("unexpected prom/delete flag override: %+v", cfg)
 	}
-	if cfg.AISimulateMode != AISimulateModeHTTP || cfg.AISimulateURL != "http://aisim.internal:9001" || cfg.AISimulateBin != "/usr/local/bin/aisimulate" || cfg.AISimulateMaxConcurrency != 4 || cfg.AISimulateTimeoutSeconds != 90 {
+	if cfg.AISimulateMode != AISimulateModeHTTP || cfg.AISimulateURL != "http://aisim.internal:9001" || cfg.AISimulateToken != "sidecar-flag-token" || cfg.AISimulateBin != "/usr/local/bin/aisimulate" || cfg.AISimulateMaxConcurrency != 4 || cfg.AISimulateTimeoutSeconds != 90 {
 		t.Fatalf("unexpected aisimulate flag override: %+v", cfg)
 	}
 }
@@ -147,6 +149,7 @@ func TestLoadRejectsInvalidModes(t *testing.T) {
 func TestLoadAISimulateEnvAndValidation(t *testing.T) {
 	t.Setenv("GPUVORTEX_AISIMULATE_MODE", "SUBPROCESS")
 	t.Setenv("GPUVORTEX_AISIMULATE_URL", "https://sim.example.com/")
+	t.Setenv("GPUVORTEX_AISIMULATE_TOKEN", " sidecar-env-token ")
 	t.Setenv("GPUVORTEX_AISIMULATE_BIN", " /opt/sim/aisim ")
 	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "6")
 	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "45")
@@ -155,7 +158,7 @@ func TestLoadAISimulateEnvAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromArgs aisimulate env: %v", err)
 	}
-	if cfg.AISimulateMode != AISimulateModeSubprocess || cfg.AISimulateURL != "https://sim.example.com" || cfg.AISimulateBin != "/opt/sim/aisim" || cfg.AISimulateMaxConcurrency != 6 || cfg.AISimulateTimeoutSeconds != 45 {
+	if cfg.AISimulateMode != AISimulateModeSubprocess || cfg.AISimulateURL != "https://sim.example.com" || cfg.AISimulateToken != "sidecar-env-token" || cfg.AISimulateBin != "/opt/sim/aisim" || cfg.AISimulateMaxConcurrency != 6 || cfg.AISimulateTimeoutSeconds != 45 {
 		t.Fatalf("unexpected aisimulate env config: %+v", cfg)
 	}
 

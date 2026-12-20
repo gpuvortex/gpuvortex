@@ -1,0 +1,82 @@
+# Optional Kubernetes strategic-merge patch adding the AISimulate bridge sidecar
+# listening on pod loopback (127.0.0.1:8090), keeping the core Go image free of Python.
+#
+# Usage:
+#   kubectl patch deployment gpuvortex -n gpuvortex-system \
+#     --patch-file deploy/k8s/05-aisimulate-sidecar.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpuvortex
+  namespace: gpuvortex-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: gpuvortex
+          env:
+            - name: GPUVORTEX_AISIMULATE_MODE
+              value: "http"
+            - name: GPUVORTEX_AISIMULATE_URL
+              value: "http://127.0.0.1:8090"
+            - name: GPUVORTEX_AISIMULATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gpuvortex-aisimulate
+                  key: token
+                  optional: true
+        - name: gpuvortex-aisimulate
+          image: ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --host
+            - 127.0.0.1
+            - --port
+            - "8090"
+          ports:
+            - containerPort: 8090
+              name: aisimulate
+          env:
+            - name: AISIMULATE_BRIDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gpuvortex-aisimulate
+                  key: token
+                  optional: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          # Exec probe runs inside the pod loopback namespace because the sidecar binds strictly to 127.0.0.1.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2); sys.exit(0 if r.status == 200 else 1)"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2); sys.exit(0 if r.status == 200 else 1)"
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
