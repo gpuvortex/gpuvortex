@@ -164,6 +164,11 @@ func CollectLiveTelemetry(
 	})
 }
 
+type telemetryExtras struct {
+	podSamples   []PodMetricSample
+	kvTransferMs *float64
+}
+
 func collectSimulationTelemetry(
 	ctx context.Context,
 	run SimulationRunRecord,
@@ -174,6 +179,20 @@ func collectSimulationTelemetry(
 	opts TelemetryCollectorOptions,
 	cfg telemetryModeConfig,
 ) SimulationTelemetryResponse {
+	resp, _ := collectSimulationTelemetryWithExtras(ctx, run, dep, cls, k8sClient, promClient, opts, cfg)
+	return resp
+}
+
+func collectSimulationTelemetryWithExtras(
+	ctx context.Context,
+	run SimulationRunRecord,
+	dep store.DeploymentRecord,
+	cls store.ClusterRecord,
+	k8sClient k8s.ClusterClient,
+	promClient *telemetry.PrometheusClient,
+	opts TelemetryCollectorOptions,
+	cfg telemetryModeConfig,
+) (SimulationTelemetryResponse, telemetryExtras) {
 	warnings := make([]string, 0, len(opts.InitialWarnings))
 	warnings = append(warnings, opts.InitialWarnings...)
 
@@ -196,6 +215,7 @@ func collectSimulationTelemetry(
 	var skewSeconds float64
 	var skewWarning string
 	var rolesMap map[string]RoleTelemetry
+	var extras telemetryExtras
 
 	if promClient != nil {
 		remoteNow, timeErr := promClient.ServerTime(ctx)
@@ -215,7 +235,7 @@ func collectSimulationTelemetry(
 				threshold,
 			)
 			var promWarnings []string
-			rolesMap, promWarnings = queryPrometheusRoleTelemetry(
+			rolesMap, extras, promWarnings = queryPrometheusRoleTelemetryWithExtras(
 				ctx,
 				promClient,
 				dep,
@@ -250,7 +270,7 @@ func collectSimulationTelemetry(
 	if len(deduped) > 0 {
 		resp.Warnings = deduped
 	}
-	return resp
+	return resp, extras
 }
 
 func collectRoleHardwareAllocations(
@@ -308,7 +328,7 @@ func collectRoleHardwareAllocations(
 	return pods, allocs, warnings
 }
 
-func queryPrometheusRoleTelemetry(
+func queryPrometheusRoleTelemetryWithExtras(
 	ctx context.Context,
 	promClient *telemetry.PrometheusClient,
 	dep store.DeploymentRecord,
@@ -318,8 +338,9 @@ func queryPrometheusRoleTelemetry(
 	start, end time.Time,
 	step time.Duration,
 	aggregation string,
-) (map[string]RoleTelemetry, []string) {
+) (map[string]RoleTelemetry, telemetryExtras, []string) {
 	warnings := make([]string, 0)
+	var extras telemetryExtras
 	ns := escapePromLabelValue(strings.TrimSpace(dep.Namespace))
 	engine := strings.ToLower(strings.TrimSpace(dep.Engine))
 
@@ -373,6 +394,49 @@ func queryPrometheusRoleTelemetry(
 		sum   float64
 		count int
 	}
+	type podAgg struct {
+		role      string
+		podName   string
+		gpuUtil   bucket
+		running   bucket
+		waiting   bucket
+	}
+	podSamplesAcc := make(map[string]*podAgg)
+	recordPodMetric := func(labels map[string]string, role, metricKey string, pts []telemetry.PromRangePoint) {
+		if metricKey != "gpuUtilizationPct" && metricKey != "runningRequests" && metricKey != "waitingRequests" {
+			return
+		}
+		podName := extractSeriesPodName(labels)
+		if podName == "" || strings.HasPrefix(strings.ToLower(podName), "gv-sim-") {
+			return
+		}
+		if len(pts) == 0 {
+			return
+		}
+		k := role + "\x00" + podName
+		pa, ok := podSamplesAcc[k]
+		if !ok {
+			pa = &podAgg{role: role, podName: podName}
+			podSamplesAcc[k] = pa
+		}
+		target := &pa.gpuUtil
+		switch metricKey {
+		case "runningRequests":
+			target = &pa.running
+		case "waitingRequests":
+			target = &pa.waiting
+		}
+		if aggregation == "latest" {
+			target.sum += pts[len(pts)-1].Value
+			target.count++
+			return
+		}
+		for _, pt := range pts {
+			target.sum += pt.Value
+			target.count++
+		}
+	}
+
 	acc := make(map[string]map[string]map[int64]*bucket)
 	for _, r := range rolesList {
 		acc[r] = make(map[string]map[int64]*bucket)
@@ -414,6 +478,7 @@ func queryPrometheusRoleTelemetry(
 		}
 		for _, s := range seriesList {
 			role := resolveServingSeriesRole(s.Metric, podRole, rolesList)
+			recordPodMetric(s.Metric, role, spec.key, s.Points)
 			for _, pt := range s.Points {
 				addPoint(role, spec.key, pt.Timestamp, pt.Value, 1.0, spec.additive, spec.isRatio)
 			}
@@ -428,6 +493,7 @@ func queryPrometheusRoleTelemetry(
 		}
 		for _, s := range seriesList {
 			if role, ok := resolveSeriesPodRole(s.Metric, podRole); ok {
+				recordPodMetric(s.Metric, role, spec.key, s.Points)
 				for _, pt := range s.Points {
 					addPoint(role, spec.key, pt.Timestamp, pt.Value, 1.0, spec.additive, false)
 				}
@@ -452,6 +518,59 @@ func queryPrometheusRoleTelemetry(
 				}
 			}
 		}
+	}
+
+	if isDisaggregatedRoles(dep, rolesList) {
+		kvSeries, kvErr := promClient.QueryRange(ctx, "avg(dynamo_kv_transfer_duration_milliseconds) or (avg(dynamo_nixl_transfer_duration_seconds) * 1000)", start, end, step)
+		if kvErr == nil {
+			var sum float64
+			var count int
+			var lastVal float64
+			for _, s := range kvSeries {
+				for _, pt := range s.Points {
+					sum += pt.Value
+					count++
+					lastVal = pt.Value
+				}
+			}
+			if count > 0 {
+				v := round3(sum / float64(count))
+				if aggregation == "latest" {
+					v = round3(lastVal)
+				}
+				extras.kvTransferMs = &v
+			}
+		}
+	}
+
+	if len(podSamplesAcc) > 0 {
+		samples := make([]PodMetricSample, 0, len(podSamplesAcc))
+		for _, pa := range podSamplesAcc {
+			sample := PodMetricSample{
+				PodName: pa.podName,
+				Role:    pa.role,
+			}
+			if pa.gpuUtil.count > 0 {
+				v := round3(pa.gpuUtil.sum / float64(pa.gpuUtil.count))
+				sample.GPUUtilizationPct = &v
+			}
+			if pa.running.count > 0 {
+				v := round3(pa.running.sum / float64(pa.running.count))
+				sample.RunningRequests = &v
+			}
+			if pa.waiting.count > 0 {
+				v := round3(pa.waiting.sum / float64(pa.waiting.count))
+				sample.WaitingRequests = &v
+			}
+			samples = append(samples, sample)
+		}
+		sort.Slice(samples, func(i, j int) bool {
+			if samples[i].Role != samples[j].Role {
+				return samples[i].Role < samples[j].Role
+			}
+			return samples[i].PodName < samples[j].PodName
+		})
+		extras.podSamples = samples
 	}
 
 	out := make(map[string]RoleTelemetry, len(acc))
@@ -529,7 +648,32 @@ func queryPrometheusRoleTelemetry(
 			Series:   seriesMap,
 		}
 	}
-	return out, warnings
+	return out, extras, warnings
+}
+
+func extractSeriesPodName(labels map[string]string) string {
+	for _, k := range []string{"exported_pod", "pod", "pod_name"} {
+		if v := strings.TrimSpace(labels[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isDisaggregatedRoles(dep store.DeploymentRecord, rolesList []string) bool {
+	if dep.Preset == "dynamo-disagg" {
+		return true
+	}
+	hasPrefill := false
+	hasDecode := false
+	for _, r := range rolesList {
+		if r == "prefill" {
+			hasPrefill = true
+		} else if r == "decode" {
+			hasDecode = true
+		}
+	}
+	return hasPrefill && hasDecode
 }
 
 func buildServingQuerySpecs(engine, ns string) []promQuerySpec {

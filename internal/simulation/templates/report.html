@@ -1,0 +1,759 @@
+<!-- Copyright 2026 GPUVortex Authors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPUVortex Simulation Report — {{.SimulationID}}</title>
+  <style>
+    :root {
+      --bg-primary: #F7F7F2;
+      --bg-card: #FFFFFF;
+      --text-primary: #202022;
+      --text-muted: #5E5F64;
+      --brand-accent: #593582;
+      --brand-accent-bg: #EDE4F8;
+      --border-color: #D7D6D1;
+      --control-outline: #85838A;
+      --status-ready: #176448;
+      --status-ready-bg: #E3F2EA;
+      --status-progress: #245A85;
+      --status-progress-bg: #E3EEF8;
+      --status-warning: #855100;
+      --status-warning-bg: #FBEDD5;
+      --status-danger: #A12F3F;
+      --status-danger-bg: #F9E4E5;
+      --chart-series-1: #593582;
+      --chart-series-2: #26727C;
+      --chart-series-3: #806221;
+      --chart-series-4: #3D5D9C;
+      --chart-series-5: #A24B75;
+      --chart-grid: #CEBFD9;
+      --vortex-teal: #1E8E8E;
+      --font-sans: "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background-color: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+
+    .panel {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border-color);
+      padding-bottom: 14px;
+      margin-bottom: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-title {
+      font-size: 20px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .header-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+
+    .meta-item {
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background-color: var(--bg-primary);
+    }
+
+    .meta-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .meta-value {
+      font-size: 13px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    h2 {
+      font-size: 20px;
+      font-weight: 600;
+      margin: 0 0 4px;
+      letter-spacing: -0.01em;
+    }
+
+    h3 {
+      font-size: 14px;
+      font-weight: 600;
+      margin: 14px 0 8px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .muted {
+      color: var(--text-muted);
+      font-size: 12px;
+      margin: 0;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.3;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-ready {
+      color: var(--status-ready);
+      background-color: var(--status-ready-bg);
+      border-color: var(--status-ready);
+    }
+
+    .badge-progress {
+      color: var(--status-progress);
+      background-color: var(--status-progress-bg);
+      border-color: var(--status-progress);
+    }
+
+    .badge-warning {
+      color: var(--status-warning);
+      background-color: var(--status-warning-bg);
+      border-color: var(--status-warning);
+    }
+
+    .badge-danger {
+      color: var(--status-danger);
+      background-color: var(--status-danger-bg);
+      border-color: var(--status-danger);
+    }
+
+    .badge-accent {
+      color: var(--brand-accent);
+      background-color: var(--brand-accent-bg);
+      border-color: var(--brand-accent);
+    }
+
+    .badge-neutral {
+      color: var(--text-primary);
+      background-color: var(--bg-primary);
+      border-color: var(--border-color);
+    }
+
+    .callout {
+      border-left: 4px solid var(--brand-accent);
+      background-color: var(--brand-accent-bg);
+      padding: 10px 14px;
+      border-radius: 4px;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+
+    .callout-warning {
+      border-left: 4px solid var(--status-warning);
+      background-color: var(--status-warning-bg);
+      color: var(--status-warning);
+    }
+
+    .warning-list {
+      margin: 6px 0 0;
+      padding-left: 20px;
+      font-size: 13px;
+    }
+
+    .warning-list li {
+      margin-bottom: 4px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+
+    .kpi-card {
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 12px 14px;
+      background-color: var(--bg-primary);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .kpi-value {
+      font-size: 24px;
+      font-weight: 700;
+      line-height: 1.15;
+      color: var(--text-primary);
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .chart-wrap {
+      margin-top: 8px;
+      overflow-x: auto;
+    }
+
+    .chart-svg {
+      display: block;
+      width: 100%;
+      max-width: 100%;
+      height: auto;
+    }
+
+    .seg-queue { fill: var(--chart-series-3); }
+    .seg-prefill { fill: var(--chart-series-1); }
+    .seg-kv { fill: var(--chart-series-5); }
+    .seg-decode { fill: var(--chart-series-2); }
+    .bar-gpu { fill: var(--chart-series-1); }
+    .bar-kv { fill: var(--chart-series-2); }
+    .bar-track { fill: #ECECE5; stroke: var(--border-color); stroke-width: 1; }
+    .grid-line { stroke: var(--chart-grid); stroke-width: 1; stroke-dasharray: 3 3; }
+    .axis-label { fill: var(--text-muted); font-size: 11px; font-family: var(--font-sans); }
+    .bar-label { fill: var(--text-primary); font-size: 12px; font-weight: 600; font-family: var(--font-sans); }
+    .bar-val { fill: var(--text-primary); font-size: 11px; font-weight: 600; font-family: var(--font-mono); }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-top: 10px;
+      font-size: 12px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+
+    .swatch-queue { background-color: var(--chart-series-3); }
+    .swatch-prefill { background-color: var(--chart-series-1); }
+    .swatch-kv { background-color: var(--chart-series-5); }
+    .swatch-decode { background-color: var(--chart-series-2); }
+
+    .forensics-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .finding-card {
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 10px;
+      background-color: var(--bg-primary);
+    }
+
+    .finding-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .finding-title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .evidence-list {
+      margin: 6px 0;
+      padding-left: 18px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+    }
+
+    .rec-line {
+      margin: 8px 0 0;
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 10px;
+      border-bottom: 1px solid var(--border-color);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background-color: var(--bg-primary);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    .num {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 24px;
+    }
+
+    @media print {
+      body {
+        padding: 0;
+        background-color: #FFFFFF;
+      }
+      .panel {
+        break-inside: avoid;
+        border-color: #BBBBBB;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="panel">
+      <div class="header-top">
+        <div class="brand">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <circle cx="16" cy="16" r="13.5" stroke="#1E8E8E" stroke-opacity="0.28" stroke-width="1.5"></circle>
+            <path d="M16 4.5C21.8 4.5 26.5 9.2 26.5 15C26.5 19.3 23.6 22.9 19.6 24.1" stroke="#1E8E8E" stroke-width="2.4" stroke-linecap="round"></path>
+            <path d="M16 27.5C10.2 27.5 5.5 22.8 5.5 17C5.5 12.7 8.4 9.1 12.4 7.9" stroke="#1E8E8E" stroke-opacity="0.82" stroke-width="2.4" stroke-linecap="round"></path>
+            <path d="M16 9.2C19.6 9.2 22.5 12.1 22.5 15.7C22.5 18.7 20.1 21.1 17.1 21.1C14.7 21.1 12.8 19.2 12.8 16.8C12.8 14.9 14.3 13.4 16.2 13.4" stroke="#1E8E8E" stroke-width="2.2" stroke-linecap="round"></path>
+            <circle cx="16.2" cy="16.2" r="2" fill="#1E8E8E"></circle>
+          </svg>
+          <div>
+            <h1 class="brand-title">GPUVortex Simulation Report</h1>
+            <p class="brand-sub">Offline deterministic report for NVIDIA Dynamo</p>
+          </div>
+        </div>
+        <div class="header-badges">
+          <span class="badge {{.StatusBadgeClass}}">{{.StatusSymbol}} {{.StatusLabel}}</span>
+          <span class="badge badge-accent">Scope: DynamoGraphDeployment (graph)</span>
+          <span class="badge badge-neutral mono">{{.GeneratedAtUTC}}</span>
+        </div>
+      </div>
+
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-label">Simulation ID</div>
+          <div class="meta-value mono">{{.SimulationID}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Deployment</div>
+          <div class="meta-value">{{.DeploymentName}} <span class="mono muted">({{.DeploymentID}})</span></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Cluster / Namespace</div>
+          <div class="meta-value">{{.ClusterName}} <span class="mono muted">{{.Namespace}}</span></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Model / Engine / Preset</div>
+          <div class="meta-value">{{.Model}} · {{.Engine}} · <span class="mono">{{.Preset}}</span></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Trace Workload</div>
+          <div class="meta-value mono">{{.TraceID}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Workload Config</div>
+          <div class="meta-value">c={{.Concurrency}} · n={{.RequestCount}} · in={{.InputTokens}} · out={{.OutputTokens}}</div>
+        </div>
+      </div>
+      {{if .FailureDetail}}
+      <div class="callout callout-warning" style="margin-top:12px;margin-bottom:0;">
+        <strong>Run failure detail:</strong> {{.FailureDetail}}
+      </div>
+      {{end}}
+    </header>
+
+    {{if .Warnings}}
+    <section class="panel" aria-labelledby="warnings-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="warnings-heading">Clock-Skew &amp; Degradation Warnings</h2>
+          <p class="muted">Observed telemetry gaps, RBAC fallbacks, or clock alignment shifts during collection.</p>
+        </div>
+        <span class="badge badge-warning">▲ {{len .Warnings}} warning(s)</span>
+      </div>
+      <div class="callout callout-warning" style="margin-bottom:0;">
+        <ul class="warning-list">
+          {{range .Warnings}}
+          <li>{{.}}</li>
+          {{end}}
+        </ul>
+      </div>
+    </section>
+    {{end}}
+
+    <section class="panel" aria-labelledby="overview-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="overview-heading">Overview (Whole-Graph Scope)</h2>
+          <p class="muted">End-to-end client observations attributed strictly to the full <span class="mono">DynamoGraphDeployment</span> (<span class="mono">graph</span> scope).</p>
+        </div>
+        <span class="badge badge-accent">◈ graph scope</span>
+      </div>
+
+      <div class="callout">
+        <strong>Non-additive percentile contract:</strong> {{.NonAdditiveNote}}
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">TTFT (Avg / P95 / P99)</div>
+          <div class="kpi-value">{{.TTFTAvg}}</div>
+          <div class="kpi-sub">P95 {{.TTFTP95}} · P99 {{.TTFTP99}}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">TPOT (Avg / P95 / P99)</div>
+          <div class="kpi-value">{{.TPOTAvg}}</div>
+          <div class="kpi-sub">P95 {{.TPOTP95}} · P99 {{.TPOTP99}}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">E2E Latency (Avg / P95 / P99)</div>
+          <div class="kpi-value">{{.E2EAvg}}</div>
+          <div class="kpi-sub">P95 {{.E2EP95}} · P99 {{.E2EP99}}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Output Throughput</div>
+          <div class="kpi-value">{{.ThroughputTokSec}}</div>
+          <div class="kpi-sub">tok/s (graph scope)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Request Rate / Goodput</div>
+          <div class="kpi-value">{{.RequestRateRps}}</div>
+          <div class="kpi-sub">Goodput {{.GoodputRps}} · Error {{.ErrorRatePct}}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total GPUs (Graph)</div>
+          <div class="kpi-value">{{.TotalGPUs}}</div>
+          <div class="kpi-sub">Window {{.WindowSummary}}</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="charts-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="charts-heading">Latency Breakdown &amp; Role Utilization</h2>
+          <p class="muted">Server-rendered inline SVG charts (no JavaScript required).</p>
+        </div>
+      </div>
+
+      <h3>Estimated Whole-Graph Latency Breakdown</h3>
+      {{if .HasBreakdown}}
+      <div class="chart-wrap">
+        <svg class="chart-svg" viewBox="0 0 760 88" role="img" aria-label="Whole-graph latency phase breakdown stacked bar chart">
+          <rect class="bar-track" x="16" y="18" width="728" height="34" rx="4"></rect>
+          {{range .LatencySegments}}
+          <rect class="{{.CSSClass}}" x="{{.X}}" y="18" width="{{.Width}}" height="34"></rect>
+          {{end}}
+          <text class="axis-label" x="16" y="72">0 ms</text>
+          <text class="axis-label" x="352" y="72">{{.BreakdownMidLabel}}</text>
+          <text class="axis-label" x="678" y="72">{{.BreakdownTotalLabel}}</text>
+        </svg>
+      </div>
+      <div class="legend">
+        {{range .LatencySegments}}
+        <span class="legend-item">
+          <span class="swatch {{.SwatchClass}}"></span>
+          <span>{{.Label}}: <strong class="mono">{{.DurationLabel}}</strong> ({{.ShareLabel}})</span>
+        </span>
+        {{end}}
+      </div>
+      <p class="muted" style="margin-top:8px;">{{.BreakdownNote}}</p>
+      {{else}}
+      <p class="muted">Latency breakdown chart unavailable because client latency metrics were not recorded.</p>
+      {{end}}
+
+      <h3 style="margin-top:20px;">Per-Role GPU Utilization &amp; KV Cache Usage</h3>
+      {{if .RoleChartRows}}
+      <div class="chart-wrap">
+        <svg class="chart-svg" viewBox="0 0 760 {{.RoleChartHeight}}" role="img" aria-label="Per-role GPU utilization and KV cache usage horizontal bar chart">
+          <line class="grid-line" x1="150" y1="10" x2="150" y2="{{.RoleChartGridBottom}}"></line>
+          <line class="grid-line" x1="415" y1="10" x2="415" y2="{{.RoleChartGridBottom}}"></line>
+          <line class="grid-line" x1="680" y1="10" x2="680" y2="{{.RoleChartGridBottom}}"></line>
+          {{range .RoleChartRows}}
+          <text class="bar-label" x="16" y="{{.LabelY}}">{{.Role}}</text>
+          <rect class="bar-track" x="150" y="{{.GPUY}}" width="530" height="12" rx="3"></rect>
+          <rect class="bar-gpu" x="150" y="{{.GPUY}}" width="{{.GPUWidth}}" height="12" rx="3"></rect>
+          <text class="bar-val" x="690" y="{{.GPUTextY}}">{{.GPULabel}}</text>
+          <rect class="bar-track" x="150" y="{{.KVY}}" width="530" height="12" rx="3"></rect>
+          <rect class="bar-kv" x="150" y="{{.KVY}}" width="{{.KVWidth}}" height="12" rx="3"></rect>
+          <text class="bar-val" x="690" y="{{.KVTextY}}">{{.KVLabel}}</text>
+          {{end}}
+          <text class="axis-label" x="144" y="{{.RoleChartAxisY}}">0%</text>
+          <text class="axis-label" x="404" y="{{.RoleChartAxisY}}">50%</text>
+          <text class="axis-label" x="664" y="{{.RoleChartAxisY}}">100%</text>
+        </svg>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch swatch-prefill"></span> GPU Utilization (%)</span>
+        <span class="legend-item"><span class="swatch swatch-decode"></span> KV Cache Usage (%)</span>
+      </div>
+      {{else}}
+      <p class="muted">No per-role telemetry series available for bar chart rendering.</p>
+      {{end}}
+    </section>
+
+    <section class="panel" aria-labelledby="forensics-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="forensics-heading">Deterministic Bottleneck Forensics</h2>
+          <p class="muted">Rule-based pure-Go diagnosis ranked by severity and evidence without any external LLM.</p>
+        </div>
+        <div class="header-badges">
+          {{if .KVTransferSaturated}}
+          <span class="badge badge-danger">✕ KV transfer saturated</span>
+          {{else}}
+          <span class="badge badge-ready">✓ KV transfer healthy</span>
+          {{end}}
+          <span class="badge badge-neutral">Pod skew: <span class="mono">{{.PodSkewLabel}}</span></span>
+        </div>
+      </div>
+
+      {{if .Findings}}
+        {{range .Findings}}
+        <article class="finding-card">
+          <div class="finding-head">
+            <div class="finding-title">#{{.Rank}} {{.Summary}}</div>
+            <div class="header-badges">
+              <span class="badge {{.SeverityBadgeClass}}">{{.SeveritySymbol}} {{.SeverityLabel}}</span>
+              <span class="badge badge-neutral mono">{{.Category}}</span>
+              <span class="badge badge-accent mono">scope: {{.Scope}}</span>
+            </div>
+          </div>
+          {{if .Evidence}}
+          <ul class="evidence-list">
+            {{range .Evidence}}
+            <li>{{.}}</li>
+            {{end}}
+          </ul>
+          {{end}}
+          <p class="rec-line"><strong>Recommendation:</strong> {{.Recommendation}}</p>
+        </article>
+        {{end}}
+      {{else}}
+      <p class="muted">No bottleneck findings triggered for this simulation run.</p>
+      {{end}}
+    </section>
+
+    {{if .HasSLO}}
+    <section class="panel" aria-labelledby="slo-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="slo-heading">SLO Evaluation (Whole-Graph Scope)</h2>
+          <p class="muted">Configured end-to-end latency targets evaluated strictly against whole-graph client metrics.</p>
+        </div>
+        <span class="badge {{.SLOBadgeClass}}">{{.SLOSymbol}} {{.SLOLabel}}</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th class="num">Threshold (ms)</th>
+              <th class="num">Actual (ms)</th>
+              <th class="num">Utilization</th>
+              <th class="num">Margin (ms)</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .SLOChecks}}
+            <tr>
+              <td class="mono">{{.Metric}}</td>
+              <td class="num mono">{{.ThresholdLabel}}</td>
+              <td class="num mono">{{.ActualLabel}}</td>
+              <td class="num mono">{{.UtilizationLabel}}</td>
+              <td class="num mono">{{.MarginLabel}}</td>
+              <td><span class="badge {{.BadgeClass}}">{{.Symbol}} {{.StatusLabel}}</span></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {{end}}
+
+    <section class="panel" aria-labelledby="roles-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="roles-heading">Per-Role Telemetry &amp; Hardware / DRA Breakdown</h2>
+          <p class="muted">Role-scoped serving, DCGM hardware metrics, and isolated accelerator / DRA ResourceClaim allocations.</p>
+        </div>
+        <span class="badge badge-neutral">role breakdown</span>
+      </div>
+
+      <h3>Role Serving &amp; DCGM Summary</h3>
+      {{if .RoleRows}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th class="num">Running</th>
+              <th class="num">Waiting / Queue</th>
+              <th class="num">KV Cache %</th>
+              <th class="num">Prefix Hit %</th>
+              <th class="num">Throughput (tok/s)</th>
+              <th class="num">GPU Util %</th>
+              <th class="num">HBM Used / Total (MiB)</th>
+              <th class="num">Power / Temp</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .RoleRows}}
+            <tr>
+              <td class="mono"><strong>{{.Role}}</strong></td>
+              <td class="num mono">{{.Running}}</td>
+              <td class="num mono">{{.Waiting}}</td>
+              <td class="num mono">{{.KVCachePct}}</td>
+              <td class="num mono">{{.PrefixHitPct}}</td>
+              <td class="num mono">{{.Throughput}}</td>
+              <td class="num mono">{{.GPUUtilPct}}</td>
+              <td class="num mono">{{.HBM}}</td>
+              <td class="num mono">{{.PowerTemp}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <p class="muted">No role-level telemetry available.</p>
+      {{end}}
+
+      <h3 style="margin-top:20px;">Per-Role Hardware &amp; DRA Allocations</h3>
+      {{if .HardwareRows}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th class="num">Pods</th>
+              <th class="num">Accelerators</th>
+              <th>DRA Status</th>
+              <th>Nodes &amp; GPU SKU</th>
+              <th>DRA Claims</th>
+              <th>Pod Names</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .HardwareRows}}
+            <tr>
+              <td class="mono"><strong>{{.Role}}</strong></td>
+              <td class="num mono">{{.PodCount}}</td>
+              <td class="num mono">{{.AcceleratorDisplay}}</td>
+              <td><span class="badge {{.DRABadgeClass}}">{{.DRASymbol}} {{.DRALabel}}</span></td>
+              <td>{{.NodesSummary}}</td>
+              <td class="mono">{{.DRAClaims}}</td>
+              <td class="mono">{{.PodNames}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <p class="muted">No per-role hardware allocation records available.</p>
+      {{end}}
+    </section>
+
+    <footer class="footer">
+      GPUVortex offline self-contained HTML artifact · Zero external scripts or remote assets · Clock skew {{.ClockSkewLabel}}
+    </footer>
+  </div>
+</body>
+</html>
