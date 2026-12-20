@@ -28,6 +28,17 @@ func TestSanitize(t *testing.T) {
 			notWant: []string{"hf_AbCdEf1234567890xyz"},
 		},
 		{
+			name:    "gpuvortex api token",
+			input:   "using gv-tok-0123456789abcdef.SecretPayload1234567890abcdef in header",
+			want:    "using [REDACTED_API_TOKEN] in header",
+			notWant: []string{"SecretPayload1234567890abcdef", "gv-tok-0123456789abcdef."},
+		},
+		{
+			name:  "gpuvortex api token prefix metadata remains readable",
+			input: "token prefix gv-tok-0123456789abcdef revoked",
+			want:  "token prefix gv-tok-0123456789abcdef revoked",
+		},
+		{
 			name:    "hf token env assignment preserves specific marker",
 			input:   "HF_TOKEN=hf_AbCdEf1234567890xyz",
 			want:    "HF_TOKEN=[REDACTED_HF_TOKEN]",
@@ -109,6 +120,7 @@ func TestSanitize(t *testing.T) {
 func TestContainsPlaintextSecret(t *testing.T) {
 	positives := []string{
 		"hf_1234567890abcdef",
+		"gv-tok-0123456789abcdef.SecretPayload1234567890abcdef",
 		"Bearer abcdef123456",
 		"Authorization: Bearer abc123",
 		"Authorization: rawtoken",
@@ -137,6 +149,8 @@ func TestContainsPlaintextSecret(t *testing.T) {
 		"HF_TOKEN=[REDACTED_HF_TOKEN]",
 		"Authorization: Bearer [REDACTED]",
 		`secret "gpuvortex-hf-token" not found`,
+		"gv-tok-0123456789abcdef",
+		"[REDACTED_API_TOKEN]",
 	}
 	for _, s := range negatives {
 		if ContainsPlaintextSecret(s) {

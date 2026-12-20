@@ -19,13 +19,21 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/mcp"
 	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/storage"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	"github.com/gpuvortex/gpuvortex/internal/telemetry"
 )
 
-// NewRouter constructs the HTTP handler tree for GPUVortex.
+// RouterOptions configures optional build metadata and MCP server wiring.
+type RouterOptions struct {
+	Version   string
+	Commit    string
+	MCPServer *mcp.Server
+}
+
+// NewRouter constructs the HTTP handler tree for GPUVortex with default options.
 func NewRouter(
 	cfg config.Config,
 	authSvc *auth.Service,
@@ -33,6 +41,35 @@ func NewRouter(
 	k8sClient k8s.ClusterClient,
 	logger *slog.Logger,
 ) http.Handler {
+	return NewRouterWithOptions(cfg, authSvc, st, k8sClient, logger, RouterOptions{})
+}
+
+// NewRouterWithOptions constructs the HTTP handler tree for GPUVortex with build and MCP options.
+func NewRouterWithOptions(
+	cfg config.Config,
+	authSvc *auth.Service,
+	st store.Store,
+	k8sClient k8s.ClusterClient,
+	logger *slog.Logger,
+	opts RouterOptions,
+) http.Handler {
+	if authSvc != nil && !authSvc.HasStore() && st != nil {
+		authSvc = authSvc.WithStore(st)
+	}
+	mcpSrv := opts.MCPServer
+	if mcpSrv == nil {
+		mcpSrv = mcp.NewServer(mcp.Options{
+			Store:    st,
+			K8s:      k8sClient,
+			Profiles: cfg.MCPProfiles,
+			BuildInfo: mcp.BuildInfo{
+				Version: opts.Version,
+				Commit:  opts.Commit,
+			},
+			Logger: logger,
+		})
+	}
+
 	clusters := cluster.NewHandler(st, k8sClient)
 	deployments := deployment.NewHandlerWithOptions(st, k8sClient, deployment.Options{
 		NamespacePrefix:   cfg.NamespacePrefix,
@@ -79,6 +116,9 @@ func NewRouter(
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
+	protected.Handle("GET /api/v1/auth/tokens", authSvc.RequireSessionAdmin(http.HandlerFunc(authSvc.HandleListAPITokens)))
+	protected.Handle("POST /api/v1/auth/tokens", authSvc.RequireSessionAdmin(http.HandlerFunc(authSvc.HandleCreateAPIToken)))
+	protected.Handle("DELETE /api/v1/auth/tokens/{id}", authSvc.RequireSessionAdmin(http.HandlerFunc(authSvc.HandleRevokeAPIToken)))
 
 	protected.HandleFunc("GET /api/v1/clusters", clusters.List)
 	protected.HandleFunc("POST /api/v1/clusters", clusters.Create)
@@ -141,12 +181,13 @@ func NewRouter(
 	})
 	root.HandleFunc("POST /api/v1/auth/login", authSvc.HandleLogin)
 	root.Handle("/api/v1/", authSvc.RequireAdmin(protected))
+	root.Handle("/api/mcp", authSvc.RequireAdmin(mcpSrv.HTTPHandler()))
 
 	if cfg.StaticDir != "" {
 		root.Handle("/", spaHandler(cfg.StaticDir))
 	}
 
-	return logRequests(logger, withCORS(root))
+	return logRequests(logger, withCORS(cfg.CORSOrigins, root))
 }
 
 func spaHandler(staticDir string) http.Handler {
@@ -165,12 +206,42 @@ func spaHandler(staticDir string) http.Handler {
 	})
 }
 
-func withCORS(next http.Handler) http.Handler {
+func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
+	allowAll := len(allowedOrigins) == 0
+	allowedSet := make(map[string]struct{}, len(allowedOrigins))
+	for _, raw := range allowedOrigins {
+		origin := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if origin == "" || origin == "*" {
+			continue
+		}
+		allowedSet[origin] = struct{}{}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		if allowAll {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		w.Header().Add("Vary", "Origin")
+		origin := r.Header.Get("Origin")
+		_, originAllowed := allowedSet[origin]
+		if origin != "" && originAllowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !originAllowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

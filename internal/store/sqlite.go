@@ -250,6 +250,22 @@ var sqliteMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_simulation_runs_deployment ON simulation_runs(deployment_id);`,
 		},
 	},
+	{
+		version: 7,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS api_tokens (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				prefix TEXT NOT NULL UNIQUE,
+				secret_hash TEXT NOT NULL,
+				expires_at TEXT NOT NULL DEFAULT '',
+				last_used_at TEXT NOT NULL DEFAULT '',
+				revoked_at TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_api_tokens_prefix ON api_tokens(prefix);`,
+		},
+	},
 }
 
 // NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
@@ -1076,6 +1092,106 @@ func (s *SQLiteStore) DeleteSimulationRun(ctx context.Context, id string) (bool,
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+func (s *SQLiteStore) CreateAPIToken(ctx context.Context, tok APIToken) error {
+	norm := cloneAPIToken(tok)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO api_tokens (id, name, prefix, secret_hash, expires_at, last_used_at, revoked_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		norm.ID,
+		norm.Name,
+		norm.Prefix,
+		norm.SecretHash,
+		formatOptionalTime(norm.ExpiresAt),
+		formatOptionalTime(norm.LastUsedAt),
+		formatOptionalTime(norm.RevokedAt),
+		norm.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *SQLiteStore) ListAPITokens(ctx context.Context) ([]APIToken, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, prefix, secret_hash, expires_at, last_used_at, revoked_at, created_at
+		FROM api_tokens
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]APIToken, 0)
+	for rows.Next() {
+		tok, err := scanAPIToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tok)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetAPITokenByPrefix(ctx context.Context, prefix string) (APIToken, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, prefix, secret_hash, expires_at, last_used_at, revoked_at, created_at
+		FROM api_tokens
+		WHERE prefix = ?
+	`, prefix)
+	tok, err := scanAPIToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return APIToken{}, false, nil
+	}
+	if err != nil {
+		return APIToken{}, false, err
+	}
+	return tok, true, nil
+}
+
+func (s *SQLiteStore) GetAPIToken(ctx context.Context, id string) (APIToken, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, prefix, secret_hash, expires_at, last_used_at, revoked_at, created_at
+		FROM api_tokens
+		WHERE id = ?
+	`, id)
+	tok, err := scanAPIToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return APIToken{}, false, nil
+	}
+	if err != nil {
+		return APIToken{}, false, err
+	}
+	return tok, true, nil
+}
+
+func (s *SQLiteStore) TouchAPIToken(ctx context.Context, id string, usedAt time.Time) error {
+	if usedAt.IsZero() {
+		usedAt = time.Now().UTC()
+	} else {
+		usedAt = usedAt.UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, usedAt.Format(time.RFC3339Nano), id)
+	return err
+}
+
+func (s *SQLiteStore) RevokeAPIToken(ctx context.Context, id string, revokedAt time.Time) (bool, error) {
+	if revokedAt.IsZero() {
+		revokedAt = time.Now().UTC()
+	} else {
+		revokedAt = revokedAt.UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE api_tokens
+		SET revoked_at = CASE WHEN revoked_at = '' THEN ? ELSE revoked_at END
+		WHERE id = ?
+	`, revokedAt.Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
@@ -1321,6 +1437,59 @@ func scanSimulationRun(row rowScanner) (SimulationRun, error) {
 	}
 	r.CreatedAt = t
 	return cloneSimulationRun(r), nil
+}
+
+func scanAPIToken(row rowScanner) (APIToken, error) {
+	var tok APIToken
+	var expiresRaw, lastUsedRaw, revokedRaw, createdRaw string
+	if err := row.Scan(
+		&tok.ID,
+		&tok.Name,
+		&tok.Prefix,
+		&tok.SecretHash,
+		&expiresRaw,
+		&lastUsedRaw,
+		&revokedRaw,
+		&createdRaw,
+	); err != nil {
+		return APIToken{}, err
+	}
+	var err error
+	if tok.ExpiresAt, err = parseOptionalTime(expiresRaw, "api_tokens.expires_at"); err != nil {
+		return APIToken{}, err
+	}
+	if tok.LastUsedAt, err = parseOptionalTime(lastUsedRaw, "api_tokens.last_used_at"); err != nil {
+		return APIToken{}, err
+	}
+	if tok.RevokedAt, err = parseOptionalTime(revokedRaw, "api_tokens.revoked_at"); err != nil {
+		return APIToken{}, err
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return APIToken{}, fmt.Errorf("parse api_tokens.created_at: %w", err)
+	}
+	tok.CreatedAt = createdAt
+	return cloneAPIToken(tok), nil
+}
+
+func formatOptionalTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseOptionalTime(raw, field string) (*time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", field, err)
+	}
+	utc := parsed.UTC()
+	return &utc, nil
 }
 
 func boolToInt(b bool) int {

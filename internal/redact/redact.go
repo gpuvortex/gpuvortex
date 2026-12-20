@@ -11,6 +11,7 @@ import (
 const (
 	redactedGeneric    = "[REDACTED]"
 	redactedHFToken    = "[REDACTED_HF_TOKEN]"
+	redactedAPIToken   = "[REDACTED_API_TOKEN]"
 	redactedPrivateKey = "[REDACTED_PRIVATE_KEY]"
 )
 
@@ -19,6 +20,7 @@ var (
 	pemTruncatedRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*`)
 	pemHeaderRe    = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 	hfTokenRe      = regexp.MustCompile(`hf_[A-Za-z0-9]{10,}`)
+	gvTokenRe      = regexp.MustCompile(`gv-tok-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{16,}`)
 	urlCredsRe     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@`)
 	authHeaderRe   = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*)(?:(Bearer|Basic|Token)\s+)?([^\s"',;}\]]+)`)
 	bearerRe       = regexp.MustCompile(`(?i)\b(Bearer\s+)([^\s"',;}\]]+)`)
@@ -36,6 +38,7 @@ func Sanitize(input string) string {
 	out := pemFullRe.ReplaceAllString(input, redactedPrivateKey)
 	out = pemTruncatedRe.ReplaceAllString(out, redactedPrivateKey)
 	out = hfTokenRe.ReplaceAllString(out, redactedHFToken)
+	out = gvTokenRe.ReplaceAllString(out, redactedAPIToken)
 	out = urlCredsRe.ReplaceAllString(out, "${1}"+redactedGeneric+"@")
 
 	out = authHeaderRe.ReplaceAllStringFunc(out, func(match string) string {
@@ -97,7 +100,7 @@ func ContainsPlaintextSecret(s string) bool {
 	if s == "" {
 		return false
 	}
-	if hfTokenRe.MatchString(s) || pemHeaderRe.MatchString(s) || urlCredsRe.MatchString(s) || cloudPrefixRe.MatchString(s) {
+	if hfTokenRe.MatchString(s) || gvTokenRe.MatchString(s) || pemHeaderRe.MatchString(s) || urlCredsRe.MatchString(s) || cloudPrefixRe.MatchString(s) {
 		return true
 	}
 	for _, m := range authHeaderRe.FindAllStringSubmatch(s, -1) {

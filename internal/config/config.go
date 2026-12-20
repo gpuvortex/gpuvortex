@@ -42,6 +42,11 @@ const (
 	DefaultAISimulateMaxConcurrency = 2
 	DefaultAISimulateTimeoutSeconds = 120
 	MinAISimulateTimeoutSeconds     = 5
+
+	MCPProfileCore       = "core"
+	MCPProfileStorage    = "storage"
+	MCPProfileEstimate   = "estimate"
+	MCPProfileSimulation = "simulation"
 )
 
 // Config holds runtime settings loaded from GPUVORTEX_* environment variables and CLI flags.
@@ -73,6 +78,8 @@ type Config struct {
 	SimulationStartupTimeoutSeconds int
 	AIPerfImage                     string
 	SimulationDataDir               string
+	MCPProfiles                     []string
+	CORSOrigins                     []string
 }
 
 // Load reads Config from the process environment with safe development defaults.
@@ -169,6 +176,15 @@ func Load() Config {
 	aiperfImage := strings.TrimSpace(envOr("GPUVORTEX_AIPERF_IMAGE", DefaultAIPerfImage))
 	simDataDir := strings.TrimSpace(envOr("GPUVORTEX_SIMULATION_DATA_DIR", DefaultSimulationDataDir))
 
+	mcpProfiles, err := parseMCPProfiles(envOr("GPUVORTEX_MCP_PROFILES", MCPProfileCore))
+	if err != nil {
+		mcpProfiles = []string{MCPProfileCore}
+	}
+	corsOrigins, err := parseCORSOrigins(os.Getenv("GPUVORTEX_CORS_ORIGINS"))
+	if err != nil {
+		corsOrigins = nil
+	}
+
 	return Config{
 		Addr:                            envOr("GPUVORTEX_ADDR", ":8080"),
 		AdminUsername:                   envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
@@ -197,6 +213,8 @@ func Load() Config {
 		SimulationStartupTimeoutSeconds: simStartupTimeout,
 		AIPerfImage:                     aiperfImage,
 		SimulationDataDir:               simDataDir,
+		MCPProfiles:                     mcpProfiles,
+		CORSOrigins:                     corsOrigins,
 	}
 }
 
@@ -231,6 +249,10 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.IntVar(&cfg.SimulationStartupTimeoutSeconds, "simulation-startup-timeout-seconds", cfg.SimulationStartupTimeoutSeconds, "Seconds to wait for the simulation runner container to enter Running state")
 	fs.StringVar(&cfg.AIPerfImage, "aiperf-image", cfg.AIPerfImage, "AIPerf container image for in-cluster simulations")
 	fs.StringVar(&cfg.SimulationDataDir, "simulation-data-dir", cfg.SimulationDataDir, "Restricted directory for copied simulation artifacts")
+	rawMCPProfiles := envOr("GPUVORTEX_MCP_PROFILES", MCPProfileCore)
+	rawCORSOrigins := os.Getenv("GPUVORTEX_CORS_ORIGINS")
+	fs.StringVar(&rawMCPProfiles, "mcp-profiles", rawMCPProfiles, "Comma-separated enabled MCP profiles: core,storage,estimate,simulation")
+	fs.StringVar(&rawCORSOrigins, "cors-origins", rawCORSOrigins, "Optional comma-separated exact CORS origin allowlist")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -339,6 +361,18 @@ func LoadFromArgs(args []string) (Config, error) {
 	}
 	cfg.SimulationDataDir = validatedDataDir
 
+	mcpProfiles, err := parseMCPProfiles(rawMCPProfiles)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.MCPProfiles = mcpProfiles
+
+	corsOrigins, err := parseCORSOrigins(rawCORSOrigins)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CORSOrigins = corsOrigins
+
 	return cfg, nil
 }
 
@@ -359,6 +393,63 @@ func validateSimulationDataDir(raw string) (string, error) {
 		return "", fmt.Errorf("invalid simulation data dir %q: must not be filesystem root", trimmed)
 	}
 	return trimmed, nil
+}
+
+func parseMCPProfiles(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{MCPProfileCore}, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		switch p {
+		case MCPProfileCore, MCPProfileStorage, MCPProfileEstimate, MCPProfileSimulation:
+		default:
+			return nil, fmt.Errorf("unsupported MCP profile %q (expected core, storage, estimate, or simulation)", p)
+		}
+		if _, exists := seen[p]; !exists {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("invalid MCP profiles %q: at least one profile name is required", raw)
+	}
+	return out, nil
+}
+
+func parseCORSOrigins(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		origin := strings.TrimRight(strings.TrimSpace(part), "/")
+		if origin == "" {
+			continue
+		}
+		if origin == "*" {
+			return nil, fmt.Errorf("wildcard '*' is not allowed in GPUVORTEX_CORS_ORIGINS")
+		}
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("invalid CORS origin %q: must be an exact http:// or https:// origin without path or query", origin)
+		}
+		if _, exists := seen[origin]; !exists {
+			seen[origin] = struct{}{}
+			out = append(out, origin)
+		}
+	}
+	return out, nil
 }
 
 func defaultInstanceID() string {

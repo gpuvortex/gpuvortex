@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -183,6 +184,19 @@ type SimulationRun struct {
 	CreatedAt     time.Time        `json:"createdAt"`
 }
 
+// APIToken persists a revocable long-lived administrator API token.
+// Only the SHA-256 hash of the secret portion is stored; SecretHash is never serialized to JSON.
+type APIToken struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	SecretHash string     `json:"-"`
+	ExpiresAt  *time.Time `json:"expiresAt"`
+	LastUsedAt *time.Time `json:"lastUsedAt"`
+	RevokedAt  *time.Time `json:"revokedAt"`
+	CreatedAt  time.Time  `json:"createdAt"`
+}
+
 // Store defines the persistence contract for GPUVortex control-plane state.
 type Store interface {
 	ListClusters(ctx context.Context) ([]ClusterRecord, error)
@@ -220,31 +234,42 @@ type Store interface {
 	UpdateSimulationRun(ctx context.Context, r SimulationRun) (bool, error)
 	DeleteSimulationRun(ctx context.Context, id string) (bool, error)
 
+	CreateAPIToken(ctx context.Context, tok APIToken) error
+	ListAPITokens(ctx context.Context) ([]APIToken, error)
+	GetAPITokenByPrefix(ctx context.Context, prefix string) (APIToken, bool, error)
+	GetAPIToken(ctx context.Context, id string) (APIToken, bool, error)
+	TouchAPIToken(ctx context.Context, id string, usedAt time.Time) error
+	RevokeAPIToken(ctx context.Context, id string, revokedAt time.Time) (bool, error)
+
 	Close() error
 }
 
 // MemoryStore is a thread-safe in-memory repository for local control-plane state.
 type MemoryStore struct {
-	mu             sync.RWMutex
-	clusters       map[string]ClusterRecord
-	deployments    map[string]DeploymentRecord
-	plans          map[string]DeploymentPlan
-	volumes        map[string]VolumeRecord
-	models         map[string]ModelCacheRecord
-	estimateRuns   map[string]EstimateRun
-	simulationRuns map[string]SimulationRun
+	mu               sync.RWMutex
+	clusters         map[string]ClusterRecord
+	deployments      map[string]DeploymentRecord
+	plans            map[string]DeploymentPlan
+	volumes          map[string]VolumeRecord
+	models           map[string]ModelCacheRecord
+	estimateRuns     map[string]EstimateRun
+	simulationRuns   map[string]SimulationRun
+	apiTokens        map[string]APIToken
+	apiTokenByPrefix map[string]string
 }
 
 // NewMemoryStore initializes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		clusters:       make(map[string]ClusterRecord),
-		deployments:    make(map[string]DeploymentRecord),
-		plans:          make(map[string]DeploymentPlan),
-		volumes:        make(map[string]VolumeRecord),
-		models:         make(map[string]ModelCacheRecord),
-		estimateRuns:   make(map[string]EstimateRun),
-		simulationRuns: make(map[string]SimulationRun),
+		clusters:         make(map[string]ClusterRecord),
+		deployments:      make(map[string]DeploymentRecord),
+		plans:            make(map[string]DeploymentPlan),
+		volumes:          make(map[string]VolumeRecord),
+		models:           make(map[string]ModelCacheRecord),
+		estimateRuns:     make(map[string]EstimateRun),
+		simulationRuns:   make(map[string]SimulationRun),
+		apiTokens:        make(map[string]APIToken),
+		apiTokenByPrefix: make(map[string]string),
 	}
 }
 
@@ -509,6 +534,91 @@ func (s *MemoryStore) DeleteSimulationRun(_ context.Context, id string) (bool, e
 	}
 	return ok, nil
 }
+
+func (s *MemoryStore) CreateAPIToken(_ context.Context, tok APIToken) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.apiTokens[tok.ID]; exists {
+		return fmt.Errorf("api token id %q already exists", tok.ID)
+	}
+	if _, exists := s.apiTokenByPrefix[tok.Prefix]; exists {
+		return fmt.Errorf("api token prefix %q already exists", tok.Prefix)
+	}
+	cloned := cloneAPIToken(tok)
+	s.apiTokens[cloned.ID] = cloned
+	s.apiTokenByPrefix[cloned.Prefix] = cloned.ID
+	return nil
+}
+
+func (s *MemoryStore) ListAPITokens(_ context.Context) ([]APIToken, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]APIToken, 0, len(s.apiTokens))
+	for _, tok := range s.apiTokens {
+		out = append(out, cloneAPIToken(tok))
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) GetAPITokenByPrefix(_ context.Context, prefix string) (APIToken, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.apiTokenByPrefix[prefix]
+	if !ok {
+		return APIToken{}, false, nil
+	}
+	tok, ok := s.apiTokens[id]
+	if !ok {
+		return APIToken{}, false, nil
+	}
+	return cloneAPIToken(tok), true, nil
+}
+
+func (s *MemoryStore) GetAPIToken(_ context.Context, id string) (APIToken, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tok, ok := s.apiTokens[id]
+	if !ok {
+		return APIToken{}, false, nil
+	}
+	return cloneAPIToken(tok), true, nil
+}
+
+func (s *MemoryStore) TouchAPIToken(_ context.Context, id string, usedAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tok, ok := s.apiTokens[id]
+	if !ok {
+		return nil
+	}
+	if usedAt.IsZero() {
+		usedAt = time.Now().UTC()
+	} else {
+		usedAt = usedAt.UTC()
+	}
+	tok.LastUsedAt = &usedAt
+	s.apiTokens[id] = tok
+	return nil
+}
+
+func (s *MemoryStore) RevokeAPIToken(_ context.Context, id string, revokedAt time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tok, ok := s.apiTokens[id]
+	if !ok {
+		return false, nil
+	}
+	if tok.RevokedAt == nil {
+		if revokedAt.IsZero() {
+			revokedAt = time.Now().UTC()
+		} else {
+			revokedAt = revokedAt.UTC()
+		}
+		tok.RevokedAt = &revokedAt
+		s.apiTokens[id] = tok
+	}
+	return true, nil
+}
 func (s *MemoryStore) Close() error {
 	return nil
 }
@@ -629,4 +739,20 @@ func cloneSimulationRun(r SimulationRun) SimulationRun {
 		r.Artifacts = []string{}
 	}
 	return r
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := t.UTC()
+	return &cp
+}
+
+func cloneAPIToken(tok APIToken) APIToken {
+	tok.ExpiresAt = cloneTimePtr(tok.ExpiresAt)
+	tok.LastUsedAt = cloneTimePtr(tok.LastUsedAt)
+	tok.RevokedAt = cloneTimePtr(tok.RevokedAt)
+	tok.CreatedAt = tok.CreatedAt.UTC()
+	return tok
 }
