@@ -25,6 +25,7 @@ import {
   type DeploymentPlanResponse,
   type DeploymentRecord,
   type DeploymentRoles,
+  type EstimateDeployPrefill,
   type OrphanNamespace,
   type RoleConfig,
   type VolumeRecord,
@@ -177,7 +178,34 @@ function RoleConfigFields({
   );
 }
 
-export function DeploymentsView() {
+interface WorkerParallelismState {
+  pipelineParallelSize: number;
+  dataParallelSize: number;
+  expertParallelSize: number;
+}
+
+const DEFAULT_WORKER_PARALLELISM: WorkerParallelismState = {
+  pipelineParallelSize: 1,
+  dataParallelSize: 1,
+  expertParallelSize: 0,
+};
+
+function deriveDeploymentName(model: string): string {
+  const leaf = model.split('/').pop() || model;
+  const normalized = leaf
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return normalized || 'dynamo-model';
+}
+
+export interface DeploymentsViewProps {
+  prefill?: EstimateDeployPrefill | null;
+  onPrefillConsumed?: () => void;
+}
+
+export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewProps = {}) {
   const [clusters, setClusters] = useState<ClusterRecord[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
@@ -189,8 +217,17 @@ export function DeploymentsView() {
   const [quantization, setQuantization] = useState<'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4'>('bf16');
   const [replicas, setReplicas] = useState(1);
   const [tp, setTp] = useState(1);
+  const [workerParallelism, setWorkerParallelism] = useState<WorkerParallelismState>({ ...DEFAULT_WORKER_PARALLELISM });
   const [prefillRole, setPrefillRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
   const [decodeRole, setDecodeRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
+  const [appliedPrefillBanner, setAppliedPrefillBanner] = useState<{
+    sourceKind: 'replay' | 'recommend';
+    runId?: string;
+    model: string;
+    preset: string;
+    engine: string;
+    summary?: string;
+  } | null>(null);
   const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
   const [autoscalingEnabled, setAutoscalingEnabled] = useState(false);
   const [autoscaleMin, setAutoscaleMin] = useState(1);
@@ -220,13 +257,30 @@ export function DeploymentsView() {
     [volumes, clusterId],
   );
 
+  const hasCustomWorkerParallelism =
+    workerParallelism.pipelineParallelSize > 1 ||
+    workerParallelism.dataParallelSize > 1 ||
+    workerParallelism.expertParallelSize > 0;
+
   const resolvedRoles = useMemo<DeploymentRoles | undefined>(() => {
-    if (preset !== 'dynamo-disagg') return undefined;
+    if (preset === 'dynamo-disagg') {
+      return {
+        prefill: sanitizeRoleInput(prefillRole),
+        decode: sanitizeRoleInput(decodeRole),
+      };
+    }
+    if (!hasCustomWorkerParallelism) return undefined;
     return {
-      prefill: sanitizeRoleInput(prefillRole),
-      decode: sanitizeRoleInput(decodeRole),
+      worker: sanitizeRoleInput({
+        ...DEFAULT_ROLE,
+        replicas,
+        tensorParallelSize: tp,
+        pipelineParallelSize: workerParallelism.pipelineParallelSize,
+        dataParallelSize: workerParallelism.dataParallelSize,
+        expertParallelSize: workerParallelism.expertParallelSize,
+      }),
     };
-  }, [preset, prefillRole, decodeRole]);
+  }, [preset, prefillRole, decodeRole, hasCustomWorkerParallelism, replicas, tp, workerParallelism]);
 
   const resolvedAutoscaling = useMemo<AutoscalingConfig | undefined>(() => {
     if (!autoscalingEnabled) return { enabled: false };
@@ -339,6 +393,69 @@ export function DeploymentsView() {
 
     return () => window.clearTimeout(timer);
   }, [clusterId, model, preset, engine, quantization, replicas, tp, resolvedRoles]);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setModel(prefill.model);
+    setName(deriveDeploymentName(prefill.model));
+    setPreset(prefill.preset);
+    setEngine(prefill.engine);
+    if (prefill.quantization) {
+      setQuantization(prefill.quantization);
+    }
+    if (prefill.clusterId) {
+      setClusterId(prefill.clusterId);
+    }
+    if (prefill.preset === 'dynamo-disagg') {
+      const nextPrefill = sanitizeRoleInput({ ...DEFAULT_ROLE, ...prefill.roles.prefill });
+      const nextDecode = sanitizeRoleInput({ ...DEFAULT_ROLE, ...prefill.roles.decode });
+      setPrefillRole(nextPrefill);
+      setDecodeRole(nextDecode);
+      setReplicas(nextDecode.replicas);
+      setTp(nextDecode.tensorParallelSize);
+      setWorkerParallelism({ ...DEFAULT_WORKER_PARALLELISM });
+    } else {
+      const nextWorker = sanitizeRoleInput({ ...DEFAULT_ROLE, ...prefill.roles.worker });
+      setReplicas(nextWorker.replicas);
+      setTp(nextWorker.tensorParallelSize);
+      setWorkerParallelism({
+        pipelineParallelSize: nextWorker.pipelineParallelSize ?? 1,
+        dataParallelSize: nextWorker.dataParallelSize ?? 1,
+        expertParallelSize: nextWorker.expertParallelSize ?? 0,
+      });
+    }
+    setPlan(null);
+    setPlanFormKey('');
+    setPreview('');
+    setError('');
+    setAppliedPrefillBanner({
+      sourceKind: prefill.sourceKind,
+      runId: prefill.runId,
+      model: prefill.model,
+      preset: prefill.preset,
+      engine: prefill.engine,
+      summary: prefill.summary,
+    });
+    onPrefillConsumed?.();
+  }, [prefill, onPrefillConsumed]);
+
+  function handleResetDefaults() {
+    setName('qwen3-8b');
+    setModel('Qwen/Qwen3-8B');
+    setPreset('dynamo-agg');
+    setEngine('vllm');
+    setQuantization('bf16');
+    setReplicas(1);
+    setTp(1);
+    setWorkerParallelism({ ...DEFAULT_WORKER_PARALLELISM });
+    setPrefillRole({ ...DEFAULT_ROLE });
+    setDecodeRole({ ...DEFAULT_ROLE });
+    setPlan(null);
+    setPlanFormKey('');
+    setPreview('');
+    setError('');
+    setAppliedPrefillBanner(null);
+  }
 
   function buildPayload() {
     return {
@@ -476,6 +593,38 @@ export function DeploymentsView() {
         subtitle="Render and launch DynamoGraphDeployment workloads into isolated gpuvortex-run-* namespaces."
       >
         <form onSubmit={handleCreate} className="space-y-4">
+          {appliedPrefillBanner && (
+            <div
+              role="status"
+              data-testid="deploy-estimate-prefill-banner"
+              className="rounded-lg border border-accent/30 bg-accent-tint px-4 py-3 text-xs text-accent flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold">
+                  Pre-filled from AISimulate {appliedPrefillBanner.sourceKind === 'recommend' ? 'recommendation' : 'replay'}
+                  {appliedPrefillBanner.runId ? ` (${appliedPrefillBanner.runId})` : ''}
+                </div>
+                <div className="font-mono text-theme-text">
+                  {appliedPrefillBanner.model} · {appliedPrefillBanner.preset} · {appliedPrefillBanner.engine}
+                  {appliedPrefillBanner.summary ? ` · ${appliedPrefillBanner.summary}` : ''}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button type="button" variant="secondary" size="xs" onClick={handleResetDefaults}>
+                  Reset Defaults
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setAppliedPrefillBanner(null)}
+                >
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          )}
+
           <div className="grid gap-4 md:grid-cols-3">
             <div>
               <FieldLabel htmlFor="dep-cluster">Target Cluster</FieldLabel>
@@ -646,6 +795,61 @@ export function DeploymentsView() {
               )}
             </div>
           </div>
+
+          {preset !== 'dynamo-disagg' && hasCustomWorkerParallelism && (
+            <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wide text-theme-text">
+                Worker Parallelism Overrides
+              </div>
+              <div className="grid grid-cols-3 gap-3 max-w-md">
+                <div>
+                  <FieldLabel htmlFor="dep-worker-pp">PP</FieldLabel>
+                  <TextInput
+                    id="dep-worker-pp"
+                    type="number"
+                    min={1}
+                    value={workerParallelism.pipelineParallelSize}
+                    onChange={(e) =>
+                      setWorkerParallelism((prev) => ({
+                        ...prev,
+                        pipelineParallelSize: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-worker-dp">DP</FieldLabel>
+                  <TextInput
+                    id="dep-worker-dp"
+                    type="number"
+                    min={1}
+                    value={workerParallelism.dataParallelSize}
+                    onChange={(e) =>
+                      setWorkerParallelism((prev) => ({
+                        ...prev,
+                        dataParallelSize: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-worker-ep">EP</FieldLabel>
+                  <TextInput
+                    id="dep-worker-ep"
+                    type="number"
+                    min={0}
+                    value={workerParallelism.expertParallelSize}
+                    onChange={(e) =>
+                      setWorkerParallelism((prev) => ({
+                        ...prev,
+                        expertParallelSize: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          )}
 
           {preset === 'dynamo-disagg' && (
             <div className="grid gap-4 lg:grid-cols-2">

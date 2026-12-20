@@ -498,6 +498,250 @@ export interface PodLogResponse {
   untrustedText: boolean;
 }
 
+export type EstimatePreset = 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg';
+export type EstimateEngine = 'vllm' | 'sglang' | 'trtllm';
+export type EstimateQuantization = 'fp32' | 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
+export type EstimateObjective = 'find_configuration' | 'find_capacity';
+export type EstimateStrategy = 'pareto' | 'min_gpus';
+export type EstimateRunKind = 'support' | 'replay' | 'recommend';
+export type EstimateRunStatus = 'succeeded' | 'failed' | 'canceled';
+
+export interface EstimateStatusResponse {
+  mode: string;
+  provider: string;
+  available: boolean;
+  runtimeProfile: string;
+  maxConcurrency: number;
+  timeoutSeconds: number;
+  detail: string;
+}
+
+export interface EstimateOffloadConfig {
+  enabled: boolean;
+  cpuKvCacheGiB?: number;
+  kvCacheBytesPerToken?: number;
+  prefixCachingEnabled: boolean;
+}
+
+export interface EstimateWorkloadConfig {
+  inputTokens: number;
+  outputTokens: number;
+  targetConcurrency?: number;
+  targetRequestRate?: number;
+  cachedPrefixTokens?: number;
+  randomRangeRatio?: number;
+  seed?: number;
+}
+
+export interface EstimateSLAConfig {
+  ttftTargetMs?: number;
+  tpotTargetMs?: number;
+  itlTargetMs?: number;
+  e2eTargetMs?: number;
+}
+
+export interface EstimateSupportRequest {
+  clusterId?: string;
+  model: string;
+  gpuSku?: string;
+  engine?: string;
+  engineVersion?: string;
+  quantization?: string;
+  preset?: string;
+}
+
+export interface EstimateSupportResponse {
+  runId?: string;
+  supported: boolean;
+  reason?: string;
+  supportedEngines: string[];
+  supportedTopologies: string[];
+  gpuSku: string;
+  engineVersion?: string;
+  runtimeProfile: string;
+}
+
+export interface EstimateRequestAccounting {
+  completedRequests: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  cachedInputTokens: number;
+  offloadedTokens: number;
+  simulatedWindowSec: number;
+}
+
+export interface EstimatePredictedMetrics {
+  ttftMs: number;
+  tpotMs: number;
+  itlMs: number;
+  e2eMs: number;
+  throughputTokensPerSec: number;
+  requestRateRps: number;
+  prefixCacheReusedRatio: number;
+  requestAccounting: EstimateRequestAccounting;
+}
+
+export interface EstimateReplayRequest {
+  clusterId?: string;
+  model: string;
+  gpuSku?: string;
+  gpuMemoryGiB?: number;
+  modelParamsBillions?: number;
+  preset?: EstimatePreset;
+  engine?: EstimateEngine;
+  engineVersion?: string;
+  quantization?: EstimateQuantization;
+  replicas?: number;
+  tensorParallelSize?: number;
+  roles?: DeploymentRoles;
+  workload: EstimateWorkloadConfig;
+  offload?: EstimateOffloadConfig;
+}
+
+export interface EstimateReplayResponse {
+  runId?: string;
+  runtimeProfile: string;
+  model: string;
+  gpuSku: string;
+  preset: EstimatePreset;
+  roles: DeploymentRoles;
+  totalGpus: number;
+  engine: EstimateEngine;
+  engineVersion: string;
+  quantization: EstimateQuantization;
+  workload: EstimateWorkloadConfig;
+  offload?: EstimateOffloadConfig;
+  ttftMs: number;
+  tpotMs: number;
+  itlMs: number;
+  e2eMs: number;
+  throughputTokensPerSec: number;
+  requestRateRps: number;
+  prefixCacheReusedRatio: number;
+  requestAccounting: EstimateRequestAccounting;
+  warnings: string[];
+}
+
+export interface EstimateIntBounds {
+  min?: number;
+  max?: number;
+}
+
+export interface EstimateRoleSearchBounds {
+  replicas?: EstimateIntBounds;
+  tensorParallelSize?: EstimateIntBounds;
+  pipelineParallelSize?: EstimateIntBounds;
+  dataParallelSize?: EstimateIntBounds;
+  expertParallelSize?: EstimateIntBounds;
+}
+
+export interface EstimateSearchSpaceConfig {
+  presets?: EstimatePreset[];
+  engines?: EstimateEngine[];
+  quantizations?: EstimateQuantization[];
+  maxTotalGpus?: number;
+  gpusPerNode?: number;
+  worker?: EstimateRoleSearchBounds;
+  prefill?: EstimateRoleSearchBounds;
+  decode?: EstimateRoleSearchBounds;
+}
+
+export interface EstimateRecommendRequest {
+  clusterId?: string;
+  model: string;
+  gpuSku?: string;
+  gpuMemoryGiB?: number;
+  modelParamsBillions?: number;
+  objective?: EstimateObjective;
+  strategy?: EstimateStrategy;
+  preset?: EstimatePreset;
+  engine?: EstimateEngine;
+  engineVersion?: string;
+  quantization?: EstimateQuantization;
+  workload: EstimateWorkloadConfig;
+  sla?: EstimateSLAConfig;
+  offload?: EstimateOffloadConfig;
+  searchSpace?: EstimateSearchSpaceConfig;
+  maxCandidates?: number;
+}
+
+export interface EstimateFeasibleCapacity {
+  maxConcurrency: number;
+  maxRequestRateRps: number;
+  maxThroughputTokensPerSec: number;
+  limitingMetric: string;
+}
+
+export interface EstimateRecommendationCandidate {
+  rank: number;
+  preset: EstimatePreset;
+  engine: EstimateEngine;
+  engineVersion: string;
+  quantization: EstimateQuantization;
+  roles: DeploymentRoles;
+  totalGpus: number;
+  predictedMetrics: EstimatePredictedMetrics;
+  slaMet: boolean;
+  feasibleCapacity: EstimateFeasibleCapacity;
+  notes?: string[];
+}
+
+export interface EstimateRecommendResponse {
+  runId?: string;
+  runtimeProfile: string;
+  model: string;
+  gpuSku: string;
+  objective: EstimateObjective;
+  strategy: EstimateStrategy;
+  candidates: EstimateRecommendationCandidate[];
+  warnings: string[];
+}
+
+export interface EstimateRunRecord {
+  id: string;
+  kind: EstimateRunKind | string;
+  clusterId?: string;
+  model: string;
+  requestJson: string;
+  resultJson: string;
+  status: EstimateRunStatus | string;
+  runtimeProfile: string;
+  engineVersion?: string;
+  errorDetail?: string;
+  createdAt: string;
+}
+
+export interface EstimateListRunsParams {
+  kind?: EstimateRunKind | '';
+  clusterId?: string;
+  limit?: number;
+}
+
+export interface EstimateDeployPrefill {
+  id: string;
+  sourceKind: 'replay' | 'recommend';
+  runId?: string;
+  clusterId?: string;
+  model: string;
+  preset: EstimatePreset;
+  engine: EstimateEngine;
+  quantization?: 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
+  roles: DeploymentRoles;
+  summary?: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 const TOKEN_KEY = 'gpuvortex_admin_token';
 
 export function getToken(): string | null {
@@ -518,13 +762,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { message?: string };
+      const data = (await res.json()) as { code?: string; message?: string };
+      if (data.code) code = data.code;
       if (data.message) message = data.message;
     } catch {
       // keep status fallback
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status, code);
   }
   return (await res.json()) as T;
 }
@@ -555,6 +801,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getEstimateStatus: () => request<EstimateStatusResponse>('/api/v1/estimate/status'),
+  checkEstimateSupport: (payload: EstimateSupportRequest) =>
+    request<EstimateSupportResponse>('/api/v1/estimate/support', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runEstimateReplay: (payload: EstimateReplayRequest) =>
+    request<EstimateReplayResponse>('/api/v1/estimate/replay', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runEstimateRecommend: (payload: EstimateRecommendRequest) =>
+    request<EstimateRecommendResponse>('/api/v1/estimate/recommend', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listEstimateRuns: (params: EstimateListRunsParams = {}) => {
+    const query = new URLSearchParams();
+    if (params.kind) query.set('kind', params.kind);
+    if (params.clusterId) query.set('clusterId', params.clusterId);
+    if (params.limit !== undefined && params.limit > 0) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return request<{ items: EstimateRunRecord[] }>(`/api/v1/estimate/runs${qs ? `?${qs}` : ''}`);
+  },
+  getEstimateRun: (id: string) =>
+    request<EstimateRunRecord>(`/api/v1/estimate/runs/${encodeURIComponent(id)}`),
   listDeployments: () => request<{ items: DeploymentRecord[] }>('/api/v1/deployments'),
   previewDeployment: (payload: DeploymentMutationPayload) =>
     request<{

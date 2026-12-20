@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState } from 'react';
-import { api, getToken, setToken } from './api/client';
+import { api, getToken, setToken, type EstimateDeployPrefill } from './api/client';
 import { AdminShell, type AdminView, type ThemeMode } from './components/AdminShell';
 import { LoginView } from './features/auth/LoginView';
 import { ClustersView } from './features/clusters/ClustersView';
 import { DeploymentsView } from './features/deployments/DeploymentsView';
+import { EstimateView } from './features/estimate/EstimateView';
 import { StorageView } from './features/storage/StorageView';
 import { TelemetryView } from './features/telemetry/TelemetryView';
 
@@ -21,6 +22,7 @@ export function App() {
   const [checking, setChecking] = useState(() => Boolean(getToken()));
   const [view, setView] = useState<AdminView>('telemetry');
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [deployPrefill, setDeployPrefill] = useState<EstimateDeployPrefill | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -44,6 +46,12 @@ export function App() {
   function handleLogout() {
     setToken(null);
     setUsername(null);
+    setDeployPrefill(null);
+  }
+
+  function handleApplyEstimateToDeploy(prefill: EstimateDeployPrefill) {
+    setDeployPrefill(prefill);
+    setView('deployments');
   }
 
   if (checking) {
@@ -69,7 +77,13 @@ export function App() {
     >
       {view === 'telemetry' && <TelemetryView />}
       {view === 'clusters' && <ClustersView />}
-      {view === 'deployments' && <DeploymentsView />}
+      {view === 'estimate' && <EstimateView onApplyToDeploy={handleApplyEstimateToDeploy} />}
+      {view === 'deployments' && (
+        <DeploymentsView
+          prefill={deployPrefill}
+          onPrefillConsumed={() => setDeployPrefill(null)}
+        />
+      )}
       {view === 'storage' && <StorageView />}
     </AdminShell>
   );
