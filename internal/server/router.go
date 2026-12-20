@@ -15,6 +15,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/cluster"
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/deployment"
+	"github.com/gpuvortex/gpuvortex/internal/estimate"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/storage"
@@ -41,6 +42,13 @@ func NewRouter(
 	})
 	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
 	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
+	estimateProvider := estimate.NewProviderFromConfig(cfg)
+	estimateSvc := estimate.NewService(estimateProvider, st, estimate.ServiceOptions{
+		Mode:           cfg.AISimulateMode,
+		MaxConcurrency: cfg.AISimulateMaxConcurrency,
+		Timeout:        time.Duration(cfg.AISimulateTimeoutSeconds) * time.Second,
+	})
+	estimateHandler := estimate.NewHandler(estimateSvc)
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
@@ -54,6 +62,13 @@ func NewRouter(
 	protected.HandleFunc("POST /api/v1/clusters/{id}/placement-probe", clusters.PlacementProbe)
 
 	protected.HandleFunc("POST /api/v1/capacity/estimate", deployments.EstimateCapacity)
+
+	protected.HandleFunc("GET /api/v1/estimate/status", estimateHandler.Status)
+	protected.HandleFunc("POST /api/v1/estimate/support", estimateHandler.Support)
+	protected.HandleFunc("POST /api/v1/estimate/replay", estimateHandler.Replay)
+	protected.HandleFunc("POST /api/v1/estimate/recommend", estimateHandler.Recommend)
+	protected.HandleFunc("GET /api/v1/estimate/runs", estimateHandler.ListRuns)
+	protected.HandleFunc("GET /api/v1/estimate/runs/{id}", estimateHandler.GetRun)
 
 	protected.HandleFunc("GET /api/v1/deployments", deployments.List)
 	protected.HandleFunc("POST /api/v1/deployments", deployments.Create)

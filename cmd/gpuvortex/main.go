@@ -81,6 +81,7 @@ func main() {
 			"namespacePoolPrefix", cfg.NamespacePoolPrefix,
 			"instanceId", cfg.InstanceID,
 			"storageNamespace", cfg.StorageNamespace,
+			"aisimulateMode", cfg.AISimulateMode,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server_failed", "error", err)

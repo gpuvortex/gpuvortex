@@ -1503,3 +1503,181 @@ func TestNamespacePoolOrphansAsyncDeleteAndTelemetryRoutes(t *testing.T) {
 		t.Fatal("expected async router delete to finish in background")
 	}
 }
+
+func TestEstimateEndpointsAuthAndSQLitePersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "estimate-router.db")
+
+	cfg := config.Config{
+		AdminUsername:            "admin",
+		AdminPassword:            "secret",
+		SessionSecret:            []byte("estimate-router-secret"),
+		NamespacePrefix:          "gpuvortex-run-",
+		StorageNamespace:         "gpuvortex-storage",
+		AISimulateMode:           config.AISimulateModeStub,
+		AISimulateMaxConcurrency: 2,
+		AISimulateTimeoutSeconds: 30,
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+
+	// Boot 1: verify auth enforcement, stub happy paths, validation, and SQLite writes.
+	st1, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore boot1: %v", err)
+	}
+	h1 := NewRouter(cfg, authSvc, st1, k8s.NewStubClient(), nil)
+
+	// All estimate routes require admin auth.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/estimate/status"},
+		{http.MethodPost, "/api/v1/estimate/support"},
+		{http.MethodPost, "/api/v1/estimate/replay"},
+		{http.MethodPost, "/api/v1/estimate/recommend"},
+		{http.MethodGet, "/api/v1/estimate/runs"},
+		{http.MethodGet, "/api/v1/estimate/runs/est-123"},
+	} {
+		unauth := doJSON(t, h1, tc.method, tc.path, "", nil)
+		if unauth.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s: expected 401 without token, got %d", tc.method, tc.path, unauth.Code)
+		}
+	}
+
+	login := doJSON(t, h1, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	statusRes := doJSON(t, h1, http.MethodGet, "/api/v1/estimate/status", tok.Token, nil)
+	if statusRes.Code != http.StatusOK || !strings.Contains(statusRes.Body.String(), `"available":true`) || !strings.Contains(statusRes.Body.String(), `"aisimulate-engine-replay-v1"`) {
+		t.Fatalf("unexpected /estimate/status: %d %s", statusRes.Code, statusRes.Body.String())
+	}
+
+	supRes := doJSON(t, h1, http.MethodPost, "/api/v1/estimate/support", tok.Token, map[string]any{
+		"model":  "Qwen/Qwen3-8B",
+		"gpuSku": "H100-80GB",
+		"engine": "vllm",
+	})
+	if supRes.Code != http.StatusOK || !strings.Contains(supRes.Body.String(), `"supported":true`) {
+		t.Fatalf("unexpected /estimate/support: %d %s", supRes.Code, supRes.Body.String())
+	}
+
+	replayRes := doJSON(t, h1, http.MethodPost, "/api/v1/estimate/replay", tok.Token, map[string]any{
+		"model":  "Qwen/Qwen3-8B",
+		"preset": "dynamo-disagg",
+		"engine": "vllm",
+		"workload": map[string]any{
+			"inputTokens":       512,
+			"outputTokens":      128,
+			"targetConcurrency": 12,
+		},
+	})
+	if replayRes.Code != http.StatusOK {
+		t.Fatalf("unexpected /estimate/replay: %d %s", replayRes.Code, replayRes.Body.String())
+	}
+	var replayPayload struct {
+		RunID          string `json:"runId"`
+		RuntimeProfile string `json:"runtimeProfile"`
+	}
+	_ = json.Unmarshal(replayRes.Body.Bytes(), &replayPayload)
+	if replayPayload.RunID == "" || replayPayload.RuntimeProfile != "aisimulate-engine-replay-v1" {
+		t.Fatalf("unexpected replay payload: %+v", replayPayload)
+	}
+
+	recRes := doJSON(t, h1, http.MethodPost, "/api/v1/estimate/recommend", tok.Token, map[string]any{
+		"model":     "Qwen/Qwen3-8B",
+		"objective": "find_configuration",
+		"strategy":  "pareto",
+		"workload": map[string]any{
+			"inputTokens":       512,
+			"outputTokens":      128,
+			"targetConcurrency": 16,
+		},
+		"searchSpace": map[string]any{
+			"maxTotalGpus": 8,
+		},
+	})
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), `"candidates"`) {
+		t.Fatalf("unexpected /estimate/recommend: %d %s", recRes.Code, recRes.Body.String())
+	}
+
+	badWorkload := doJSON(t, h1, http.MethodPost, "/api/v1/estimate/replay", tok.Token, map[string]any{
+		"model": "Qwen/Qwen3-8B",
+		"workload": map[string]any{
+			"targetConcurrency": 8,
+			"targetRequestRate": 1.5,
+		},
+	})
+	if badWorkload.Code != http.StatusBadRequest || !strings.Contains(badWorkload.Body.String(), "invalid_workload") {
+		t.Fatalf("expected 400 invalid_workload, got %d: %s", badWorkload.Code, badWorkload.Body.String())
+	}
+
+	badOffload := doJSON(t, h1, http.MethodPost, "/api/v1/estimate/replay", tok.Token, map[string]any{
+		"model":  "Qwen/Qwen3-8B",
+		"engine": "sglang",
+		"offload": map[string]any{
+			"enabled":              true,
+			"prefixCachingEnabled": true,
+			"cpuKvCacheGiB":        16,
+		},
+	})
+	if badOffload.Code != http.StatusUnprocessableEntity || !strings.Contains(badOffload.Body.String(), "invalid_offload_config") {
+		t.Fatalf("expected 422 invalid_offload_config, got %d: %s", badOffload.Code, badOffload.Body.String())
+	}
+
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close st1: %v", err)
+	}
+
+	// Boot 2: verify runs survived SQLite restart.
+	st2, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore boot2: %v", err)
+	}
+	defer st2.Close()
+	h2 := NewRouter(cfg, authSvc, st2, k8s.NewStubClient(), nil)
+
+	listRes := doJSON(t, h2, http.MethodGet, "/api/v1/estimate/runs", tok.Token, nil)
+	if listRes.Code != http.StatusOK {
+		t.Fatalf("list runs after restart: %d %s", listRes.Code, listRes.Body.String())
+	}
+	var listPayload struct {
+		Items []store.EstimateRun `json:"items"`
+	}
+	if err := json.Unmarshal(listRes.Body.Bytes(), &listPayload); err != nil {
+		t.Fatalf("unmarshal runs: %v", err)
+	}
+	if len(listPayload.Items) != 3 {
+		t.Fatalf("expected 3 persisted estimate runs after restart, got %d: %+v", len(listPayload.Items), listPayload.Items)
+	}
+
+	getRes := doJSON(t, h2, http.MethodGet, "/api/v1/estimate/runs/"+replayPayload.RunID, tok.Token, nil)
+	if getRes.Code != http.StatusOK || !strings.Contains(getRes.Body.String(), replayPayload.RunID) {
+		t.Fatalf("get replay run after restart: %d %s", getRes.Code, getRes.Body.String())
+	}
+
+	// Unavailable external provider modes report available=false and return 503 with zero fallback.
+	for _, mode := range []string{config.AISimulateModeHTTP, config.AISimulateModeSubprocess} {
+		uCfg := cfg
+		uCfg.AISimulateMode = mode
+		uRouter := NewRouter(uCfg, authSvc, store.NewMemoryStore(), k8s.NewStubClient(), nil)
+
+		uStatus := doJSON(t, uRouter, http.MethodGet, "/api/v1/estimate/status", tok.Token, nil)
+		if uStatus.Code != http.StatusOK || !strings.Contains(uStatus.Body.String(), `"available":false`) {
+			t.Fatalf("mode %s: expected available=false on status, got %d: %s", mode, uStatus.Code, uStatus.Body.String())
+		}
+
+		uReplay := doJSON(t, uRouter, http.MethodPost, "/api/v1/estimate/replay", tok.Token, map[string]any{
+			"model": "Qwen/Qwen3-8B",
+		})
+		if uReplay.Code != http.StatusServiceUnavailable || !strings.Contains(uReplay.Body.String(), "estimate_provider_unavailable") {
+			t.Fatalf("mode %s: expected 503 estimate_provider_unavailable, got %d: %s", mode, uReplay.Code, uReplay.Body.String())
+		}
+		if strings.Contains(uReplay.Body.String(), "ttftMs") {
+			t.Fatalf("mode %s: unexpected fallback metrics in 503 body: %s", mode, uReplay.Body.String())
+		}
+	}
+}
