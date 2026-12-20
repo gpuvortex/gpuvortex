@@ -569,3 +569,157 @@ test('AISimulate estimator support, gated offload replay, recommend, run history
 
   assertCleanRuntime(tracker);
 });
+
+test('evaluations stub simulation lifecycle, post-run role scope lock, run compare, and offline HTML report download', async ({
+  page,
+}) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Register a cluster and deploy a fixed-replica disaggregated DynamoGraphDeployment (autoscaling OFF).
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('eval-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('eval-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await page.locator('#dep-name').fill('qwen-eval-pd');
+  await page.locator('#dep-preset').selectOption('dynamo-disagg');
+  await expect(page.locator('#dep-autoscaling-enabled')).not.toBeChecked();
+  await page.getByRole('button', { name: 'Deploy Dynamo Graph' }).click();
+  await expect(page.getByText('qwen-eval-pd', { exact: true })).toBeVisible();
+
+  // 2. Navigate to Evaluations workspace via AdminShell.
+  await page.getByRole('button', { name: 'Evaluations' }).click();
+  await expect(page.getByRole('heading', { name: 'Evaluations & Simulations' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Launch Evaluation Simulation' })).toBeVisible();
+  await expect(page.getByText('No simulation runs yet')).toBeVisible();
+
+  // 3. Launch two stub simulations against qwen-eval-pd and wait for both to succeed.
+  await page.locator('#sim-trace').selectOption('chat-short-1k');
+  await page.locator('#sim-concurrency').fill('4');
+  await page.locator('#sim-request-count').fill('16');
+  await page.getByRole('button', { name: 'Launch Simulation' }).click();
+
+  const simRows = page.locator('tbody tr[data-testid^="simulation-row-"]');
+  await expect(simRows).toHaveCount(1);
+  await expect(simRows.first().getByText('Succeeded', { exact: true })).toBeVisible();
+  const run1RowTestId = await simRows.first().getAttribute('data-testid');
+  expect(run1RowTestId).toBeTruthy();
+  const run1Id = run1RowTestId!.replace('simulation-row-', '');
+
+  await page.locator('#sim-trace').selectOption('rag-shared-prefix-4k');
+  await page.locator('#sim-concurrency').fill('16');
+  await page.locator('#sim-request-count').fill('32');
+  await page.getByRole('button', { name: 'Launch Simulation' }).click();
+
+  await expect(simRows).toHaveCount(2);
+  await expect(page.locator(`[data-testid="simulation-row-${run1Id}"]`).getByText('Succeeded', { exact: true })).toBeVisible();
+  const allRowTestIds = await simRows.evaluateAll((els) => els.map((el) => el.getAttribute('data-testid') || ''));
+  const run2Id = allRowTestIds.map((id) => id.replace('simulation-row-', '')).find((id) => id !== run1Id)!;
+  expect(run2Id).toBeTruthy();
+  await expect(page.locator(`[data-testid="simulation-row-${run2Id}"]`).getByText('Succeeded', { exact: true })).toBeVisible();
+
+  // 4. Open Post-Run Workspace on Overview tab and verify mandatory whole-graph scope lock.
+  await page.getByRole('button', { name: `Analyze simulation ${run2Id}` }).click();
+  await expect(page.getByRole('heading', { name: 'Post-Run Analysis Workspace' })).toBeVisible();
+
+  const roleScopeSelect = page.locator('#post-run-role-scope');
+  await expect(roleScopeSelect).toBeDisabled();
+  await expect(roleScopeSelect).toHaveValue('graph');
+  await expect(page.locator('#overview-scope-note')).toContainText('non-additive');
+  await expect(page.locator('#post-run-panel-overview')).toContainText('TTFT (Avg / P95 / P99)');
+  await expect(page.locator('#post-run-panel-overview')).toContainText('TPOT (Avg / P95 / P99)');
+  await expect(page.getByTestId('overview-latency-breakdown').locator('svg')).toBeVisible();
+
+  // 5. Switch to Serving tab: role scope becomes enabled, switch roles and verify SVG charts.
+  await page.getByRole('tab', { name: 'Serving' }).click();
+  await expect(roleScopeSelect).toBeEnabled();
+  await roleScopeSelect.selectOption('prefill');
+  await expect(page.locator('#post-run-panel-serving')).toContainText('Serving Telemetry — Prefill');
+  await expect(page.getByTestId('serving-chart-throughput').locator('svg')).toBeVisible();
+  await expect(page.getByTestId('serving-chart-cache').locator('svg')).toBeVisible();
+  await roleScopeSelect.selectOption('decode');
+  await expect(page.locator('#post-run-panel-serving')).toContainText('Serving Telemetry — Decode');
+
+  // 6. Switch to Hardware tab: verify per-role isolated allocations, DRA badge, DCGM metrics, and SVG charts.
+  await page.getByRole('tab', { name: 'Hardware' }).click();
+  await expect(roleScopeSelect).toBeEnabled();
+  await roleScopeSelect.selectOption('prefill');
+  await expect(page.getByTestId('hardware-alloc-prefill')).toBeVisible();
+  await expect(page.getByTestId('hardware-alloc-prefill')).toContainText('stub-gpu-node-0');
+  await expect(page.getByTestId('hardware-alloc-prefill')).toContainText('NVIDIA-H100-80GB-HBM3');
+  await expect(page.getByTestId('hardware-alloc-prefill')).toContainText('No DRA');
+  await expect(page.getByTestId('hardware-chart-util').locator('svg')).toBeVisible();
+  await roleScopeSelect.selectOption('decode');
+  await expect(page.getByTestId('hardware-alloc-decode')).toBeVisible();
+  await expect(page.getByTestId('hardware-alloc-decode')).toContainText('stub-gpu-node-1');
+
+  // 7. Switch to Bottlenecks tab: verify deterministic latency breakdown SVG and ranked findings.
+  await page.getByRole('tab', { name: 'Bottlenecks' }).click();
+  await expect(roleScopeSelect).toBeEnabled();
+  await expect(page.getByTestId('bottlenecks-latency-breakdown').locator('svg')).toBeVisible();
+  await expect(page.locator('#post-run-panel-bottlenecks')).toContainText('Pod Skew Ratio');
+  await expect(page.locator('#post-run-panel-bottlenecks')).toContainText('KV Transfer Saturation');
+  await expect(page.getByTestId('bottleneck-finding-1')).toBeVisible();
+  await expect(page.getByTestId('bottleneck-finding-1')).toContainText('Evidence');
+  await expect(page.getByTestId('bottleneck-finding-1')).toContainText('Recommendation');
+
+  // Returning to Overview re-locks role scope to whole-graph and disables dropdown.
+  await page.getByRole('tab', { name: 'Overview' }).click();
+  await expect(roleScopeSelect).toBeDisabled();
+  await expect(roleScopeSelect).toHaveValue('graph');
+
+  // 8. Verify authenticated offline HTML report download (no auth token in URL).
+  const [reportResponse, reportDownload] = await Promise.all([
+    page.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/v1/simulations/${run2Id}/report.html`) && res.url().includes('download=1'),
+    ),
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download HTML Report' }).click(),
+  ]);
+  expect(reportResponse.status()).toBe(200);
+  expect(reportResponse.headers()['content-type'] || '').toContain('text/html');
+  expect(reportResponse.url()).not.toContain('token=');
+  expect(reportResponse.url()).not.toContain('Bearer');
+  expect(reportDownload.suggestedFilename()).toMatch(/^gpuvortex-simulation-.*\.html$/);
+
+  // 9. Select both runs and open Run Compare drawer; verify deltas, SLO checks, and operating points.
+  await page.getByRole('checkbox', { name: `Select simulation ${run1Id} for comparison` }).check();
+  await page.getByRole('checkbox', { name: `Select simulation ${run2Id} for comparison` }).check();
+  await expect(page.getByTestId('compare-selected-btn')).toContainText('Compare Selected (2)');
+  await page.getByTestId('compare-selected-btn').click();
+
+  const compareDialog = page.getByRole('dialog', { name: 'Run Comparison' });
+  await expect(compareDialog).toBeVisible();
+  await expect(compareDialog.getByTestId(`compare-row-${run1Id}`)).toBeVisible();
+  await expect(compareDialog.getByTestId(`compare-row-${run2Id}`)).toBeVisible();
+  await expect(compareDialog.getByText('Baseline', { exact: true })).toBeVisible();
+  await expect(compareDialog.getByTestId('operating-points-summary')).toBeVisible();
+  await expect(compareDialog.getByText('Recommended Dynamo Preset')).toBeVisible();
+
+  await compareDialog.locator('#compare-slo-p95TtftMs').fill('100');
+  await compareDialog.getByRole('button', { name: 'Apply & Compare' }).click();
+  await expect(compareDialog.getByTestId('operating-points-summary')).not.toContainText('No SLO Configured');
+  await expect(compareDialog.getByTestId(`compare-row-${run2Id}`)).toContainText('%');
+  await compareDialog.getByRole('button', { name: 'Close run comparison drawer' }).click();
+  await expect(compareDialog).toHaveCount(0);
+
+  // 10. Clean teardown.
+  await page.getByRole('button', { name: `Delete simulation ${run2Id}` }).click();
+  await expect(simRows).toHaveCount(1);
+  await page.getByRole('button', { name: `Delete simulation ${run1Id}` }).click();
+  await expect(page.getByText('No simulation runs yet')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await page.getByRole('button', { name: 'Delete deployment qwen-eval-pd' }).click();
+  await expect(page.getByText('No deployments running yet')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster eval-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});

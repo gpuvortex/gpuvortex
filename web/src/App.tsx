@@ -8,6 +8,7 @@ import { LoginView } from './features/auth/LoginView';
 import { ClustersView } from './features/clusters/ClustersView';
 import { DeploymentsView } from './features/deployments/DeploymentsView';
 import { EstimateView } from './features/estimate/EstimateView';
+import { SimulationsView } from './features/simulation/SimulationsView';
 import { StorageView } from './features/storage/StorageView';
 import { TelemetryView } from './features/telemetry/TelemetryView';
 
@@ -84,6 +85,7 @@ export function App() {
           onPrefillConsumed={() => setDeployPrefill(null)}
         />
       )}
+      {view === 'simulations' && <SimulationsView />}
       {view === 'storage' && <StorageView />}
     </AdminShell>
   );
