@@ -18,6 +18,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	"github.com/gpuvortex/gpuvortex/internal/telemetry"
 )
@@ -100,10 +101,34 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	if !httpx.DecodeJSON(w, r, &req) {
 		return
 	}
+	run, err := h.StartSimulation(r.Context(), req)
+	if err != nil {
+		writeSimError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, run)
+}
+
+// StartSimulation validates inputs, enforces the evaluation autoscaling gate, persists the run, and starts the runner.
+func (h *Handler) StartSimulation(ctx context.Context, req CreateSimulationRequest) (SimulationRunRecord, error) {
+	if h.store == nil {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "unavailable",
+			Message: "simulation store is not configured",
+			Field:   "runner",
+			Hint:    "Start GPUVortex with store configured.",
+		}
+	}
 	depID := strings.TrimSpace(req.DeploymentID)
 	if depID == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "deploymentId is required")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "deploymentId is required",
+			Field:   "deployment_id",
+			Hint:    "Pass a deployment ID returned by deployment_list or deployment_create.",
+		}
 	}
 	traceID := strings.TrimSpace(req.TraceID)
 	if traceID == "" {
@@ -111,39 +136,64 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	trace, ok := GetTrace(traceID)
 	if !ok {
-		httpx.WriteError(w, http.StatusBadRequest, "unknown_trace", "unknown traceId "+traceID)
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "unknown_trace",
+			Message: "unknown traceId " + traceID,
+			Field:   "trace_id",
+			Hint:    "Call trace_list to inspect valid built-in trace IDs.",
+		}
 	}
 
-	dep, exists, err := h.store.GetDeployment(r.Context(), depID)
+	dep, exists, err := h.store.GetDeployment(ctx, depID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if !exists {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "target deployment not found")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "deployment_not_found",
+			Message: "target deployment not found",
+			Field:   "deployment_id",
+			Hint:    "Call deployment_list to verify the deployment ID.",
+		}
 	}
 
 	if err := ValidateEvaluationAutoscalingGate(dep); err != nil {
-		writeSimError(w, err)
-		return
+		return SimulationRunRecord{}, err
 	}
 
-	cls, clsExists, err := h.store.GetCluster(r.Context(), dep.ClusterID)
+	cls, clsExists, err := h.store.GetCluster(ctx, dep.ClusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if !clsExists {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "deployment target cluster not found")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Message: "deployment target cluster not found",
+			Field:   "deployment_id",
+			Hint:    "Verify the deployment references an existing registered cluster.",
+		}
 	}
 
 	targetURL, err := ResolveTargetURL(dep, req.TargetURL)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_target_url", err.Error())
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_target_url",
+			Message: err.Error(),
+			Field:   "target_url",
+			Hint:    "Omit target_url for the default Dynamo frontend URL or pass an absolute http:// or https:// URL.",
+		}
 	}
 
 	concurrency := req.Concurrency
@@ -151,8 +201,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		concurrency = trace.DefaultConcurrency
 	}
 	if concurrency < 1 || concurrency > 1024 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "concurrency must be between 1 and 1024")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "concurrency must be between 1 and 1024",
+			Field:   "concurrency",
+			Hint:    "Omit concurrency for the trace default or pass an integer between 1 and 1024.",
+		}
 	}
 
 	requestCount := req.RequestCount
@@ -160,8 +215,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		requestCount = trace.DefaultRequestCount
 	}
 	if requestCount < 1 || requestCount > 100000 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "requestCount must be between 1 and 100000")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "requestCount must be between 1 and 100000",
+			Field:   "request_count",
+			Hint:    "Omit request_count for the trace default or pass an integer between 1 and 100000.",
+		}
 	}
 
 	inputTokens := req.InputTokens
@@ -169,8 +229,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		inputTokens = trace.InputTokensMean
 	}
 	if inputTokens < 1 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "inputTokens must be >= 1")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "inputTokens must be >= 1",
+			Field:   "input_tokens",
+			Hint:    "Omit input_tokens for the trace mean or pass a positive integer.",
+		}
 	}
 
 	outputTokens := req.OutputTokens
@@ -178,8 +243,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		outputTokens = trace.OutputTokensMean
 	}
 	if outputTokens < 1 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "outputTokens must be >= 1")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "outputTokens must be >= 1",
+			Field:   "output_tokens",
+			Hint:    "Omit output_tokens for the trace mean or pass a positive integer.",
+		}
 	}
 
 	streaming := trace.StreamingRecommended
@@ -192,8 +262,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		startupTimeoutSec = h.defaultStartupTimeout
 	}
 	if startupTimeoutSec < config.MinSimulationStartupTimeoutSeconds {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", "startupTimeoutSeconds must be >= 5")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "startupTimeoutSeconds must be >= 5",
+			Field:   "startup_timeout_seconds",
+			Hint:    "Omit startup_timeout_seconds for the default or pass an integer >= 5.",
+		}
 	}
 
 	now := time.Now().UTC()
@@ -218,12 +293,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 
-	if err := h.store.CreateSimulationRun(r.Context(), run); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+	if err := h.store.CreateSimulationRun(ctx, run); err != nil {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 
-	err = h.runner.Start(r.Context(), RunRequest{
+	err = h.runner.Start(ctx, RunRequest{
 		Run:            run,
 		Cluster:        cls,
 		Deployment:     dep,
@@ -232,15 +310,30 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		DataDir:        h.dataDir,
 	})
 	if err != nil {
+		sanitized := redact.Sanitize(err.Error())
 		run.Status = StatusFailed
-		run.FailureDetail = err.Error()
+		run.FailureDetail = sanitized
 		run.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		_, _ = h.store.UpdateSimulationRun(r.Context(), run)
-		httpx.WriteError(w, http.StatusBadGateway, "simulation_start_failed", err.Error())
-		return
+		_, _ = h.store.UpdateSimulationRun(ctx, run)
+		if errors.Is(err, ErrRunnerUnavailable) {
+			return SimulationRunRecord{}, &APIError{
+				Status:  http.StatusServiceUnavailable,
+				Code:    "unavailable",
+				Message: sanitized,
+				Field:   "runner",
+				Hint:    "Configure GPUVORTEX_SIMULATION_MODE=stub or incluster with a reachable Kubernetes cluster.",
+			}
+		}
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "simulation_start_failed",
+			Message: sanitized,
+			Field:   "runner",
+			Hint:    "Inspect cluster connectivity and runner configuration, then retry.",
+		}
 	}
 
-	httpx.WriteJSON(w, http.StatusCreated, run)
+	return run, nil
 }
 
 // List handles GET /api/v1/simulations.
@@ -266,53 +359,109 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/v1/simulations/{id}.
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	run, ok, err := h.store.GetSimulationRun(r.Context(), id)
+	run, err := h.GetSimulation(r.Context(), r.PathValue("id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "simulation_not_found", "simulation run not found")
+		writeSimError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, run)
 }
 
+// GetSimulation fetches a simulation run by ID.
+func (h *Handler) GetSimulation(ctx context.Context, id string) (SimulationRunRecord, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_simulation",
+			Message: "simulation_id is required",
+			Field:   "simulation_id",
+			Hint:    "Pass a simulation run ID returned by simulation_start.",
+		}
+	}
+	if h.store == nil {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "unavailable",
+			Message: "simulation store is not configured",
+			Field:   "runner",
+			Hint:    "Start GPUVortex with store configured.",
+		}
+	}
+	run, ok, err := h.store.GetSimulationRun(ctx, cleanID)
+	if err != nil {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
+	}
+	if !ok {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "simulation_not_found",
+			Message: "simulation run not found",
+			Field:   "simulation_id",
+			Hint:    "Verify the simulation ID and retry.",
+		}
+	}
+	return run, nil
+}
+
 // Stop handles POST /api/v1/simulations/{id}/stop.
 func (h *Handler) Stop(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	run, ok, err := h.store.GetSimulationRun(r.Context(), id)
+	updated, err := h.StopSimulation(r.Context(), r.PathValue("id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		writeSimError(w, err)
 		return
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "simulation_not_found", "simulation run not found")
-		return
+	httpx.WriteJSON(w, http.StatusOK, updated)
+}
+
+// StopSimulation cancels an active simulation run and returns the updated record.
+// Stopping an already-terminal run is idempotent and returns the existing record.
+func (h *Handler) StopSimulation(ctx context.Context, id string) (SimulationRunRecord, error) {
+	run, err := h.GetSimulation(ctx, id)
+	if err != nil {
+		return SimulationRunRecord{}, err
 	}
 	if isTerminalStatus(run.Status) {
-		httpx.WriteJSON(w, http.StatusOK, run)
-		return
+		return run, nil
 	}
 
-	stopCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	stopCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	_ = h.runner.Stop(stopCtx, id)
+	if stopErr := h.runner.Stop(stopCtx, run.ID); stopErr != nil && errors.Is(stopErr, ErrRunnerUnavailable) {
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "unavailable",
+			Message: redact.Sanitize(stopErr.Error()),
+			Field:   "runner",
+			Hint:    "Configure GPUVORTEX_SIMULATION_MODE=stub or incluster with a reachable Kubernetes cluster.",
+		}
+	}
 
-	updated, ok, err := h.store.GetSimulationRun(r.Context(), id)
+	updated, ok, err := h.store.GetSimulationRun(ctx, run.ID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "simulation_not_found", "simulation run not found")
-		return
+		return SimulationRunRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "simulation_not_found",
+			Message: "simulation run not found",
+			Field:   "simulation_id",
+			Hint:    "Verify the simulation ID and retry.",
+		}
 	}
 	if !isTerminalStatus(updated.Status) {
 		// Handle orphaned in-cluster Pod left behind across a control-plane restart.
 		if updated.RunnerPodName != "" && updated.Namespace != "" && h.k8s != nil {
-			if cls, found, _ := h.store.GetCluster(r.Context(), updated.ClusterID); found {
+			if cls, found, _ := h.store.GetCluster(ctx, updated.ClusterID); found {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = h.k8s.DeletePod(cleanupCtx, cls.Kubeconfig, updated.Namespace, updated.RunnerPodName)
 				cleanupCancel()
@@ -321,9 +470,9 @@ func (h *Handler) Stop(w http.ResponseWriter, r *http.Request) {
 		updated.Status = StatusStopped
 		updated.FailureDetail = "simulation stopped by operator"
 		updated.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		_, _ = h.store.UpdateSimulationRun(r.Context(), updated)
+		_, _ = h.store.UpdateSimulationRun(ctx, updated)
 	}
-	httpx.WriteJSON(w, http.StatusOK, updated)
+	return updated, nil
 }
 
 // Delete handles DELETE /api/v1/simulations/{id}.
@@ -378,19 +527,46 @@ func (h *Handler) TelemetryLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, dep, cls, initWarnings, ok := h.loadTelemetryContext(w, r)
-	if !ok {
+	resp, err := h.GetLiveTelemetry(r.Context(), r.PathValue("id"), windowSec, stepSec)
+	if err != nil {
+		writeSimError(w, err)
 		return
 	}
-	resp := CollectLiveTelemetry(r.Context(), run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// GetLiveTelemetry collects recent Dynamo, engine, and DCGM telemetry for a simulation run.
+func (h *Handler) GetLiveTelemetry(ctx context.Context, id string, windowSec, stepSec int) (SimulationTelemetryResponse, error) {
+	if err := validateOptionalPositiveInt("windowSeconds", windowSec, 30, 3600); err != nil {
+		return SimulationTelemetryResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_telemetry_query",
+			Message: err.Error(),
+			Field:   "window_seconds",
+			Hint:    "Omit window_seconds for the default (300) or pass an integer between 30 and 3600.",
+		}
+	}
+	if err := validateOptionalPositiveInt("stepSeconds", stepSec, 5, 300); err != nil {
+		return SimulationTelemetryResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_telemetry_query",
+			Message: err.Error(),
+			Field:   "step_seconds",
+			Hint:    "Omit step_seconds for automatic sizing or pass an integer between 5 and 300.",
+		}
+	}
+	run, dep, cls, initWarnings, err := h.loadTelemetryContextByID(ctx, id)
+	if err != nil {
+		return SimulationTelemetryResponse{}, err
+	}
+	return CollectLiveTelemetry(ctx, run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
 		Window:                    time.Duration(windowSec) * time.Second,
 		Step:                      time.Duration(stepSec) * time.Second,
 		SimulationMode:            h.simulationMode,
 		ClockSkewThresholdSeconds: h.clockSkewThreshold,
 		NowFunc:                   h.nowFn,
 		InitialWarnings:           initWarnings,
-	})
-	httpx.WriteJSON(w, http.StatusOK, resp)
+	}), nil
 }
 
 // TelemetryPost handles GET /api/v1/simulations/{id}/telemetry/post.
@@ -401,37 +577,61 @@ func (h *Handler) TelemetryPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, dep, cls, initWarnings, ok := h.loadTelemetryContext(w, r)
-	if !ok {
+	resp, err := h.GetPostTelemetry(r.Context(), r.PathValue("id"), stepSec)
+	if err != nil {
+		writeSimError(w, err)
 		return
 	}
-	resp := CollectPostRunTelemetry(r.Context(), run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// GetPostTelemetry aggregates full-run telemetry across the simulation execution interval.
+func (h *Handler) GetPostTelemetry(ctx context.Context, id string, stepSec int) (SimulationTelemetryResponse, error) {
+	if err := validateOptionalPositiveInt("stepSeconds", stepSec, 5, 300); err != nil {
+		return SimulationTelemetryResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_telemetry_query",
+			Message: err.Error(),
+			Field:   "step_seconds",
+			Hint:    "Omit step_seconds for automatic sizing or pass an integer between 5 and 300.",
+		}
+	}
+	run, dep, cls, initWarnings, err := h.loadTelemetryContextByID(ctx, id)
+	if err != nil {
+		return SimulationTelemetryResponse{}, err
+	}
+	return CollectPostRunTelemetry(ctx, run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
 		Step:                      time.Duration(stepSec) * time.Second,
 		SimulationMode:            h.simulationMode,
 		ClockSkewThresholdSeconds: h.clockSkewThreshold,
 		NowFunc:                   h.nowFn,
 		InitialWarnings:           initWarnings,
-	})
-	httpx.WriteJSON(w, http.StatusOK, resp)
+	}), nil
 }
 
 func (h *Handler) loadTelemetryContext(w http.ResponseWriter, r *http.Request) (SimulationRunRecord, store.DeploymentRecord, store.ClusterRecord, []string, bool) {
-	id := r.PathValue("id")
-	run, ok, err := h.store.GetSimulationRun(r.Context(), id)
+	run, dep, cls, warnings, err := h.loadTelemetryContextByID(r.Context(), r.PathValue("id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		writeSimError(w, err)
 		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "simulation_not_found", "simulation run not found")
-		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+	return run, dep, cls, warnings, true
+}
+
+func (h *Handler) loadTelemetryContextByID(ctx context.Context, id string) (SimulationRunRecord, store.DeploymentRecord, store.ClusterRecord, []string, error) {
+	run, err := h.GetSimulation(ctx, id)
+	if err != nil {
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, err
 	}
 
 	warnings := make([]string, 0)
-	dep, depFound, err := h.store.GetDeployment(r.Context(), run.DeploymentID)
+	dep, depFound, err := h.store.GetDeployment(ctx, run.DeploymentID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if !depFound {
 		dep = store.DeploymentRecord{
@@ -442,16 +642,19 @@ func (h *Handler) loadTelemetryContext(w http.ResponseWriter, r *http.Request) (
 		warnings = append(warnings, "target deployment record not found; telemetry scoped by simulation metadata")
 	}
 
-	cls, clsFound, err := h.store.GetCluster(r.Context(), run.ClusterID)
+	cls, clsFound, err := h.store.GetCluster(ctx, run.ClusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 	if !clsFound {
 		cls = store.ClusterRecord{ID: run.ClusterID}
 		warnings = append(warnings, "target cluster record not found; Kubernetes hardware discovery skipped")
 	}
-	return run, dep, cls, warnings, true
+	return run, dep, cls, warnings, nil
 }
 
 func parseOptionalPositiveIntQuery(r *http.Request, name string, minVal, maxVal int) (int, error) {
@@ -466,13 +669,23 @@ func parseOptionalPositiveIntQuery(r *http.Request, name string, minVal, maxVal 
 	return v, nil
 }
 
+func validateOptionalPositiveInt(name string, v, minVal, maxVal int) error {
+	if v == 0 {
+		return nil
+	}
+	if v < minVal || v > maxVal {
+		return errors.New(name + " must be an integer between " + strconv.Itoa(minVal) + " and " + strconv.Itoa(maxVal))
+	}
+	return nil
+}
+
 func writeSimError(w http.ResponseWriter, err error) {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, redact.Sanitize(apiErr.Message))
 		return
 	}
-	httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", err.Error())
+	httpx.WriteError(w, http.StatusBadRequest, "invalid_simulation", redact.Sanitize(err.Error()))
 }
 
 func newID(prefix string) string {

@@ -3043,3 +3043,197 @@ func TestMCPAgentFullChainOverHTTP(t *testing.T) {
 		t.Fatal("model_cache_delete must not delete backing volume")
 	}
 }
+
+func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
+	ctx := context.Background()
+
+	// Core-only router rejects estimate and simulation tools with scope_required.
+	coreStore := store.NewMemoryStore()
+	coreCfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("mcp-p43-core-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+		MCPProfiles:      []string{"core"},
+	}
+	coreAuth := auth.NewServiceWithStore(coreCfg.AdminUsername, coreCfg.AdminPassword, coreCfg.SessionSecret, coreStore)
+	coreRouter := NewRouterWithOptions(coreCfg, coreAuth, coreStore, k8s.NewStubClient(), nil, RouterOptions{Version: "0.4.3", Commit: "p43core"})
+	coreLogin := doJSON(t, coreRouter, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var coreSess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(coreLogin.Body.Bytes(), &coreSess)
+	coreTokRes := doJSON(t, coreRouter, http.MethodPost, "/api/v1/auth/tokens", coreSess.Token, map[string]any{"name": "core-only-p43"})
+	var coreAPITok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(coreTokRes.Body.Bytes(), &coreAPITok)
+
+	for _, tool := range []string{"estimate_support", "trace_list"} {
+		res, payload := callMCPHTTP(t, coreRouter, coreAPITok.Token, tool, map[string]any{})
+		if !res.IsError || payload["code"] != mcp.ErrCodeScopeRequired {
+			t.Fatalf("expected scope_required for %s on core-only router, got %+v", tool, payload)
+		}
+	}
+
+	// Unconfigured HTTP AISimulate mode returns unavailable with zero heuristic fallback.
+	unavailStore := store.NewMemoryStore()
+	unavailCfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("mcp-p43-unavail-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+		AISimulateMode:   config.AISimulateModeHTTP,
+		AISimulateURL:    "",
+		MCPProfiles:      []string{"core", "estimate"},
+	}
+	unavailAuth := auth.NewServiceWithStore(unavailCfg.AdminUsername, unavailCfg.AdminPassword, unavailCfg.SessionSecret, unavailStore)
+	unavailRouter := NewRouterWithOptions(unavailCfg, unavailAuth, unavailStore, k8s.NewStubClient(), nil, RouterOptions{Version: "0.4.3", Commit: "p43unav"})
+	uLogin := doJSON(t, unavailRouter, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var uSess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(uLogin.Body.Bytes(), &uSess)
+	uTokRes := doJSON(t, unavailRouter, http.MethodPost, "/api/v1/auth/tokens", uSess.Token, map[string]any{"name": "unavail-agent"})
+	var uAPITok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(uTokRes.Body.Bytes(), &uAPITok)
+
+	uRes, uPayload := callMCPHTTP(t, unavailRouter, uAPITok.Token, "estimate_replay", map[string]any{"model": "Qwen/Qwen3-8B"})
+	if !uRes.IsError || uPayload["code"] != "unavailable" {
+		t.Fatalf("expected unavailable when AISimulate HTTP URL unset, got %+v", uPayload)
+	}
+
+	// Full 4-profile router over SQLite-backed store with gv-tok-* auth.
+	dbPath := filepath.Join(t.TempDir(), "mcp-p43.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.Config{
+		AdminUsername:            "admin",
+		AdminPassword:            "secret",
+		SessionSecret:            []byte("mcp-p43-full-secret"),
+		NamespacePrefix:          "gpuvortex-run-",
+		StorageNamespace:         "gpuvortex-storage",
+		DeleteSyncTimeoutSeconds: 1,
+		AISimulateMode:           config.AISimulateModeStub,
+		SimulationMode:           config.SimulationModeStub,
+		MCPProfiles:              []string{"core", "storage", "estimate", "simulation"},
+	}
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	h := NewRouterWithOptions(cfg, authSvc, st, k8s.NewStubClient(), nil, RouterOptions{Version: "0.4.3", Commit: "p43full"})
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var sess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+	tokRes := doJSON(t, h, http.MethodPost, "/api/v1/auth/tokens", sess.Token, map[string]any{"name": "p43-agent", "expiresInDays": 7})
+	var apiTok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(tokRes.Body.Bytes(), &apiTok)
+
+	// tools/list advertises all 26 tools.
+	listReq := httptest.NewRequest(http.MethodPost, "/api/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	listReq.Header.Set("Authorization", "Bearer "+apiTok.Token)
+	listRR := httptest.NewRecorder()
+	h.ServeHTTP(listRR, listReq)
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("tools/list HTTP status %d: %s", listRR.Code, listRR.Body.String())
+	}
+	var listResp struct {
+		Result mcp.ListToolsResult `json:"result"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 26 {
+		t.Fatalf("expected 26 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
+	}
+
+	// Estimate chain: support -> replay -> recommend.
+	supRes, sup := callMCPHTTP(t, h, apiTok.Token, "estimate_support", map[string]any{"model": "Qwen/Qwen3-8B", "gpu_sku": "H100-80GB"})
+	if supRes.IsError || sup["supported"] != true {
+		t.Fatalf("estimate_support HTTP: %+v", sup)
+	}
+	repRes, rep := callMCPHTTP(t, h, apiTok.Token, "estimate_replay", map[string]any{"model": "Qwen/Qwen3-8B", "preset": "dynamo-agg", "engine": "vllm", "replicas": 2})
+	if repRes.IsError || rep["runId"] == nil {
+		t.Fatalf("estimate_replay HTTP: %+v", rep)
+	}
+	recRes, rec := callMCPHTTP(t, h, apiTok.Token, "estimate_recommend", map[string]any{"model": "Qwen/Qwen3-8B", "objective": "find_configuration", "max_candidates": 2})
+	if recRes.IsError || rec["candidates"] == nil {
+		t.Fatalf("estimate_recommend HTTP: %+v", rec)
+	}
+
+	// Seed cluster + fixed & autoscaled deployments.
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]string{"name": "sim-http-h100"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+	depRes, depPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"name": "sim-http-fixed", "cluster_id": cls.ID, "model": "Qwen/Qwen3-8B", "preset": "dynamo-agg", "replicas": 1, "tensor_parallel_size": 2,
+	})
+	if depRes.IsError {
+		t.Fatalf("deployment_create fixed: %+v", depPayload)
+	}
+	fixedDepID := depPayload["id"].(string)
+	autoDep := store.DeploymentRecord{
+		ID:          "dep-http-auto",
+		Name:        "sim-http-auto",
+		ClusterID:   cls.ID,
+		Namespace:   "gpuvortex-run-sim-http-auto",
+		Model:       "Qwen/Qwen3-8B",
+		Preset:      "dynamo-agg",
+		Engine:      "vllm",
+		Replicas:    1,
+		TensorPar:   1,
+		Autoscaling: &store.AutoscalingConfig{Enabled: true, MinReplicas: 1, MaxReplicas: 3, TargetMetric: "gpu_cache_usage_perc", TargetValue: 0.75},
+		Status:      "ready",
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := st.SaveDeployment(ctx, autoDep); err != nil {
+		t.Fatalf("seed autoscaled deployment: %v", err)
+	}
+
+	// Simulation chain: trace_list -> autoscaling gate -> start (x2) -> get (compact + expanded) -> compare -> stop.
+	trRes, tr := callMCPHTTP(t, h, apiTok.Token, "trace_list", map[string]any{})
+	if trRes.IsError || tr["count"].(float64) < 1 {
+		t.Fatalf("trace_list HTTP: %+v", tr)
+	}
+	gateRes, gate := callMCPHTTP(t, h, apiTok.Token, "simulation_start", map[string]any{"deployment_id": autoDep.ID, "trace_id": "chat-short-1k"})
+	if !gateRes.IsError || gate["code"] != "autoscaling_disabled_for_evaluation" {
+		t.Fatalf("expected autoscaling_disabled_for_evaluation over HTTP, got %+v", gate)
+	}
+	s1Res, s1 := callMCPHTTP(t, h, apiTok.Token, "simulation_start", map[string]any{"deployment_id": fixedDepID, "trace_id": "chat-short-1k", "concurrency": 4})
+	if s1Res.IsError {
+		t.Fatalf("simulation_start 1 HTTP: %+v", s1)
+	}
+	s1ID := s1["id"].(string)
+	s2Res, s2 := callMCPHTTP(t, h, apiTok.Token, "simulation_start", map[string]any{"deployment_id": fixedDepID, "trace_id": "chat-short-1k", "concurrency": 16})
+	if s2Res.IsError {
+		t.Fatalf("simulation_start 2 HTTP: %+v", s2)
+	}
+	s2ID := s2["id"].(string)
+
+	for _, id := range []string{s1ID, s2ID} {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			gRes, g := callMCPHTTP(t, h, apiTok.Token, "simulation_get", map[string]any{"simulation_id": id})
+			if !gRes.IsError && g["status"] == "succeeded" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	compactRes, compact := callMCPHTTP(t, h, apiTok.Token, "simulation_get", map[string]any{"simulation_id": s1ID})
+	if compactRes.IsError || compact["status"] != "succeeded" || compact["telemetry_post"] != nil {
+		t.Fatalf("compact simulation_get HTTP: %+v", compact)
+	}
+	expRes, exp := callMCPHTTP(t, h, apiTok.Token, "simulation_get", map[string]any{"simulation_id": s1ID, "include": []string{"telemetry_post", "forensics"}})
+	if expRes.IsError || exp["telemetry_post"] == nil || exp["forensics"] == nil {
+		t.Fatalf("expanded simulation_get HTTP: %+v", exp)
+	}
+	cmpRes, cmp := callMCPHTTP(t, h, apiTok.Token, "evaluation_compare", map[string]any{"simulation_ids": []string{s1ID, s2ID}, "baseline_id": s1ID})
+	if cmpRes.IsError || cmp["scope"] != "graph" {
+		t.Fatalf("evaluation_compare HTTP: %+v", cmp)
+	}
+	stopRes, stopPayload := callMCPHTTP(t, h, apiTok.Token, "simulation_stop", map[string]any{"simulation_id": s1ID})
+	if stopRes.IsError || stopPayload["status"] != "succeeded" {
+		t.Fatalf("idempotent simulation_stop HTTP: %+v", stopPayload)
+	}
+}

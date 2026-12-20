@@ -11,15 +11,19 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/deployment"
+	"github.com/gpuvortex/gpuvortex/internal/estimate"
+	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/mcp"
 	"github.com/gpuvortex/gpuvortex/internal/server"
+	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
@@ -138,6 +142,38 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out, errOut i
 	}()
 
 	k8sClient := newClusterClient(cfg)
+	estimateProvider := estimate.NewProviderFromConfig(cfg)
+	estimateSvc := estimate.NewService(estimateProvider, st, estimate.ServiceOptions{
+		Mode:           cfg.AISimulateMode,
+		MaxConcurrency: cfg.AISimulateMaxConcurrency,
+		Timeout:        time.Duration(cfg.AISimulateTimeoutSeconds) * time.Second,
+	})
+
+	simTimeoutSec := cfg.SimulationStartupTimeoutSeconds
+	if simTimeoutSec < config.MinSimulationStartupTimeoutSeconds {
+		simTimeoutSec = config.DefaultSimulationStartupTimeoutSeconds
+	}
+	var simRunner simulation.Runner
+	switch strings.ToLower(strings.TrimSpace(cfg.SimulationMode)) {
+	case config.SimulationModeInCluster:
+		simRunner = simulation.NewInClusterRunner(st, k8sClient, simulation.InClusterOptions{
+			AIPerfImage:           cfg.AIPerfImage,
+			DefaultStartupTimeout: time.Duration(simTimeoutSec) * time.Second,
+			DataDir:               cfg.SimulationDataDir,
+		})
+	default:
+		simRunner = simulation.NewStubRunner(st)
+	}
+	simHandler := simulation.NewHandler(st, k8sClient, simRunner, simulation.HandlerOptions{
+		DefaultStartupTimeoutSeconds: simTimeoutSec,
+		DataDir:                      cfg.SimulationDataDir,
+		PrometheusURL:                cfg.PrometheusURL,
+		SimulationMode:               cfg.SimulationMode,
+	})
+	evalHandler := evaluation.NewHandler(st, evaluation.HandlerOptions{
+		PrometheusURL: cfg.PrometheusURL,
+	})
+
 	mcpSrv := mcp.NewServer(mcp.Options{
 		Store:               st,
 		K8s:                 k8sClient,
@@ -152,6 +188,9 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out, errOut i
 			InstanceID:        cfg.InstanceID,
 			DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
 		},
+		Estimate:   estimateSvc,
+		Simulation: simHandler,
+		Evaluation: evalHandler,
 		BuildInfo: mcp.BuildInfo{
 			Version: version,
 			Commit:  commit,

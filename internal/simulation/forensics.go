@@ -96,12 +96,41 @@ type ForensicsInput struct {
 
 // Forensics handles GET /api/v1/simulations/{id}/forensics.
 func (h *Handler) Forensics(w http.ResponseWriter, r *http.Request) {
-	run, dep, cls, initWarnings, ok := h.loadTelemetryContext(w, r)
-	if !ok {
+	report, err := h.GetForensics(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeSimError(w, err)
 		return
 	}
-	_, report := h.collectTelemetryAndForensics(r.Context(), run, dep, cls, initWarnings)
 	httpx.WriteJSON(w, http.StatusOK, report)
+}
+
+// GetForensics computes the deterministic whole-graph forensics report for a simulation run.
+func (h *Handler) GetForensics(ctx context.Context, id string) (ForensicsReport, error) {
+	run, dep, cls, initWarnings, err := h.loadTelemetryContextByID(ctx, id)
+	if err != nil {
+		return ForensicsReport{}, err
+	}
+	_, report := h.collectTelemetryAndForensics(ctx, run, dep, cls, initWarnings, 0)
+	return report, nil
+}
+
+// GetPostTelemetryAndForensics collects post-run telemetry and forensics in a single telemetry pass.
+func (h *Handler) GetPostTelemetryAndForensics(ctx context.Context, id string, stepSec int) (SimulationTelemetryResponse, ForensicsReport, error) {
+	if err := validateOptionalPositiveInt("stepSeconds", stepSec, 5, 300); err != nil {
+		return SimulationTelemetryResponse{}, ForensicsReport{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_telemetry_query",
+			Message: err.Error(),
+			Field:   "step_seconds",
+			Hint:    "Omit step_seconds for automatic sizing or pass an integer between 5 and 300.",
+		}
+	}
+	run, dep, cls, initWarnings, err := h.loadTelemetryContextByID(ctx, id)
+	if err != nil {
+		return SimulationTelemetryResponse{}, ForensicsReport{}, err
+	}
+	telResp, report := h.collectTelemetryAndForensics(ctx, run, dep, cls, initWarnings, stepSec)
+	return telResp, report, nil
 }
 
 func (h *Handler) collectTelemetryAndForensics(
@@ -110,8 +139,10 @@ func (h *Handler) collectTelemetryAndForensics(
 	dep store.DeploymentRecord,
 	cls store.ClusterRecord,
 	initWarnings []string,
+	stepSec int,
 ) (SimulationTelemetryResponse, ForensicsReport) {
 	telResp, extras := collectPostRunTelemetryWithExtras(ctx, run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
+		Step:                      time.Duration(stepSec) * time.Second,
 		SimulationMode:            h.simulationMode,
 		ClockSkewThresholdSeconds: h.clockSkewThreshold,
 		NowFunc:                   h.nowFn,

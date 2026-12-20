@@ -180,7 +180,7 @@ func (h *Handler) ReportHTML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	telResp, forensics := h.collectTelemetryAndForensics(r.Context(), run, dep, cls, initWarnings)
+	telResp, forensics := h.collectTelemetryAndForensics(r.Context(), run, dep, cls, initWarnings, 0)
 
 	var sloEval *evaluation.RunSLOEvaluation
 	if sloTargets.HasValidTargets() {

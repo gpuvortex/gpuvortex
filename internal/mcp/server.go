@@ -14,7 +14,10 @@ import (
 
 	"github.com/gpuvortex/gpuvortex/internal/cluster"
 	"github.com/gpuvortex/gpuvortex/internal/deployment"
+	"github.com/gpuvortex/gpuvortex/internal/estimate"
+	"github.com/gpuvortex/gpuvortex/internal/evaluation"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/storage"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
@@ -36,6 +39,9 @@ type Options struct {
 	Clusters            *cluster.Handler
 	Deployments         *deployment.Handler
 	Storage             *storage.Handler
+	Estimate            *estimate.Service
+	Simulation          *simulation.Handler
+	Evaluation          *evaluation.Handler
 	BuildInfo           BuildInfo
 	Logger              *slog.Logger
 }
@@ -48,12 +54,15 @@ type Server struct {
 	clusters            *cluster.Handler
 	deployments         *deployment.Handler
 	storage             *storage.Handler
+	estimate            *estimate.Service
+	simulation          *simulation.Handler
+	evaluation          *evaluation.Handler
 	storagePathPrefixes []string
 	buildInfo           BuildInfo
 	logger              *slog.Logger
 }
 
-// NewServer constructs an MCP Server and registers the built-in core and storage tools.
+// NewServer constructs an MCP Server and registers tools across all four profiles.
 func NewServer(opts Options) *Server {
 	info := opts.BuildInfo
 	if strings.TrimSpace(info.Version) == "" {
@@ -82,6 +91,10 @@ func NewServer(opts Options) *Server {
 		}
 		stg = storage.NewHandler(opts.Store, opts.K8s, stgNS)
 	}
+	evalH := opts.Evaluation
+	if evalH == nil && opts.Store != nil {
+		evalH = evaluation.NewHandler(opts.Store, evaluation.HandlerOptions{})
+	}
 	reg := NewRegistry(opts.Profiles)
 	s := &Server{
 		registry:            reg,
@@ -90,6 +103,9 @@ func NewServer(opts Options) *Server {
 		clusters:            clusters,
 		deployments:         deployments,
 		storage:             stg,
+		estimate:            opts.Estimate,
+		simulation:          opts.Simulation,
+		evaluation:          evalH,
 		storagePathPrefixes: normalizeStoragePrefixes(opts.StoragePathPrefixes),
 		buildInfo:           info,
 		logger:              opts.Logger,
@@ -124,6 +140,8 @@ func NewServer(opts Options) *Server {
 	s.registerClusterTools()
 	s.registerDeploymentTools()
 	s.registerStorageTools()
+	s.registerEstimateTools()
+	s.registerSimulationTools()
 	return s
 }
 

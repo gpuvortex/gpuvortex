@@ -13,8 +13,44 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
+
+// ErrRunnerUnavailable signals that the configured simulation runner cannot execute or stop runs.
+var ErrRunnerUnavailable = errors.New("simulation runner unavailable")
+
+// UnavailableRunner reports that simulation execution is unavailable without fabricating run results.
+type UnavailableRunner struct {
+	detail string
+}
+
+// NewUnavailableRunner constructs a Runner that returns ErrRunnerUnavailable with a sanitized detail.
+func NewUnavailableRunner(detail string) *UnavailableRunner {
+	clean := redact.Sanitize(strings.TrimSpace(detail))
+	if clean == "" {
+		clean = "simulation runner is unavailable"
+	}
+	return &UnavailableRunner{detail: clean}
+}
+
+func (r *UnavailableRunner) Start(ctx context.Context, _ RunRequest) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrRunnerUnavailable, r.detail)
+}
+
+func (r *UnavailableRunner) Stop(ctx context.Context, _ string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrRunnerUnavailable, r.detail)
+}
 
 // RunRequest carries everything a Runner needs to execute a single simulation run.
 type RunRequest struct {
@@ -39,6 +75,8 @@ func ValidateEvaluationAutoscalingGate(dep store.DeploymentRecord) error {
 			Status:  http.StatusUnprocessableEntity,
 			Code:    "autoscaling_disabled_for_evaluation",
 			Message: "simulations require fixed replica counts; disable autoscaling on the target deployment before running an evaluation",
+			Field:   "autoscaling",
+			Hint:    "Disable autoscaling on the target deployment or deploy a fixed-replica evaluation deployment before running a simulation.",
 		}
 	}
 	return nil

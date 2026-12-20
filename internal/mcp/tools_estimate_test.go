@@ -1,0 +1,399 @@
+// Copyright 2026 GPUVortex Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gpuvortex/gpuvortex/internal/estimate"
+	"github.com/gpuvortex/gpuvortex/internal/store"
+)
+
+type blockingEstimateProvider struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *blockingEstimateProvider) Health(_ context.Context) estimate.EstimateStatusResponse {
+	return estimate.EstimateStatusResponse{
+		Mode:           "stub",
+		Provider:       "blocking-stub",
+		Available:      true,
+		RuntimeProfile: estimate.RuntimeProfileEngineReplayV1,
+	}
+}
+
+func (p *blockingEstimateProvider) Support(ctx context.Context, _ estimate.SupportRequest) (estimate.SupportResponse, error) {
+	p.once.Do(func() { close(p.started) })
+	select {
+	case <-p.release:
+		return estimate.SupportResponse{
+			Supported:           true,
+			SupportedEngines:    []string{"vllm"},
+			SupportedTopologies: []string{"dynamo-agg"},
+			GPUSku:              "H100-80GB",
+			RuntimeProfile:      estimate.RuntimeProfileEngineReplayV1,
+		}, nil
+	case <-ctx.Done():
+		return estimate.SupportResponse{}, ctx.Err()
+	}
+}
+
+func (p *blockingEstimateProvider) Replay(ctx context.Context, _ estimate.ReplayRequest) (estimate.ReplayResponse, error) {
+	return estimate.ReplayResponse{}, ctx.Err()
+}
+
+func (p *blockingEstimateProvider) Recommend(ctx context.Context, _ estimate.RecommendRequest) (estimate.RecommendResponse, error) {
+	return estimate.RecommendResponse{}, ctx.Err()
+}
+
+type leakyEstimateProvider struct{}
+
+func (p *leakyEstimateProvider) Health(_ context.Context) estimate.EstimateStatusResponse {
+	return estimate.EstimateStatusResponse{
+		Mode:           "stub",
+		Provider:       "leaky-stub",
+		Available:      true,
+		RuntimeProfile: estimate.RuntimeProfileEngineReplayV1,
+	}
+}
+
+func (p *leakyEstimateProvider) Support(_ context.Context, _ estimate.SupportRequest) (estimate.SupportResponse, error) {
+	return estimate.SupportResponse{
+		Supported:           true,
+		Reason:              "token=hf_SecretLeakValue1234567890",
+		SupportedEngines:    []string{"vllm"},
+		SupportedTopologies: []string{"dynamo-agg"},
+		GPUSku:              "H100-80GB",
+	}, nil
+}
+
+func (p *leakyEstimateProvider) Replay(_ context.Context, _ estimate.ReplayRequest) (estimate.ReplayResponse, error) {
+	return estimate.ReplayResponse{}, nil
+}
+
+func (p *leakyEstimateProvider) Recommend(_ context.Context, _ estimate.RecommendRequest) (estimate.RecommendResponse, error) {
+	return estimate.RecommendResponse{}, nil
+}
+
+func TestFourProfileFilteringAndScopeRequired(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	estSvc := estimate.NewService(estimate.NewStubProvider(), st, estimate.ServiceOptions{Mode: "stub"})
+
+	coreSrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"core"},
+		Estimate: estSvc,
+	})
+	coreList := coreSrv.HandleRequest(ctx, Request{
+		JSONRPC: JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  "tools/list",
+	}).Result.(ListToolsResult)
+	if len(coreList.Tools) != 13 {
+		t.Fatalf("expected 13 core tools, got %d", len(coreList.Tools))
+	}
+	for _, spec := range coreList.Tools {
+		switch spec.Name {
+		case "estimate_support", "estimate_replay", "estimate_recommend",
+			"trace_list", "simulation_start", "simulation_get", "simulation_stop", "evaluation_compare",
+			"storage_volume_list":
+			t.Fatalf("out-of-profile tool %q must not appear in core tools/list", spec.Name)
+		}
+	}
+
+	for name, wantProfile := range map[string]string{
+		"storage_volume_list": "storage",
+		"estimate_support":    "estimate",
+		"estimate_replay":     "estimate",
+		"estimate_recommend":  "estimate",
+		"trace_list":          "simulation",
+		"simulation_start":    "simulation",
+		"simulation_get":      "simulation",
+		"simulation_stop":     "simulation",
+		"evaluation_compare":  "simulation",
+	} {
+		res, payload := callTool(t, coreSrv, name, map[string]any{})
+		if !res.IsError || payload["code"] != ErrCodeScopeRequired {
+			t.Fatalf("expected scope_required for %s, got %+v", name, payload)
+		}
+		if payload["field"] != "profile" || !strings.Contains(payload["hint"].(string), wantProfile) {
+			t.Fatalf("expected scope_required hint mentioning %q for %s, got %+v", wantProfile, name, payload)
+		}
+	}
+
+	allSrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"core", "storage", "estimate", "simulation"},
+		Estimate: estSvc,
+	})
+	allList := allSrv.HandleRequest(ctx, Request{
+		JSONRPC: JSONRPCVersion,
+		ID:      json.RawMessage(`2`),
+		Method:  "tools/list",
+	}).Result.(ListToolsResult)
+	if len(allList.Tools) != 26 {
+		t.Fatalf("expected 26 tools across all 4 profiles, got %d", len(allList.Tools))
+	}
+	byName := make(map[string]ToolSpec, len(allList.Tools))
+	for _, spec := range allList.Tools {
+		if spec.Annotations == nil {
+			t.Fatalf("tool %s missing annotations", spec.Name)
+		}
+		byName[spec.Name] = spec
+	}
+	if !byName["estimate_support"].Annotations.ReadOnlyHint || !byName["estimate_support"].Annotations.IdempotentHint || byName["estimate_support"].Annotations.DestructiveHint || byName["estimate_support"].Annotations.OpenWorldHint {
+		t.Fatalf("unexpected estimate_support annotations: %+v", byName["estimate_support"].Annotations)
+	}
+	if byName["estimate_replay"].Annotations.ReadOnlyHint || byName["estimate_replay"].Annotations.DestructiveHint || byName["estimate_replay"].Annotations.OpenWorldHint {
+		t.Fatalf("unexpected estimate_replay annotations: %+v", byName["estimate_replay"].Annotations)
+	}
+	if byName["estimate_recommend"].Annotations.ReadOnlyHint || byName["estimate_recommend"].Annotations.DestructiveHint || byName["estimate_recommend"].Annotations.OpenWorldHint {
+		t.Fatalf("unexpected estimate_recommend annotations: %+v", byName["estimate_recommend"].Annotations)
+	}
+}
+
+func TestEstimateRoundTripSQLitePersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "est-mcp.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	estSvc := estimate.NewService(estimate.NewStubProvider(), st, estimate.ServiceOptions{Mode: "stub"})
+	srv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estSvc,
+	})
+
+	// 1. estimate_support (snake_case).
+	supRes, sup := callTool(t, srv, "estimate_support", map[string]any{
+		"model":   "Qwen/Qwen3-8B",
+		"gpu_sku": "H100-80GB",
+		"engine":  "vllm",
+		"preset":  "dynamo-disagg",
+	})
+	if supRes.IsError || sup["supported"] != true {
+		t.Fatalf("estimate_support failed: %+v", sup)
+	}
+	if disc, _ := sup["disclaimer"].(string); !strings.Contains(strings.ToLower(disc), "simulated") {
+		t.Fatalf("expected simulated disclaimer on estimate_support, got %+v", sup)
+	}
+	supRunID, _ := sup["runId"].(string)
+	if supRunID == "" {
+		t.Fatalf("expected runId from estimate_support, got %+v", sup)
+	}
+
+	// 2. estimate_replay (camelCase + roles).
+	repRes, rep := callTool(t, srv, "estimate_replay", map[string]any{
+		"model":        "Qwen/Qwen3-8B",
+		"gpuSku":       "H100-80GB",
+		"preset":       "dynamo-disagg",
+		"engine":       "vllm",
+		"quantization": "fp8",
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 1, "tensorParallelSize": 2},
+			"decode":  map[string]any{"replicas": 2, "tensorParallelSize": 2},
+		},
+		"workload": map[string]any{
+			"inputTokens":       1024,
+			"outputTokens":      256,
+			"targetConcurrency": 16,
+		},
+	})
+	if repRes.IsError || rep["totalGpus"] != float64(6) {
+		t.Fatalf("estimate_replay failed: %+v", rep)
+	}
+	if disc, _ := rep["disclaimer"].(string); !strings.Contains(strings.ToLower(disc), "simulated") {
+		t.Fatalf("expected simulated disclaimer on estimate_replay, got %+v", rep)
+	}
+
+	// 3. estimate_recommend (snake_case + SLA + search_space + offload on vllm).
+	recRes, rec := callTool(t, srv, "estimate_recommend", map[string]any{
+		"model":     "Qwen/Qwen3-8B",
+		"gpu_sku":   "H100-80GB",
+		"objective": "find_configuration",
+		"strategy":  "pareto",
+		"engine":    "vllm",
+		"workload": map[string]any{
+			"input_tokens":        2048,
+			"output_tokens":       256,
+			"target_request_rate": 4.0,
+		},
+		"offload": map[string]any{
+			"enabled":                true,
+			"cpu_kv_cache_gib":       64,
+			"prefix_caching_enabled": true,
+		},
+		"sla": map[string]any{
+			"ttft_target_ms": 500,
+			"tpot_target_ms": 40,
+		},
+		"search_space": map[string]any{
+			"presets":        []string{"dynamo-agg", "dynamo-disagg"},
+			"engines":        []string{"vllm"},
+			"max_total_gpus": 8,
+		},
+		"max_candidates": 3,
+	})
+	if recRes.IsError {
+		t.Fatalf("estimate_recommend failed: %+v", rec)
+	}
+	candidates, ok := rec["candidates"].([]any)
+	if !ok || len(candidates) == 0 {
+		t.Fatalf("expected non-empty candidates, got %+v", rec)
+	}
+	if disc, _ := rec["disclaimer"].(string); !strings.Contains(strings.ToLower(disc), "simulated") {
+		t.Fatalf("expected simulated disclaimer on estimate_recommend, got %+v", rec)
+	}
+
+	runs, err := st.ListEstimateRuns(ctx)
+	if err != nil {
+		t.Fatalf("ListEstimateRuns: %v", err)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 persisted estimate runs in SQLite, got %d", len(runs))
+	}
+}
+
+func TestEstimateValidationUnavailableBusyAndRedaction(t *testing.T) {
+	st := store.NewMemoryStore()
+	srv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estimate.NewService(estimate.NewStubProvider(), st, estimate.ServiceOptions{Mode: "stub"}),
+	})
+
+	// Mutually exclusive target_concurrency vs target_request_rate.
+	exRes, exPayload := callTool(t, srv, "estimate_replay", map[string]any{
+		"model": "Qwen/Qwen3-8B",
+		"workload": map[string]any{
+			"target_concurrency":  8,
+			"target_request_rate": 2.5,
+		},
+	})
+	if !exRes.IsError || exPayload["code"] != "invalid_workload" || exPayload["field"] != "workload.target_concurrency" {
+		t.Fatalf("expected invalid_workload for mutually exclusive targets, got %+v", exPayload)
+	}
+
+	// Offload enabled on non-vllm engine rejected.
+	offEngRes, offEng := callTool(t, srv, "estimate_replay", map[string]any{
+		"model":  "Qwen/Qwen3-8B",
+		"engine": "sglang",
+		"offload": map[string]any{
+			"enabled":                true,
+			"cpu_kv_cache_gib":       32,
+			"prefix_caching_enabled": true,
+		},
+	})
+	if !offEngRes.IsError || offEng["code"] != "invalid_offload_config" || offEng["field"] != "offload" {
+		t.Fatalf("expected invalid_offload_config for sglang offload, got %+v", offEng)
+	}
+
+	// Offload enabled without prefix caching rejected.
+	offPCRes, offPC := callTool(t, srv, "estimate_replay", map[string]any{
+		"model":  "Qwen/Qwen3-8B",
+		"engine": "vllm",
+		"offload": map[string]any{
+			"enabled":                true,
+			"cpu_kv_cache_gib":       32,
+			"prefix_caching_enabled": false,
+		},
+	})
+	if !offPCRes.IsError || offPC["code"] != "invalid_offload_config" {
+		t.Fatalf("expected invalid_offload_config without prefix caching, got %+v", offPC)
+	}
+
+	// Missing model rejected.
+	modRes, modPayload := callTool(t, srv, "estimate_support", map[string]any{
+		"model": "",
+	})
+	if !modRes.IsError || modPayload["code"] != "invalid_request" || modPayload["field"] != "model" {
+		t.Fatalf("expected invalid_request(model), got %+v", modPayload)
+	}
+
+	// Secret in argument blocked.
+	secRes, secPayload := callTool(t, srv, "estimate_support", map[string]any{
+		"model":   "hf_AbCdEf1234567890xyz",
+		"gpu_sku": "H100-80GB",
+	})
+	if !secRes.IsError || secPayload["code"] != ErrCodeSecretInArgument {
+		t.Fatalf("expected secret_in_argument, got %+v", secPayload)
+	}
+
+	// UnavailableProvider returns structured unavailable with zero heuristic fallback.
+	unavailSrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estimate.NewService(estimate.NewUnavailableProvider("http", "", "sidecar down"), st, estimate.ServiceOptions{Mode: "http"}),
+	})
+	for _, tool := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"estimate_support", map[string]any{"model": "Qwen/Qwen3-8B"}},
+		{"estimate_replay", map[string]any{"model": "Qwen/Qwen3-8B"}},
+		{"estimate_recommend", map[string]any{"model": "Qwen/Qwen3-8B"}},
+	} {
+		res, payload := callTool(t, unavailSrv, tool.name, tool.args)
+		if !res.IsError || payload["code"] != "unavailable" || payload["field"] != "provider" {
+			t.Fatalf("%s with UnavailableProvider expected unavailable, got %+v", tool.name, payload)
+		}
+		if _, hasTTFT := payload["ttftMs"]; hasTTFT {
+			t.Fatalf("%s leaked heuristic ttftMs when provider unavailable", tool.name)
+		}
+	}
+
+	// Concurrency saturation returns estimate_busy.
+	blocker := &blockingEstimateProvider{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	busySrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estimate.NewService(blocker, st, estimate.ServiceOptions{
+			Mode:           "stub",
+			MaxConcurrency: 1,
+			Timeout:        5 * time.Second,
+		}),
+	})
+	done := make(chan CallToolResult, 1)
+	go func() {
+		r, _ := callTool(t, busySrv, "estimate_support", map[string]any{"model": "Qwen/Qwen3-8B"})
+		done <- r
+	}()
+	<-blocker.started
+	busyRes, busyPayload := callTool(t, busySrv, "estimate_support", map[string]any{"model": "Qwen/Qwen3-8B"})
+	close(blocker.release)
+	firstRes := <-done
+	if firstRes.IsError {
+		t.Fatalf("expected first estimate_support to succeed, got %+v", firstRes)
+	}
+	if !busyRes.IsError || busyPayload["code"] != "estimate_busy" || busyPayload["field"] != "concurrency" {
+		t.Fatalf("expected estimate_busy under saturation, got %+v", busyPayload)
+	}
+
+	// Output redaction strips leaked secret from provider response.
+	leakySrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estimate.NewService(&leakyEstimateProvider{}, st, estimate.ServiceOptions{Mode: "stub"}),
+	})
+	leakRes, _ := callTool(t, leakySrv, "estimate_support", map[string]any{"model": "Qwen/Qwen3-8B"})
+	if leakRes.IsError || strings.Contains(leakRes.Content[0].Text, "hf_SecretLeakValue1234567890") {
+		t.Fatalf("expected leaked secret to be redacted, got %q", leakRes.Content[0].Text)
+	}
+}

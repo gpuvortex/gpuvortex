@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -224,4 +225,224 @@ func TestRunMCPStdioFullAgentChain(t *testing.T) {
 	if len(coreOnly) != 1 || coreOnly[0]["_isError"] != true || coreOnly[0]["code"] != "scope_required" {
 		t.Fatalf("expected scope_required over stdio core-only, got: %+v", coreOnly)
 	}
+}
+
+func TestRunMCPStdioEstimateAndSimulationChain(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "mcp-stdio-p43.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	if err := st.SaveCluster(ctx, store.ClusterRecord{
+		ID:             "cls-stdio-p43",
+		Name:           "stdio-p43-h100",
+		Ready:          true,
+		K8sVersion:     "v1.31.0-stub",
+		InventoryLevel: k8s.InventoryVerified,
+		GPUs:           []k8s.GPUGroup{{Vendor: "nvidia", ResourceName: "nvidia.com/gpu", NodeCount: 2, TotalGPUs: 8, AllocatableGPUs: 8}},
+		CreatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed cluster: %v", err)
+	}
+	if err := st.SaveDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-stdio-fixed",
+		Name:      "stdio-fixed",
+		ClusterID: "cls-stdio-p43",
+		Namespace: "gpuvortex-run-stdio-fixed",
+		Model:     "Qwen/Qwen3-8B",
+		Preset:    "dynamo-agg",
+		Engine:    "vllm",
+		Replicas:  1,
+		TensorPar: 2,
+		Status:    "ready",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed deployment: %v", err)
+	}
+	_ = st.Close()
+
+	runRPC := func(args []string, reqs []string) []string {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		if err := runMCPStdio(ctx, args, strings.NewReader(strings.Join(reqs, "\n")+"\n"), &outBuf, &errBuf); err != nil {
+			t.Fatalf("runMCPStdio: %v (stderr=%s)", err, errBuf.String())
+		}
+		var lines []string
+		scanner := bufio.NewScanner(&outBuf)
+		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !json.Valid([]byte(line)) {
+				t.Fatalf("stdout emitted non-JSON line: %q", line)
+			}
+			lines = append(lines, line)
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("scan stdout: %v", err)
+		}
+		return lines
+	}
+
+	extractPayload := func(t *testing.T, line string) map[string]any {
+		t.Helper()
+		var rpc struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &rpc); err != nil {
+			t.Fatalf("unmarshal rpc line: %v", err)
+		}
+		var payload map[string]any
+		if len(rpc.Result.Content) > 0 {
+			if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &payload); err != nil {
+				t.Fatalf("unmarshal tool payload: %v", err)
+			}
+		} else {
+			payload = map[string]any{}
+		}
+		payload["_isError"] = rpc.Result.IsError
+		return payload
+	}
+
+	allArgs := []string{
+		"--store-mode=sqlite",
+		"--sqlite-path=" + dbPath,
+		"--k8s-mode=stub",
+		"--aisimulate-mode=stub",
+		"--simulation-mode=stub",
+		"--mcp-profiles=core,storage,estimate,simulation",
+	}
+
+	// Verify initialize + tools/list emits exactly 2 clean JSON-RPC lines with 26 tools.
+	listLines := runRPC(allArgs, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	})
+	if len(listLines) != 2 {
+		t.Fatalf("expected 2 JSON-RPC lines, got %d", len(listLines))
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(listLines[1]), &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 26 {
+		t.Fatalf("expected 26 tools across 4 profiles over stdio, got %d", len(listResp.Result.Tools))
+	}
+
+	// Run full estimate + simulation + expanded get + compare + stop chain inside a single interactive stdio pipe
+	// so the in-process StubRunner finishes cleanly before runMCPStdio closes the SQLite handle.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf bytes.Buffer
+	doneCh := make(chan error, 1)
+	go func() {
+		err := runMCPStdio(ctx, allArgs, inR, outW, &errBuf)
+		_ = outW.Close()
+		doneCh <- err
+	}()
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	callPipe := func(id int, tool string, args string) map[string]any {
+		t.Helper()
+		req := `{"jsonrpc":"2.0","id":` + jsonNumber(id) + `,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `}}`
+		if _, err := io.WriteString(inW, req+"\n"); err != nil {
+			t.Fatalf("write %s: %v", tool, err)
+		}
+		if !scanner.Scan() {
+			t.Fatalf("missing response for %s (err=%v stderr=%s)", tool, scanner.Err(), errBuf.String())
+		}
+		line := scanner.Text()
+		if !json.Valid([]byte(line)) {
+			t.Fatalf("stdout emitted non-JSON line for %s: %q", tool, line)
+		}
+		return extractPayload(t, line)
+	}
+
+	sup := callPipe(10, "estimate_support", `{"model":"Qwen/Qwen3-8B","gpu_sku":"H100-80GB"}`)
+	rep := callPipe(11, "estimate_replay", `{"model":"Qwen/Qwen3-8B","preset":"dynamo-agg","engine":"vllm"}`)
+	rec := callPipe(12, "estimate_recommend", `{"model":"Qwen/Qwen3-8B","max_candidates":2}`)
+	tr := callPipe(13, "trace_list", `{}`)
+	sim := callPipe(14, "simulation_start", `{"deployment_id":"dep-stdio-fixed","trace_id":"chat-short-1k"}`)
+	if sup["_isError"] != false || sup["supported"] != true {
+		t.Fatalf("estimate_support stdio: %+v", sup)
+	}
+	if rep["_isError"] != false || rep["runId"] == nil {
+		t.Fatalf("estimate_replay stdio: %+v", rep)
+	}
+	if rec["_isError"] != false || rec["candidates"] == nil {
+		t.Fatalf("estimate_recommend stdio: %+v", rec)
+	}
+	if tr["_isError"] != false || tr["count"].(float64) < 1 {
+		t.Fatalf("trace_list stdio: %+v", tr)
+	}
+	if sim["_isError"] != false || sim["id"] == nil {
+		t.Fatalf("simulation_start stdio: %+v", sim)
+	}
+	simID := sim["id"].(string)
+
+	// Poll until StubRunner marks the run succeeded before closing the pipe.
+	var terminal map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	pollID := 20
+	for time.Now().Before(deadline) {
+		g := callPipe(pollID, "simulation_get", `{"simulation_id":"`+simID+`"}`)
+		pollID++
+		if g["_isError"] == false && g["status"] == "succeeded" {
+			terminal = g
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if terminal == nil {
+		t.Fatalf("simulation %s did not reach succeeded over stdio", simID)
+	}
+	if _, hasPost := terminal["telemetry_post"]; hasPost {
+		t.Fatal("compact simulation_get over stdio must omit telemetry_post")
+	}
+
+	sg := callPipe(100, "simulation_get", `{"simulation_id":"`+simID+`","include":["telemetry_post","forensics"]}`)
+	if sg["_isError"] != false || sg["telemetry_post"] == nil || sg["forensics"] == nil {
+		t.Fatalf("simulation_get expanded stdio: %+v", sg)
+	}
+	ec := callPipe(101, "evaluation_compare", `{"simulation_ids":["`+simID+`"]}`)
+	if ec["_isError"] != false || ec["scope"] != "graph" {
+		t.Fatalf("evaluation_compare stdio: %+v", ec)
+	}
+	ss := callPipe(102, "simulation_stop", `{"simulation_id":"`+simID+`"}`)
+	if ss["_isError"] != false || ss["status"] != "succeeded" {
+		t.Fatalf("idempotent simulation_stop stdio: %+v", ss)
+	}
+
+	_ = inW.Close()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("runMCPStdio pipe: %v (stderr=%s)", err, errBuf.String())
+	}
+
+	// Verify core-only stdio rejects estimate and simulation tools with scope_required.
+	denied := runRPC([]string{"--store-mode=sqlite", "--sqlite-path=" + dbPath, "--k8s-mode=stub", "--mcp-profiles=core"}, []string{
+		`{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"estimate_support","arguments":{"model":"Qwen/Qwen3-8B"}}}`,
+		`{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"trace_list","arguments":{}}}`,
+	})
+	for i, line := range denied {
+		p := extractPayload(t, line)
+		if p["_isError"] != true || p["code"] != "scope_required" {
+			t.Fatalf("denied[%d] expected scope_required, got %+v", i, p)
+		}
+	}
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }
