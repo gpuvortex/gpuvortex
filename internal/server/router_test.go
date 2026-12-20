@@ -22,6 +22,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/auth"
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/redact"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1797,5 +1798,243 @@ sys.stdout.write(json.dumps(out) + "\n")
 				t.Fatalf("expected 1 persisted succeeded run, got runs=%+v err=%v", runs, err)
 			}
 		})
+	}
+}
+
+func TestSimulationRoutesAuthAutoscalingGateAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sim-router.db")
+	simDir := filepath.Join(t.TempDir(), "sims")
+
+	cfg := config.Config{
+		AdminUsername:                   "admin",
+		AdminPassword:                   "secret",
+		SessionSecret:                   []byte("sim-router-secret"),
+		NamespacePrefix:                 "gpuvortex-run-",
+		StorageNamespace:                "gpuvortex-storage",
+		SimulationMode:                  config.SimulationModeStub,
+		SimulationStartupTimeoutSeconds: 60,
+		SimulationDataDir:               simDir,
+	}
+	authSvc := auth.NewService(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret)
+
+	st1, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore boot1: %v", err)
+	}
+	h1 := NewRouter(cfg, authSvc, st1, k8s.NewStubClient(), nil)
+
+	// 1. All 6 endpoints enforce RequireAdmin (401 without token).
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/traces"},
+		{http.MethodPost, "/api/v1/simulations"},
+		{http.MethodGet, "/api/v1/simulations"},
+		{http.MethodGet, "/api/v1/simulations/sim-x"},
+		{http.MethodPost, "/api/v1/simulations/sim-x/stop"},
+		{http.MethodDelete, "/api/v1/simulations/sim-x"},
+	} {
+		rec := doJSON(t, h1, ep.method, ep.path, "", nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for anonymous %s %s, got %d", ep.method, ep.path, rec.Code)
+		}
+	}
+
+	login := doJSON(t, h1, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	// 2. GET /api/v1/traces returns the 4 built-in datasets.
+	tracesRes := doJSON(t, h1, http.MethodGet, "/api/v1/traces", tok.Token, nil)
+	if tracesRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/traces: %d %s", tracesRes.Code, tracesRes.Body.String())
+	}
+	var tracePayload struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(tracesRes.Body.Bytes(), &tracePayload)
+	if len(tracePayload.Items) != 4 {
+		t.Fatalf("expected 4 traces, got %+v", tracePayload.Items)
+	}
+
+	// 3. Register cluster + fixed-replica deployment + autoscaling-enabled deployment.
+	clsRes := doJSON(t, h1, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "eval-cluster"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+	fixedDepRes := doJSON(t, h1, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":               "qwen-fixed",
+		"clusterId":          cls.ID,
+		"model":              "Qwen/Qwen3-8B",
+		"preset":             "dynamo-disagg",
+		"engine":             "vllm",
+		"replicas":           2,
+		"tensorParallelSize": 2,
+	})
+	if fixedDepRes.Code != http.StatusCreated {
+		t.Fatalf("create fixed deployment: %d %s", fixedDepRes.Code, fixedDepRes.Body.String())
+	}
+	var fixedDep store.DeploymentRecord
+	_ = json.Unmarshal(fixedDepRes.Body.Bytes(), &fixedDep)
+
+	autoDepRes := doJSON(t, h1, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":        "qwen-auto",
+		"clusterId":   cls.ID,
+		"model":       "Qwen/Qwen3-8B",
+		"autoscaling": map[string]any{"enabled": true, "minReplicas": 1, "maxReplicas": 4},
+	})
+	if autoDepRes.Code != http.StatusCreated {
+		t.Fatalf("create autoscaling deployment: %d %s", autoDepRes.Code, autoDepRes.Body.String())
+	}
+	var autoDep store.DeploymentRecord
+	_ = json.Unmarshal(autoDepRes.Body.Bytes(), &autoDep)
+
+	// 4. Evaluation autoscaling gate rejects autoscaling-enabled deployment with 422 and persists 0 runs.
+	gateRes := doJSON(t, h1, http.MethodPost, "/api/v1/simulations", tok.Token, map[string]any{
+		"deploymentId": autoDep.ID,
+		"traceId":      "chat-short-1k",
+	})
+	if gateRes.Code != http.StatusUnprocessableEntity || !strings.Contains(gateRes.Body.String(), "autoscaling_disabled_for_evaluation") {
+		t.Fatalf("expected 422 autoscaling_disabled_for_evaluation, got %d: %s", gateRes.Code, gateRes.Body.String())
+	}
+	if runs, _ := st1.ListSimulationRuns(ctx); len(runs) != 0 {
+		t.Fatalf("expected 0 simulation runs after 422 gate rejection, got %d", len(runs))
+	}
+
+	// 5. Stub-mode simulation resolves default Dynamo frontend URL and completes with deterministic clientMetrics.
+	createRes := doJSON(t, h1, http.MethodPost, "/api/v1/simulations", tok.Token, map[string]any{
+		"deploymentId": fixedDep.ID,
+		"traceId":      "rag-shared-prefix-4k",
+		"concurrency":  8,
+		"requestCount": 64,
+	})
+	if createRes.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/simulations: %d %s", createRes.Code, createRes.Body.String())
+	}
+	var created store.SimulationRun
+	_ = json.Unmarshal(createRes.Body.Bytes(), &created)
+	wantURL := "http://dynamo-frontend." + fixedDep.Namespace + ".svc.cluster.local:8000"
+	if created.Config.TargetURL != wantURL {
+		t.Fatalf("expected default Dynamo frontend targetUrl %q, got %q", wantURL, created.Config.TargetURL)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var doneRun store.SimulationRun
+	for time.Now().Before(deadline) {
+		getRes := doJSON(t, h1, http.MethodGet, "/api/v1/simulations/"+created.ID, tok.Token, nil)
+		_ = json.Unmarshal(getRes.Body.Bytes(), &doneRun)
+		if doneRun.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if doneRun.Status != "succeeded" || doneRun.ClientMetrics == nil || doneRun.ClientMetrics.TTFTAvgMs <= 0 {
+		t.Fatalf("expected succeeded stub simulation with clientMetrics, got %+v", doneRun)
+	}
+
+	// 6. Restart SQLite and verify simulation persistence, list filtering, idempotent stop, and delete.
+	_ = st1.Close()
+	st2, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore boot2: %v", err)
+	}
+	defer st2.Close()
+	h2 := NewRouter(cfg, authSvc, st2, k8s.NewStubClient(), nil)
+
+	listRes := doJSON(t, h2, http.MethodGet, "/api/v1/simulations?deploymentId="+fixedDep.ID, tok.Token, nil)
+	if listRes.Code != http.StatusOK || !strings.Contains(listRes.Body.String(), created.ID) {
+		t.Fatalf("expected persisted simulation in filtered list, got %d: %s", listRes.Code, listRes.Body.String())
+	}
+	stopRes := doJSON(t, h2, http.MethodPost, "/api/v1/simulations/"+created.ID+"/stop", tok.Token, nil)
+	if stopRes.Code != http.StatusOK || !strings.Contains(stopRes.Body.String(), `"status":"succeeded"`) {
+		t.Fatalf("expected idempotent 200 on stopping terminal run, got %d: %s", stopRes.Code, stopRes.Body.String())
+	}
+	delRes := doJSON(t, h2, http.MethodDelete, "/api/v1/simulations/"+created.ID, tok.Token, nil)
+	if delRes.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/simulations/%s: %d %s", created.ID, delRes.Code, delRes.Body.String())
+	}
+	if missing := doJSON(t, h2, http.MethodGet, "/api/v1/simulations/"+created.ID, tok.Token, nil); missing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete, got %d", missing.Code)
+	}
+
+	// 7. In-cluster mode through router with StubClient: success + ImagePullBackOff failure (no artifact copy, guaranteed DeletePod, redacted).
+	inCfg := cfg
+	inCfg.SimulationMode = config.SimulationModeInCluster
+	inCfg.AIPerfImage = config.DefaultAIPerfImage
+	inCfg.SimulationDataDir = filepath.Join(t.TempDir(), "incluster-sims")
+	inStub := k8s.NewStubClient()
+	inStore := store.NewMemoryStore()
+	hIn := NewRouter(inCfg, authSvc, inStore, inStub, nil)
+
+	inClsRes := doJSON(t, hIn, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "incluster-sim"})
+	var inCls store.ClusterRecord
+	_ = json.Unmarshal(inClsRes.Body.Bytes(), &inCls)
+	inDepRes := doJSON(t, hIn, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":      "qwen-incluster",
+		"clusterId": inCls.ID,
+		"model":     "Qwen/Qwen3-8B",
+	})
+	var inDep store.DeploymentRecord
+	_ = json.Unmarshal(inDepRes.Body.Bytes(), &inDep)
+
+	// 7a. Success.
+	okSimRes := doJSON(t, hIn, http.MethodPost, "/api/v1/simulations", tok.Token, map[string]any{
+		"deploymentId": inDep.ID,
+		"traceId":      "code-gen-8k",
+	})
+	if okSimRes.Code != http.StatusCreated {
+		t.Fatalf("incluster POST /api/v1/simulations success: %d %s", okSimRes.Code, okSimRes.Body.String())
+	}
+	var okSim store.SimulationRun
+	_ = json.Unmarshal(okSimRes.Body.Bytes(), &okSim)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r := doJSON(t, hIn, http.MethodGet, "/api/v1/simulations/"+okSim.ID, tok.Token, nil)
+		_ = json.Unmarshal(r.Body.Bytes(), &okSim)
+		if okSim.Status == "succeeded" || okSim.Status == "failed" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if okSim.Status != "succeeded" || okSim.ClientMetrics == nil || len(inStub.RecordedCopiedArtifactPods()) != 1 || len(inStub.RecordedDeletedPods()) != 1 {
+		t.Fatalf("unexpected incluster success: sim=%+v copied=%v deleted=%v", okSim, inStub.RecordedCopiedArtifactPods(), inStub.RecordedDeletedPods())
+	}
+
+	// 7b. ImagePullBackOff skips CopyPodArtifacts, redacts credentials, and guarantees DeletePod.
+	inStub.InjectRunnerImagePullBackOff(inDep.Namespace, "", "pull error Authorization: Bearer router-pull-secret", []k8s.ClusterEvent{
+		{Type: "Warning", Reason: "Failed", Message: "HF_TOKEN=hf_routersecret999999", LastSeen: time.Now().UTC()},
+	})
+	failSimRes := doJSON(t, hIn, http.MethodPost, "/api/v1/simulations", tok.Token, map[string]any{
+		"deploymentId": inDep.ID,
+		"traceId":      "chat-short-1k",
+	})
+	if failSimRes.Code != http.StatusCreated {
+		t.Fatalf("incluster POST /api/v1/simulations fail: %d %s", failSimRes.Code, failSimRes.Body.String())
+	}
+	var failSim store.SimulationRun
+	_ = json.Unmarshal(failSimRes.Body.Bytes(), &failSim)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r := doJSON(t, hIn, http.MethodGet, "/api/v1/simulations/"+failSim.ID, tok.Token, nil)
+		_ = json.Unmarshal(r.Body.Bytes(), &failSim)
+		if failSim.Status == "succeeded" || failSim.Status == "failed" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if failSim.Status != "failed" || !strings.Contains(failSim.FailureDetail, "ImagePullBackOff") || redact.ContainsPlaintextSecret(failSim.FailureDetail) {
+		t.Fatalf("unexpected incluster ImagePullBackOff result: %+v", failSim)
+	}
+	if len(inStub.RecordedCopiedArtifactPods()) != 1 {
+		t.Fatalf("CopyPodArtifacts MUST NOT run for ImagePullBackOff pod, got %v", inStub.RecordedCopiedArtifactPods())
+	}
+	if len(inStub.RecordedDeletedPods()) != 2 {
+		t.Fatalf("expected guaranteed DeletePod for failed incluster pod, got %v", inStub.RecordedDeletedPods())
 	}
 }

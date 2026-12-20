@@ -22,6 +22,10 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	t.Setenv("GPUVORTEX_AISIMULATE_BIN", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_MAX_CONCURRENCY", "")
 	t.Setenv("GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS", "")
+	t.Setenv("GPUVORTEX_SIMULATION_MODE", "")
+	t.Setenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS", "")
+	t.Setenv("GPUVORTEX_AIPERF_IMAGE", "")
+	t.Setenv("GPUVORTEX_SIMULATION_DATA_DIR", "")
 
 	cfg, err := LoadFromArgs(nil)
 	if err != nil {
@@ -42,6 +46,12 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	if cfg.AISimulateMode != AISimulateModeStub || cfg.AISimulateURL != "" || cfg.AISimulateToken != "" || cfg.AISimulateBin != "" || cfg.AISimulateMaxConcurrency != DefaultAISimulateMaxConcurrency || cfg.AISimulateTimeoutSeconds != DefaultAISimulateTimeoutSeconds {
 		t.Fatalf("unexpected default aisimulate settings: %+v", cfg)
 	}
+	if cfg.SimulationMode != SimulationModeStub ||
+		cfg.SimulationStartupTimeoutSeconds != DefaultSimulationStartupTimeoutSeconds ||
+		cfg.AIPerfImage != DefaultAIPerfImage ||
+		cfg.SimulationDataDir != DefaultSimulationDataDir {
+		t.Fatalf("unexpected default simulation settings: %+v", cfg)
+	}
 
 	cfg, err = LoadFromArgs([]string{
 		"--k8s-mode=kube",
@@ -59,6 +69,10 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 		"--aisimulate-bin=/usr/local/bin/aisimulate",
 		"--aisimulate-max-concurrency=4",
 		"--aisimulate-timeout-seconds=90",
+		"--simulation-mode=incluster",
+		"--simulation-startup-timeout-seconds=120",
+		"--aiperf-image=registry.local/aiperf:0.14.0",
+		"--simulation-data-dir=/var/lib/gpuvortex/sims",
 	})
 	if err != nil {
 		t.Fatalf("LoadFromArgs flags: %v", err)
@@ -77,6 +91,12 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	}
 	if cfg.AISimulateMode != AISimulateModeHTTP || cfg.AISimulateURL != "http://aisim.internal:9001" || cfg.AISimulateToken != "sidecar-flag-token" || cfg.AISimulateBin != "/usr/local/bin/aisimulate" || cfg.AISimulateMaxConcurrency != 4 || cfg.AISimulateTimeoutSeconds != 90 {
 		t.Fatalf("unexpected aisimulate flag override: %+v", cfg)
+	}
+	if cfg.SimulationMode != SimulationModeInCluster ||
+		cfg.SimulationStartupTimeoutSeconds != 120 ||
+		cfg.AIPerfImage != "registry.local/aiperf:0.14.0" ||
+		cfg.SimulationDataDir != "/var/lib/gpuvortex/sims" {
+		t.Fatalf("unexpected simulation flag override: %+v", cfg)
 	}
 }
 
@@ -202,6 +222,53 @@ func TestLoadAISimulateEnvAndValidation(t *testing.T) {
 	} {
 		if _, err := LoadFromArgs(args); err == nil {
 			t.Fatalf("expected error for args %v", args)
+		}
+	}
+}
+
+func TestLoadSimulationEnvValidation(t *testing.T) {
+	t.Setenv("GPUVORTEX_SIMULATION_MODE", "INCLUSTER")
+	t.Setenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS", "300")
+	t.Setenv("GPUVORTEX_AIPERF_IMAGE", "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0")
+	t.Setenv("GPUVORTEX_SIMULATION_DATA_DIR", "./tmp/sims")
+
+	cfg, err := LoadFromArgs(nil)
+	if err != nil {
+		t.Fatalf("LoadFromArgs simulation env: %v", err)
+	}
+	if cfg.SimulationMode != SimulationModeInCluster ||
+		cfg.SimulationStartupTimeoutSeconds != 300 ||
+		cfg.AIPerfImage != "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0" ||
+		cfg.SimulationDataDir != "./tmp/sims" {
+		t.Fatalf("unexpected simulation env config: %+v", cfg)
+	}
+
+	// Non-numeric timeout env fails validation unless overridden by a valid CLI flag.
+	t.Setenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS", "not-a-number")
+	if _, err := LoadFromArgs(nil); err == nil {
+		t.Fatal("expected error for non-integer GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS")
+	}
+	recovered, err := LoadFromArgs([]string{"--simulation-startup-timeout-seconds=15"})
+	if err != nil || recovered.SimulationStartupTimeoutSeconds != 15 {
+		t.Fatalf("expected flag override recovery, got cfg=%+v err=%v", recovered, err)
+	}
+
+	t.Setenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS", "")
+	t.Setenv("GPUVORTEX_SIMULATION_MODE", "")
+	t.Setenv("GPUVORTEX_AIPERF_IMAGE", "")
+	t.Setenv("GPUVORTEX_SIMULATION_DATA_DIR", "")
+
+	for _, args := range [][]string{
+		{"--simulation-mode=remote"},
+		{"--simulation-startup-timeout-seconds=4"},
+		{"--simulation-startup-timeout-seconds=0"},
+		{"--aiperf-image=nvcr.io/bad image:0.14.0"},
+		{"--simulation-data-dir=../escape"},
+		{"--simulation-data-dir=/var/../etc"},
+		{"--simulation-data-dir=/"},
+	} {
+		if _, err := LoadFromArgs(args); err == nil {
+			t.Fatalf("expected validation error for args %v", args)
 		}
 	}
 }

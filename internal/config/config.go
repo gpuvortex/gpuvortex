@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -21,6 +22,13 @@ const (
 
 	StoreModeMemory = "memory"
 	StoreModeSQLite = "sqlite"
+
+	SimulationModeStub                     = "stub"
+	SimulationModeInCluster                = "incluster"
+	DefaultSimulationStartupTimeoutSeconds = 600
+	MinSimulationStartupTimeoutSeconds     = 5
+	DefaultAIPerfImage                     = "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"
+	DefaultSimulationDataDir               = "./data/simulations"
 
 	NamespacePoolModeDynamic        = "dynamic"
 	NamespacePoolModePool           = "pool"
@@ -38,29 +46,33 @@ const (
 
 // Config holds runtime settings loaded from GPUVORTEX_* environment variables and CLI flags.
 type Config struct {
-	Addr                     string
-	AdminUsername            string
-	AdminPassword            string
-	UsingDefaultPass         bool
-	SessionSecret            []byte
-	NamespacePrefix          string
-	NamespacePoolMode        string
-	NamespacePoolPrefix      string
-	InstanceID               string
-	PrometheusURL            string
-	DeleteSyncTimeoutSeconds int
-	StorageNamespace         string
-	StaticDir                string
-	K8sMode                  string
-	Kubeconfig               string
-	StoreMode                string
-	SQLitePath               string
-	AISimulateMode           string
-	AISimulateURL            string
-	AISimulateToken          string
-	AISimulateBin            string
-	AISimulateMaxConcurrency int
-	AISimulateTimeoutSeconds int
+	Addr                            string
+	AdminUsername                   string
+	AdminPassword                   string
+	UsingDefaultPass                bool
+	SessionSecret                   []byte
+	NamespacePrefix                 string
+	NamespacePoolMode               string
+	NamespacePoolPrefix             string
+	InstanceID                      string
+	PrometheusURL                   string
+	DeleteSyncTimeoutSeconds        int
+	StorageNamespace                string
+	StaticDir                       string
+	K8sMode                         string
+	Kubeconfig                      string
+	StoreMode                       string
+	SQLitePath                      string
+	AISimulateMode                  string
+	AISimulateURL                   string
+	AISimulateToken                 string
+	AISimulateBin                   string
+	AISimulateMaxConcurrency        int
+	AISimulateTimeoutSeconds        int
+	SimulationMode                  string
+	SimulationStartupTimeoutSeconds int
+	AIPerfImage                     string
+	SimulationDataDir               string
 }
 
 // Load reads Config from the process environment with safe development defaults.
@@ -144,30 +156,47 @@ func Load() Config {
 		}
 	}
 
+	simMode := strings.ToLower(strings.TrimSpace(envOr("GPUVORTEX_SIMULATION_MODE", SimulationModeStub)))
+	simStartupTimeout := DefaultSimulationStartupTimeoutSeconds
+	if raw := strings.TrimSpace(os.Getenv("GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			simStartupTimeout = -1
+		} else {
+			simStartupTimeout = parsed
+		}
+	}
+	aiperfImage := strings.TrimSpace(envOr("GPUVORTEX_AIPERF_IMAGE", DefaultAIPerfImage))
+	simDataDir := strings.TrimSpace(envOr("GPUVORTEX_SIMULATION_DATA_DIR", DefaultSimulationDataDir))
+
 	return Config{
-		Addr:                     envOr("GPUVORTEX_ADDR", ":8080"),
-		AdminUsername:            envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
-		AdminPassword:            adminPass,
-		UsingDefaultPass:         usingDefault,
-		SessionSecret:            secret,
-		NamespacePrefix:          envOr("GPUVORTEX_NAMESPACE_PREFIX", "gpuvortex-run-"),
-		NamespacePoolMode:        poolMode,
-		NamespacePoolPrefix:      poolPrefix,
-		InstanceID:               instanceID,
-		PrometheusURL:            prometheusURL,
-		DeleteSyncTimeoutSeconds: deleteSyncTimeout,
-		StorageNamespace:         envOr("GPUVORTEX_STORAGE_NAMESPACE", "gpuvortex-storage"),
-		StaticDir:                os.Getenv("GPUVORTEX_STATIC_DIR"),
-		K8sMode:                  k8sMode,
-		Kubeconfig:               kubeconfig,
-		StoreMode:                storeMode,
-		SQLitePath:               sqlitePath,
-		AISimulateMode:           aiSimMode,
-		AISimulateURL:            aiSimURL,
-		AISimulateToken:          aiSimToken,
-		AISimulateBin:            aiSimBin,
-		AISimulateMaxConcurrency: aiSimMaxConcurrency,
-		AISimulateTimeoutSeconds: aiSimTimeout,
+		Addr:                            envOr("GPUVORTEX_ADDR", ":8080"),
+		AdminUsername:                   envOr("GPUVORTEX_ADMIN_USERNAME", "admin"),
+		AdminPassword:                   adminPass,
+		UsingDefaultPass:                usingDefault,
+		SessionSecret:                   secret,
+		NamespacePrefix:                 envOr("GPUVORTEX_NAMESPACE_PREFIX", "gpuvortex-run-"),
+		NamespacePoolMode:               poolMode,
+		NamespacePoolPrefix:             poolPrefix,
+		InstanceID:                      instanceID,
+		PrometheusURL:                   prometheusURL,
+		DeleteSyncTimeoutSeconds:        deleteSyncTimeout,
+		StorageNamespace:                envOr("GPUVORTEX_STORAGE_NAMESPACE", "gpuvortex-storage"),
+		StaticDir:                       os.Getenv("GPUVORTEX_STATIC_DIR"),
+		K8sMode:                         k8sMode,
+		Kubeconfig:                      kubeconfig,
+		StoreMode:                       storeMode,
+		SQLitePath:                      sqlitePath,
+		AISimulateMode:                  aiSimMode,
+		AISimulateURL:                   aiSimURL,
+		AISimulateToken:                 aiSimToken,
+		AISimulateBin:                   aiSimBin,
+		AISimulateMaxConcurrency:        aiSimMaxConcurrency,
+		AISimulateTimeoutSeconds:        aiSimTimeout,
+		SimulationMode:                  simMode,
+		SimulationStartupTimeoutSeconds: simStartupTimeout,
+		AIPerfImage:                     aiperfImage,
+		SimulationDataDir:               simDataDir,
 	}
 }
 
@@ -198,6 +227,10 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.StringVar(&cfg.AISimulateBin, "aisimulate-bin", cfg.AISimulateBin, "AISimulate subprocess binary path")
 	fs.IntVar(&cfg.AISimulateMaxConcurrency, "aisimulate-max-concurrency", cfg.AISimulateMaxConcurrency, "Maximum concurrent AISimulate estimate executions")
 	fs.IntVar(&cfg.AISimulateTimeoutSeconds, "aisimulate-timeout-seconds", cfg.AISimulateTimeoutSeconds, "Hard deadline in seconds for AISimulate estimate executions")
+	fs.StringVar(&cfg.SimulationMode, "simulation-mode", cfg.SimulationMode, "Simulation runner mode: stub or incluster")
+	fs.IntVar(&cfg.SimulationStartupTimeoutSeconds, "simulation-startup-timeout-seconds", cfg.SimulationStartupTimeoutSeconds, "Seconds to wait for the simulation runner container to enter Running state")
+	fs.StringVar(&cfg.AIPerfImage, "aiperf-image", cfg.AIPerfImage, "AIPerf container image for in-cluster simulations")
+	fs.StringVar(&cfg.SimulationDataDir, "simulation-data-dir", cfg.SimulationDataDir, "Restricted directory for copied simulation artifacts")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -281,7 +314,51 @@ func LoadFromArgs(args []string) (Config, error) {
 		return Config{}, fmt.Errorf("aisimulate timeout seconds must be >= %d, got %d", MinAISimulateTimeoutSeconds, cfg.AISimulateTimeoutSeconds)
 	}
 
+	cfg.SimulationMode = strings.ToLower(strings.TrimSpace(cfg.SimulationMode))
+	switch cfg.SimulationMode {
+	case SimulationModeStub, SimulationModeInCluster:
+	default:
+		return Config{}, fmt.Errorf("unsupported simulation mode %q (expected %q or %q)", cfg.SimulationMode, SimulationModeStub, SimulationModeInCluster)
+	}
+
+	if cfg.SimulationStartupTimeoutSeconds < MinSimulationStartupTimeoutSeconds {
+		return Config{}, fmt.Errorf("simulation startup timeout seconds must be >= %d, got %d", MinSimulationStartupTimeoutSeconds, cfg.SimulationStartupTimeoutSeconds)
+	}
+
+	cfg.AIPerfImage = strings.TrimSpace(cfg.AIPerfImage)
+	if cfg.AIPerfImage == "" {
+		cfg.AIPerfImage = DefaultAIPerfImage
+	}
+	if strings.ContainsAny(cfg.AIPerfImage, " \t\r\n") || strings.ContainsRune(cfg.AIPerfImage, '\x00') {
+		return Config{}, fmt.Errorf("invalid aiperf image %q: must not contain whitespace or control characters", cfg.AIPerfImage)
+	}
+
+	validatedDataDir, err := validateSimulationDataDir(cfg.SimulationDataDir)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SimulationDataDir = validatedDataDir
+
 	return cfg, nil
+}
+
+func validateSimulationDataDir(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultSimulationDataDir, nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n") || strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("invalid simulation data dir %q: contains control character", trimmed)
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid simulation data dir %q: must not contain parent traversal segment", trimmed)
+		}
+	}
+	if filepath.Clean(trimmed) == "/" {
+		return "", fmt.Errorf("invalid simulation data dir %q: must not be filesystem root", trimmed)
+	}
+	return trimmed, nil
 }
 
 func defaultInstanceID() string {

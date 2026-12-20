@@ -35,6 +35,9 @@ const (
 // ErrForbidden marks Kubernetes API 403 Forbidden errors distinct from 401 Unauthorized and connectivity failures.
 var ErrForbidden = errors.New("kubernetes rbac forbidden")
 
+// ErrRunnerStartupTimeout marks WaitRunnerStarted timing out before the runner container entered Running state.
+var ErrRunnerStartupTimeout = errors.New("runner pod startup timed out")
+
 // IsForbiddenError reports whether err represents a Kubernetes RBAC 403 Forbidden response.
 // It returns false for nil, 401 Unauthorized, and network/connectivity errors.
 func IsForbiddenError(err error) bool {
@@ -259,6 +262,33 @@ type VolumeScanArtifact struct {
 	Nodes         []string `json:"nodes"`
 }
 
+// RunnerPodRequest describes an ephemeral simulation runner Pod created inside a workload namespace.
+type RunnerPodRequest struct {
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	Image             string            `json:"image"`
+	Command           []string          `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	StaticTolerations []NodeTaint       `json:"staticTolerations,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+}
+
+// RunnerPodStatus summarizes the observed startup/runtime state and sanitized diagnostics of a runner Pod.
+type RunnerPodStatus struct {
+	Name                      string         `json:"name"`
+	Namespace                 string         `json:"namespace"`
+	Phase                     string         `json:"phase"`
+	RunnerContainerRunning    bool           `json:"runnerContainerRunning"`
+	RunnerContainerTerminated bool           `json:"runnerContainerTerminated"`
+	ExitCode                  int32          `json:"exitCode,omitempty"`
+	WaitingReason             string         `json:"waitingReason,omitempty"`
+	WaitingMessage            string         `json:"waitingMessage,omitempty"`
+	Conditions                []PodCondition `json:"conditions"`
+	RecentEvents              []ClusterEvent `json:"recentEvents"`
+	FailureDetail             string         `json:"failureDetail,omitempty"`
+}
+
 // ClusterClient abstracts Kubernetes API operations per cluster.
 type ClusterClient interface {
 	CheckConnectivity(ctx context.Context, kubeconfig string) (ClusterHealth, error)
@@ -287,6 +317,15 @@ type ClusterClient interface {
 	ReleasePoolNamespace(ctx context.Context, kubeconfig string, claim NamespaceClaim) error
 	ListManagedNamespaces(ctx context.Context, kubeconfig, dynamicPrefix, poolPrefix string) ([]ManagedNamespace, error)
 	ProbeMonitoringStack(ctx context.Context, kubeconfig string) ([]MonitoringComponentStatus, []string, error)
+	CreateRunnerPod(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error)
+	WaitRunnerStarted(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error)
+	CopyPodArtifacts(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error)
+	DeletePod(ctx context.Context, kubeconfig, namespace, podName string) error
+}
+
+type stubRunnerFailure struct {
+	status RunnerPodStatus
+	err    error
 }
 
 // StubClient provides a deterministic in-memory ClusterClient for local dev and tests.
@@ -310,18 +349,33 @@ type StubClient struct {
 	monitoringWarnings   []string
 	monitoringErr        error
 	monitoringSet        bool
+
+	runnerPods            map[string]RunnerPodStatus
+	runnerPodRequests     []RunnerPodRequest
+	deletedPods           []string
+	copiedArtifactPods    []string
+	runnerArtifacts       map[string]map[string][]byte
+	runnerHoldRunning     bool
+	runnerInjectedFailure map[string]stubRunnerFailure
+	createRunnerPodHook   func(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error)
+	waitRunnerStartedHook func(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error)
+	copyPodArtifactsHook  func(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error)
+	deletePodHook         func(ctx context.Context, kubeconfig, namespace, podName string) error
 }
 
 // NewStubClient returns a StubClient ready for local development and tests.
 func NewStubClient() *StubClient {
 	return &StubClient{
-		manifests:        make(map[string]string),
-		jobs:             make(map[string]JobStatus),
-		volumeArtifacts:  make(map[string]map[string]VolumeScanArtifact),
-		namespaces:       make(map[string]ManagedNamespace),
-		leases:           make(map[string]NamespaceClaim),
-		poolConflictOnce: make(map[string]bool),
-		poolLocks:        make(map[string]*sync.Mutex),
+		manifests:             make(map[string]string),
+		jobs:                  make(map[string]JobStatus),
+		volumeArtifacts:       make(map[string]map[string]VolumeScanArtifact),
+		namespaces:            make(map[string]ManagedNamespace),
+		leases:                make(map[string]NamespaceClaim),
+		poolConflictOnce:      make(map[string]bool),
+		poolLocks:             make(map[string]*sync.Mutex),
+		runnerPods:            make(map[string]RunnerPodStatus),
+		runnerArtifacts:       make(map[string]map[string][]byte),
+		runnerInjectedFailure: make(map[string]stubRunnerFailure),
 	}
 }
 
@@ -1236,17 +1290,20 @@ func (c *StubClient) ListPods(_ context.Context, _ string, namespace string) ([]
 		}
 	}
 
+	var pods []PodDiagnostic
 	if stubIsDisaggregated(c.stubManifestForNamespace(ns)) {
-		return []PodDiagnostic{
+		pods = []PodDiagnostic{
 			makeHealthyPod("dynamo-decode-0", "decode", "stub-gpu-node-1", 30*time.Second),
 			makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
 			makeHealthyPod("dynamo-prefill-0", "prefill", "stub-gpu-node-0", 15*time.Second),
-		}, nil
+		}
+	} else {
+		pods = []PodDiagnostic{
+			makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
+			makeHealthyPod("dynamo-worker-0", "worker", "stub-gpu-node-1", 15*time.Second),
+		}
 	}
-	return []PodDiagnostic{
-		makeHealthyPod("dynamo-frontend-0", "frontend", "stub-gpu-node-0", 0),
-		makeHealthyPod("dynamo-worker-0", "worker", "stub-gpu-node-1", 15*time.Second),
-	}, nil
+	return append(pods, c.stubRunnerPodDiagnostics(ns)...), nil
 }
 
 func (c *StubClient) ListEvents(_ context.Context, _ string, namespace string) ([]ClusterEvent, error) {
@@ -1642,6 +1699,501 @@ func (c *StubClient) ProbeMonitoringStack(_ context.Context, _ string) ([]Monito
 			Detail:      "deployment monitoring/grafana ready (1/1 available) (stub)",
 		},
 	}, []string{}, nil
+}
+
+// SetCreateRunnerPodHook overrides CreateRunnerPod behavior in StubClient tests.
+func (c *StubClient) SetCreateRunnerPodHook(fn func(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error)) {
+	c.mu.Lock()
+	c.createRunnerPodHook = fn
+	c.mu.Unlock()
+}
+
+// SetWaitRunnerStartedHook overrides WaitRunnerStarted behavior in StubClient tests.
+func (c *StubClient) SetWaitRunnerStartedHook(fn func(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error)) {
+	c.mu.Lock()
+	c.waitRunnerStartedHook = fn
+	c.mu.Unlock()
+}
+
+// SetCopyPodArtifactsHook overrides CopyPodArtifacts behavior in StubClient tests.
+func (c *StubClient) SetCopyPodArtifactsHook(fn func(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error)) {
+	c.mu.Lock()
+	c.copyPodArtifactsHook = fn
+	c.mu.Unlock()
+}
+
+// SetDeletePodHook overrides DeletePod behavior in StubClient tests.
+func (c *StubClient) SetDeletePodHook(fn func(ctx context.Context, kubeconfig, namespace, podName string) error) {
+	c.mu.Lock()
+	c.deletePodHook = fn
+	c.mu.Unlock()
+}
+
+// SetRunnerHoldRunning keeps started stub runner pods in Running state until deleted (for stop tests).
+func (c *StubClient) SetRunnerHoldRunning(hold bool) {
+	c.mu.Lock()
+	c.runnerHoldRunning = hold
+	c.mu.Unlock()
+}
+
+// SetRunnerArtifacts configures raw artifact file contents returned by StubClient.CopyPodArtifacts.
+// Use namespace="" and podName="" (or "*") as the default for any pod without a pod-specific override.
+func (c *StubClient) SetRunnerArtifacts(namespace, podName string, files map[string][]byte) {
+	key := stubRunnerKey(namespace, podName)
+	cp := make(map[string][]byte, len(files))
+	for k, v := range files {
+		buf := make([]byte, len(v))
+		copy(buf, v)
+		cp[k] = buf
+	}
+	c.mu.Lock()
+	if c.runnerArtifacts == nil {
+		c.runnerArtifacts = make(map[string]map[string][]byte)
+	}
+	c.runnerArtifacts[key] = cp
+	c.mu.Unlock()
+}
+
+// InjectRunnerImagePullBackOff configures WaitRunnerStarted to fail immediately with sanitized ImagePullBackOff diagnostics.
+// Pass namespace="" and podName="" (or "*") to apply to the next runner pod regardless of generated name.
+func (c *StubClient) InjectRunnerImagePullBackOff(namespace, podName, waitingMsg string, events []ClusterEvent) {
+	sanitizedMsg := redact.Sanitize(waitingMsg)
+	if sanitizedMsg == "" {
+		sanitizedMsg = "Back-off pulling image"
+	}
+	recent := lastSanitizedEvents(events, 3)
+	if len(recent) == 0 {
+		now := time.Now().UTC()
+		recent = []ClusterEvent{
+			{
+				Type:         "Warning",
+				Reason:       "Failed",
+				Message:      sanitizedMsg,
+				InvolvedKind: "Pod",
+				InvolvedName: podName,
+				Count:        1,
+				FirstSeen:    now,
+				LastSeen:     now,
+			},
+		}
+	}
+	st := RunnerPodStatus{
+		Name:           podName,
+		Namespace:      namespace,
+		Phase:          "Pending",
+		WaitingReason:  "ImagePullBackOff",
+		WaitingMessage: sanitizedMsg,
+		Conditions: []PodCondition{
+			{Type: "PodScheduled", Status: "True"},
+			{Type: "Ready", Status: "False", Reason: "ContainersNotReady", Message: sanitizedMsg},
+		},
+		RecentEvents: recent,
+	}
+	st.FailureDetail = formatRunnerFailureDetail("runner container failed before starting (ImagePullBackOff)", st)
+	c.mu.Lock()
+	if c.runnerInjectedFailure == nil {
+		c.runnerInjectedFailure = make(map[string]stubRunnerFailure)
+	}
+	c.runnerInjectedFailure[stubRunnerKey(namespace, podName)] = stubRunnerFailure{
+		status: st,
+		err:    fmt.Errorf("runner pod %s/%s failed before starting (ImagePullBackOff): %s", namespace, podName, st.FailureDetail),
+	}
+	c.mu.Unlock()
+}
+
+// InjectRunnerStartupTimeout configures WaitRunnerStarted to return ErrRunnerStartupTimeout with sanitized diagnostics.
+func (c *StubClient) InjectRunnerStartupTimeout(namespace, podName string, events []ClusterEvent) {
+	recent := lastSanitizedEvents(events, 3)
+	st := RunnerPodStatus{
+		Name:           podName,
+		Namespace:      namespace,
+		Phase:          "Pending",
+		WaitingReason:  "ContainerCreating",
+		WaitingMessage: "waiting for runner container to enter Running state",
+		Conditions: []PodCondition{
+			{Type: "PodScheduled", Status: "True"},
+			{Type: "Ready", Status: "False", Reason: "ContainersNotReady", Message: "runner container not running"},
+		},
+		RecentEvents: recent,
+	}
+	st.FailureDetail = formatRunnerFailureDetail("runner container did not enter Running state before startup timeout", st)
+	c.mu.Lock()
+	if c.runnerInjectedFailure == nil {
+		c.runnerInjectedFailure = make(map[string]stubRunnerFailure)
+	}
+	c.runnerInjectedFailure[stubRunnerKey(namespace, podName)] = stubRunnerFailure{
+		status: st,
+		err:    fmt.Errorf("%w: %s", ErrRunnerStartupTimeout, st.FailureDetail),
+	}
+	c.mu.Unlock()
+}
+
+// RecordedRunnerPodRequests returns deep-copied CreateRunnerPod requests observed by StubClient.
+func (c *StubClient) RecordedRunnerPodRequests() []RunnerPodRequest {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]RunnerPodRequest, len(c.runnerPodRequests))
+	for i, req := range c.runnerPodRequests {
+		cp := req
+		cp.Command = cloneStrings(req.Command)
+		cp.Args = cloneStrings(req.Args)
+		cp.StaticTolerations = cloneTaints(req.StaticTolerations)
+		if req.Env != nil {
+			cp.Env = make(map[string]string, len(req.Env))
+			for k, v := range req.Env {
+				cp.Env[k] = v
+			}
+		}
+		if req.Labels != nil {
+			cp.Labels = make(map[string]string, len(req.Labels))
+			for k, v := range req.Labels {
+				cp.Labels[k] = v
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// RecordedDeletedPods returns "namespace/podName" entries passed to StubClient.DeletePod.
+func (c *StubClient) RecordedDeletedPods() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return cloneStrings(c.deletedPods)
+}
+
+// RecordedCopiedArtifactPods returns "namespace/podName" entries passed to StubClient.CopyPodArtifacts.
+func (c *StubClient) RecordedCopiedArtifactPods() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return cloneStrings(c.copiedArtifactPods)
+}
+
+func (c *StubClient) CreateRunnerPod(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error) {
+	ns := strings.TrimSpace(req.Namespace)
+	name := strings.TrimSpace(req.Name)
+	img := strings.TrimSpace(req.Image)
+	if ns == "" || name == "" || img == "" {
+		return RunnerPodStatus{}, errors.New("namespace, name, and image are required for runner pod")
+	}
+	if IsProtectedNamespace(ns, defaultStorageNamespace) {
+		return RunnerPodStatus{}, fmt.Errorf("refusing to create runner pod in protected namespace %q", ns)
+	}
+	c.mu.RLock()
+	hook := c.createRunnerPodHook
+	c.mu.RUnlock()
+	if hook != nil {
+		st, err := hook(ctx, kubeconfig, req)
+		if err != nil {
+			return st, err
+		}
+		return sanitizeRunnerPodStatus(st), nil
+	}
+
+	cleanReq := req
+	cleanReq.Namespace = ns
+	cleanReq.Name = name
+	cleanReq.Image = img
+	cleanReq.StaticTolerations = FilterSafeStaticTolerations(req.StaticTolerations)
+
+	st := RunnerPodStatus{
+		Name:         name,
+		Namespace:    ns,
+		Phase:        "Pending",
+		Conditions:   []PodCondition{},
+		RecentEvents: []ClusterEvent{},
+	}
+	c.mu.Lock()
+	if c.runnerPods == nil {
+		c.runnerPods = make(map[string]RunnerPodStatus)
+	}
+	c.runnerPodRequests = append(c.runnerPodRequests, cleanReq)
+	c.runnerPods[ns+"/"+name] = st
+	c.mu.Unlock()
+	return cloneRunnerPodStatus(st), nil
+}
+
+func (c *StubClient) WaitRunnerStarted(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error) {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if ns == "" || name == "" {
+		return RunnerPodStatus{}, errors.New("namespace and podName are required")
+	}
+	c.mu.RLock()
+	hook := c.waitRunnerStartedHook
+	c.mu.RUnlock()
+	if hook != nil {
+		st, err := hook(ctx, kubeconfig, ns, name, timeout)
+		return sanitizeRunnerPodStatus(st), err
+	}
+
+	key := ns + "/" + name
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.runnerPods[key]
+	if !ok {
+		return RunnerPodStatus{}, fmt.Errorf("runner pod %s/%s not found", ns, name)
+	}
+	if fail, hasFail := c.lookupStubRunnerFailureLocked(ns, name); hasFail {
+		out := cloneRunnerPodStatus(fail.status)
+		out.Name = name
+		out.Namespace = ns
+		for i := range out.RecentEvents {
+			if out.RecentEvents[i].InvolvedName == "" {
+				out.RecentEvents[i].InvolvedName = name
+			}
+		}
+		out = sanitizeRunnerPodStatus(out)
+		c.runnerPods[key] = out
+		return out, fail.err
+	}
+
+	st.Phase = "Running"
+	st.RunnerContainerRunning = true
+	st.RunnerContainerTerminated = false
+	st.Conditions = []PodCondition{
+		{Type: "PodScheduled", Status: "True"},
+		{Type: "Ready", Status: "True"},
+	}
+	c.runnerPods[key] = cloneRunnerPodStatus(st)
+	return cloneRunnerPodStatus(st), nil
+}
+
+func (c *StubClient) CopyPodArtifacts(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error) {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if ns == "" || name == "" {
+		return nil, errors.New("namespace and podName are required")
+	}
+	c.mu.Lock()
+	c.copiedArtifactPods = append(c.copiedArtifactPods, ns+"/"+name)
+	hook := c.copyPodArtifactsHook
+	files, ok := c.runnerArtifacts[ns+"/"+name]
+	if !ok {
+		files, ok = c.runnerArtifacts["*"]
+	}
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, kubeconfig, ns, name, destDir)
+	}
+	if !ok || len(files) == 0 {
+		files = map[string][]byte{
+			"profile_export_aiperf.json": []byte(`{"time_to_first_token":{"avg":42.5,"p95":68.0,"p99":81.2,"unit":"ms"},"time_per_output_token":{"avg":11.4,"p95":15.2,"p99":17.9,"unit":"ms"},"request_latency":{"avg":2950.0,"p95":3410.0,"p99":3880.0,"unit":"ms"},"output_token_throughput":{"avg":712.5},"request_throughput":{"avg":2.8},"request_count":{"avg":64},"error_request_count":{"avg":0}}`),
+		}
+	}
+	return WriteArtifactFilesSafe(files, destDir)
+}
+
+func (c *StubClient) DeletePod(ctx context.Context, kubeconfig, namespace, podName string) error {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if ns == "" || name == "" {
+		return errors.New("namespace and podName are required")
+	}
+	if IsProtectedNamespace(ns, defaultStorageNamespace) {
+		return fmt.Errorf("refusing to delete pod in protected namespace %q", ns)
+	}
+	c.mu.Lock()
+	c.deletedPods = append(c.deletedPods, ns+"/"+name)
+	hook := c.deletePodHook
+	delete(c.runnerPods, ns+"/"+name)
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, kubeconfig, ns, name)
+	}
+	return nil
+}
+
+func (c *StubClient) stubRunnerPodDiagnostics(namespace string) []PodDiagnostic {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	prefix := namespace + "/"
+	out := make([]PodDiagnostic, 0)
+	keys := make([]string, 0)
+	for k := range c.runnerPods {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		st := c.runnerPods[k]
+		if st.RunnerContainerRunning && !c.runnerHoldRunning {
+			out = append(out, PodDiagnostic{
+				Name:      st.Name,
+				Namespace: st.Namespace,
+				Role:      "simulation-runner",
+				Phase:     "Succeeded",
+				Ready:     false,
+				NodeName:  "stub-gpu-node-0",
+				Containers: []ContainerDiagnostic{
+					{
+						Name:     RunnerContainerName,
+						Ready:    false,
+						State:    "terminated",
+						Reason:   "Completed",
+						ExitCode: 0,
+					},
+				},
+				Conditions: clonePodConditions(st.Conditions),
+				CreatedAt:  time.Now().UTC(),
+			})
+			continue
+		}
+		ctrState := "waiting"
+		if st.RunnerContainerRunning {
+			ctrState = "running"
+		} else if st.RunnerContainerTerminated {
+			ctrState = "terminated"
+		}
+		out = append(out, PodDiagnostic{
+			Name:      st.Name,
+			Namespace: st.Namespace,
+			Role:      "simulation-runner",
+			Phase:     st.Phase,
+			Ready:     st.RunnerContainerRunning,
+			NodeName:  "stub-gpu-node-0",
+			Containers: []ContainerDiagnostic{
+				{
+					Name:     RunnerContainerName,
+					Ready:    st.RunnerContainerRunning,
+					State:    ctrState,
+					Reason:   st.WaitingReason,
+					Message:  st.WaitingMessage,
+					ExitCode: st.ExitCode,
+				},
+			},
+			Conditions: clonePodConditions(st.Conditions),
+			CreatedAt:  time.Now().UTC(),
+		})
+	}
+	return out
+}
+
+func (c *StubClient) lookupStubRunnerFailureLocked(ns, name string) (stubRunnerFailure, bool) {
+	for _, candidate := range []string{
+		ns + "/" + name,
+		ns + "/*",
+		"*/" + name,
+		"*",
+	} {
+		if f, ok := c.runnerInjectedFailure[candidate]; ok {
+			return f, true
+		}
+	}
+	return stubRunnerFailure{}, false
+}
+
+func stubRunnerKey(namespace, podName string) string {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if (ns == "" || ns == "*") && (name == "" || name == "*") {
+		return "*"
+	}
+	if ns == "" {
+		ns = "*"
+	}
+	if name == "" {
+		name = "*"
+	}
+	return ns + "/" + name
+}
+
+func clonePodConditions(in []PodCondition) []PodCondition {
+	if len(in) == 0 {
+		return []PodCondition{}
+	}
+	out := make([]PodCondition, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneClusterEvents(in []ClusterEvent) []ClusterEvent {
+	if len(in) == 0 {
+		return []ClusterEvent{}
+	}
+	out := make([]ClusterEvent, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneRunnerPodStatus(st RunnerPodStatus) RunnerPodStatus {
+	st.Conditions = clonePodConditions(st.Conditions)
+	st.RecentEvents = cloneClusterEvents(st.RecentEvents)
+	return st
+}
+
+func sanitizeRunnerPodStatus(st RunnerPodStatus) RunnerPodStatus {
+	st = cloneRunnerPodStatus(st)
+	st.WaitingMessage = redact.Sanitize(st.WaitingMessage)
+	for i := range st.Conditions {
+		st.Conditions[i].Message = redact.Sanitize(st.Conditions[i].Message)
+	}
+	for i := range st.RecentEvents {
+		st.RecentEvents[i].Message = redact.Sanitize(st.RecentEvents[i].Message)
+	}
+	if st.FailureDetail != "" {
+		capped, _ := truncateUTF8(redact.Sanitize(st.FailureDetail), int(MaxPodLogBytes))
+		st.FailureDetail = capped
+	}
+	return st
+}
+
+func lastSanitizedEvents(events []ClusterEvent, limit int) []ClusterEvent {
+	if len(events) == 0 || limit <= 0 {
+		return []ClusterEvent{}
+	}
+	cp := make([]ClusterEvent, len(events))
+	for i, ev := range events {
+		ev.Message = redact.Sanitize(ev.Message)
+		cp[i] = ev
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		if !cp[i].LastSeen.Equal(cp[j].LastSeen) {
+			return cp[i].LastSeen.After(cp[j].LastSeen)
+		}
+		if cp[i].Reason != cp[j].Reason {
+			return cp[i].Reason < cp[j].Reason
+		}
+		return cp[i].Message < cp[j].Message
+	})
+	if len(cp) > limit {
+		cp = cp[:limit]
+	}
+	return cp
+}
+
+func formatRunnerFailureDetail(headline string, st RunnerPodStatus) string {
+	parts := make([]string, 0, 8)
+	if h := strings.TrimSpace(headline); h != "" {
+		parts = append(parts, h)
+	}
+	phase := strings.TrimSpace(st.Phase)
+	if phase == "" {
+		phase = "Unknown"
+	}
+	parts = append(parts, "phase="+phase)
+	if st.WaitingReason != "" || st.WaitingMessage != "" {
+		if st.WaitingMessage != "" {
+			parts = append(parts, fmt.Sprintf("waiting=%s (%s)", st.WaitingReason, st.WaitingMessage))
+		} else {
+			parts = append(parts, "waiting="+st.WaitingReason)
+		}
+	}
+	if st.ExitCode != 0 {
+		parts = append(parts, fmt.Sprintf("exitCode=%d", st.ExitCode))
+	}
+	for _, cond := range st.Conditions {
+		if strings.EqualFold(cond.Status, "False") && (cond.Reason != "" || cond.Message != "") {
+			parts = append(parts, fmt.Sprintf("condition/%s=%s (%s: %s)", cond.Type, cond.Status, cond.Reason, cond.Message))
+		}
+	}
+	for _, ev := range st.RecentEvents {
+		parts = append(parts, fmt.Sprintf("event/%s %s: %s", ev.Type, ev.Reason, ev.Message))
+	}
+	sanitized := redact.Sanitize(strings.Join(parts, "; "))
+	capped, _ := truncateUTF8(sanitized, int(MaxPodLogBytes))
+	return capped
 }
 
 func (c *StubClient) stubHasManifestInNSLocked(ns string) bool {

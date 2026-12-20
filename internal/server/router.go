@@ -18,6 +18,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/estimate"
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/storage"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	"github.com/gpuvortex/gpuvortex/internal/telemetry"
@@ -49,6 +50,26 @@ func NewRouter(
 		Timeout:        time.Duration(cfg.AISimulateTimeoutSeconds) * time.Second,
 	})
 	estimateHandler := estimate.NewHandler(estimateSvc)
+
+	simTimeoutSec := cfg.SimulationStartupTimeoutSeconds
+	if simTimeoutSec < config.MinSimulationStartupTimeoutSeconds {
+		simTimeoutSec = config.DefaultSimulationStartupTimeoutSeconds
+	}
+	var simRunner simulation.Runner
+	switch strings.ToLower(strings.TrimSpace(cfg.SimulationMode)) {
+	case config.SimulationModeInCluster:
+		simRunner = simulation.NewInClusterRunner(st, k8sClient, simulation.InClusterOptions{
+			AIPerfImage:           cfg.AIPerfImage,
+			DefaultStartupTimeout: time.Duration(simTimeoutSec) * time.Second,
+			DataDir:               cfg.SimulationDataDir,
+		})
+	default:
+		simRunner = simulation.NewStubRunner(st)
+	}
+	simHandler := simulation.NewHandler(st, k8sClient, simRunner, simulation.HandlerOptions{
+		DefaultStartupTimeoutSeconds: simTimeoutSec,
+		DataDir:                      cfg.SimulationDataDir,
+	})
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)
@@ -92,6 +113,13 @@ func NewRouter(
 	protected.HandleFunc("DELETE /api/v1/storage/models/{id}", storageHandler.DeleteModel)
 
 	protected.HandleFunc("GET /api/v1/telemetry/overview", telemetryHandler.Overview)
+
+	protected.HandleFunc("GET /api/v1/traces", simHandler.ListTraces)
+	protected.HandleFunc("POST /api/v1/simulations", simHandler.Create)
+	protected.HandleFunc("GET /api/v1/simulations", simHandler.List)
+	protected.HandleFunc("GET /api/v1/simulations/{id}", simHandler.Get)
+	protected.HandleFunc("POST /api/v1/simulations/{id}/stop", simHandler.Stop)
+	protected.HandleFunc("DELETE /api/v1/simulations/{id}", simHandler.Delete)
 
 	root := http.NewServeMux()
 	root.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
