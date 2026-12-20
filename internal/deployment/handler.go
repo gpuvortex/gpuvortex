@@ -185,13 +185,61 @@ func writeDeploymentError(w http.ResponseWriter, err error) {
 	httpx.WriteError(w, http.StatusBadRequest, "invalid_deployment", err.Error())
 }
 
-func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	items, err := h.store.ListDeployments(r.Context())
+// ListDeployments returns all persisted deployments sorted newest-first.
+func (h *Handler) ListDeployments(ctx context.Context) ([]store.DeploymentRecord, error) {
+	items, err := h.store.ListDeployments(ctx)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if items == nil {
+		items = []store.DeploymentRecord{}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+	return items, nil
+}
+
+// GetDeployment fetches a single deployment record by ID.
+func (h *Handler) GetDeployment(ctx context.Context, id string) (store.DeploymentRecord, error) {
+	depID := strings.TrimSpace(id)
+	if depID == "" {
+		return store.DeploymentRecord{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "deployment_id",
+			Message: "deployment_id is required",
+			Hint:    "Call deployment_list to find a deployment ID.",
+		}
+	}
+	rec, ok, err := h.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return store.DeploymentRecord{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if !ok {
+		return store.DeploymentRecord{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "deployment_not_found",
+			Field:   "deployment_id",
+			Message: "deployment not found",
+			Hint:    "Call deployment_list to verify active deployment IDs.",
+		}
+	}
+	return rec, nil
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	items, err := h.ListDeployments(r.Context())
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -258,59 +306,138 @@ func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, rendered)
 }
 
-func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
-	var req CreateDeploymentRequest
-	if !httpx.DecodeJSON(w, r, &req) {
-		return
+// CreateDeployment validates, gates capacity/preflight/plan, locks per cluster, applies, and persists a deployment.
+func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequest, opts CreateOptions) (DeploymentCreateResponse, error) {
+	clusterID := strings.TrimSpace(req.ClusterID)
+	if clusterID == "" {
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "cluster_id",
+			Message: "cluster_id is required",
+			Hint:    "Call cluster_list to select a registered cluster ID.",
+		}
 	}
-	cls, ok, err := h.store.GetCluster(r.Context(), req.ClusterID)
+	cls, ok, err := h.store.GetCluster(ctx, clusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "target cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
+	}
+	req.ClusterID = cls.ID
+
+	if opts.RequirePlanForDisagg && strings.TrimSpace(req.Preset) == PresetDisaggregated {
+		if strings.TrimSpace(req.PlanID) == "" {
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    "plan_required",
+				Field:   "plan_id",
+				Message: "disaggregated (dynamo-disagg) deployments require a frozen plan",
+				Hint:    "Call deployment_plan first and pass plan_id and expected_digest to deployment_create.",
+			}
+		}
+		if strings.TrimSpace(req.ExpectedDigest) == "" {
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    "plan_required",
+				Field:   "expected_digest",
+				Message: "disaggregated (dynamo-disagg) deployments require expected_digest matching the frozen plan",
+				Hint:    "Pass plan_digest returned by deployment_plan as expected_digest.",
+			}
+		}
 	}
 
 	var loadedPlan *store.DeploymentPlan
 	if planID := strings.TrimSpace(req.PlanID); planID != "" {
-		plan, found, err := h.store.GetDeploymentPlan(r.Context(), planID)
+		plan, found, err := h.store.GetDeploymentPlan(ctx, planID)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusInternalServerError,
+				Code:    "store_error",
+				Message: err.Error(),
+			}
 		}
 		if !found || plan.ClusterID != cls.ID || time.Now().UTC().After(plan.ExpiresAt) {
-			httpx.WriteError(w, http.StatusConflict, "plan_stale", "deployment plan is missing, expired, or targets a different cluster")
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    "plan_stale",
+				Field:   "plan_id",
+				Message: "deployment plan is missing, expired, or targets a different cluster",
+				Hint:    "Call deployment_plan again to generate a fresh plan_id and plan_digest.",
+			}
 		}
 		if expected := strings.TrimSpace(req.ExpectedDigest); expected != "" && expected != plan.Digest {
-			httpx.WriteError(w, http.StatusConflict, "plan_stale", "deployment plan digest does not match expectedDigest")
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    "plan_stale",
+				Field:   "expected_digest",
+				Message: "deployment plan digest does not match expectedDigest",
+				Hint:    "Call deployment_plan again to generate a fresh plan_id and plan_digest.",
+			}
 		}
 		loadedPlan = &plan
 		if strings.TrimSpace(req.Model) == "" && strings.TrimSpace(plan.RequestJSON) != "" {
+			origName := strings.TrimSpace(req.Name)
+			origPreset := strings.TrimSpace(req.Preset)
 			var hydrated CreateDeploymentRequest
 			if err := json.Unmarshal([]byte(plan.RequestJSON), &hydrated); err != nil {
-				httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-				return
+				return DeploymentCreateResponse{}, &APIError{
+					Status:  http.StatusInternalServerError,
+					Code:    "store_error",
+					Message: err.Error(),
+				}
 			}
 			hydrated.ClusterID = cls.ID
 			hydrated.PlanID = planID
 			hydrated.ExpectedDigest = req.ExpectedDigest
+			if origName != "" {
+				hydrated.Name = origName
+			}
+			if origPreset != "" {
+				hydrated.Preset = origPreset
+			}
 			req = hydrated
 		}
 	}
 
 	norm, err := normalizeDeploymentRequest(req)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentCreateResponse{}, err
 	}
-	vol, err := resolveModelCacheVolume(r.Context(), h.store, cls.ID, req.ModelCacheVolumeID)
+	if opts.RequirePlanForDisagg && norm.preset == PresetDisaggregated {
+		if strings.TrimSpace(req.PlanID) == "" {
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    "plan_required",
+				Field:   "plan_id",
+				Message: "disaggregated (dynamo-disagg) deployments require a frozen plan",
+				Hint:    "Call deployment_plan first and pass plan_id and expected_digest to deployment_create.",
+			}
+		}
+		if strings.TrimSpace(req.ExpectedDigest) == "" {
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    "plan_required",
+				Field:   "expected_digest",
+				Message: "disaggregated (dynamo-disagg) deployments require expected_digest matching the frozen plan",
+				Hint:    "Pass plan_digest returned by deployment_plan as expected_digest.",
+			}
+		}
+	}
+	vol, err := resolveModelCacheVolume(ctx, h.store, cls.ID, req.ModelCacheVolumeID)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentCreateResponse{}, err
 	}
 	req.ModelCacheVolume = vol
 
@@ -318,10 +445,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	unlock := h.lockCluster(cls.ID)
 	defer unlock()
 
-	existing, err := h.store.ListDeployments(r.Context())
+	existing, err := h.store.ListDeployments(ctx)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	nameSlug := sanitizeDNS(norm.name)
 	for _, d := range existing {
@@ -329,31 +459,50 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(d.Name), norm.name) || (nameSlug != "" && sanitizeDNS(d.Name) == nameSlug) {
-			httpx.WriteError(w, http.StatusConflict, "duplicate_deployment_name", fmt.Sprintf("deployment %q already exists in cluster %q", norm.name, cls.ID))
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    "duplicate_deployment_name",
+				Field:   "name",
+				Message: fmt.Sprintf("deployment %q already exists in cluster %q", norm.name, cls.ID),
+				Hint:    "Choose a different deployment name or inspect/delete the existing deployment referenced in conflict_state.",
+				ConflictState: &ConflictInfo{
+					ID:        d.ID,
+					Name:      d.Name,
+					Status:    d.Status,
+					Namespace: d.Namespace,
+				},
+			}
 		}
 	}
 
 	// Authoritative server-side VRAM/KV capacity validation before touching Kubernetes.
 	gpuMemGiB := req.GPUMemoryGiB
 	if gpuMemGiB == 0 {
-		gpuMemGiB = inferClusterGPUMemoryGiB(r.Context(), h.k8s, cls.Kubeconfig)
+		gpuMemGiB = inferClusterGPUMemoryGiB(ctx, h.k8s, cls.Kubeconfig)
 	}
 	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB))
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_capacity_request", err.Error())
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_capacity_request",
+			Message: err.Error(),
+		}
 	}
 	if !capRes.Valid {
 		issues := collectCapacityIssues(capRes)
-		httpx.WriteError(w, http.StatusUnprocessableEntity, "capacity_insufficient", strings.Join(issues, "; "))
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "capacity_insufficient",
+			Field:   "roles",
+			Message: strings.Join(issues, "; "),
+			Hint:    strings.Join(capRes.Recommendations, "; "),
+		}
 	}
 
 	// Run placement preflight gate before creating a namespace or applying the CR.
 	demands := roleDemandsFromNorm(norm)
 	summaryReplicas, summaryTP := preflightSummaryCounts(demands, norm)
-	preflight, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, k8s.PlacementPreflightRequest{
+	preflight, err := h.k8s.CheckPlacementPreflight(ctx, cls.Kubeconfig, k8s.PlacementPreflightRequest{
 		Replicas:           summaryReplicas,
 		TensorParallelSize: summaryTP,
 		RequireGPU:         true,
@@ -361,12 +510,20 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		RoleDemands:        demands,
 	})
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "placement_preflight_error", err.Error())
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "placement_preflight_error",
+			Message: err.Error(),
+		}
 	}
 	if preflight.FitsNow != nil && !*preflight.FitsNow {
-		httpx.WriteError(w, http.StatusUnprocessableEntity, "placement_preflight_failed", preflight.FitReason)
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "placement_preflight_failed",
+			Field:   "replicas",
+			Message: preflight.FitReason,
+			Hint:    "Run placement_probe or cluster_nodes_get to inspect healthy GPU capacity and adjust replicas or parallelism.",
+		}
 	}
 	if preflight.FitsNow == nil {
 		slog.Warn("deployment_preflight_unverified",
@@ -381,19 +538,26 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	req.RuntimeClassName = preflight.ResolvedRuntimeClass
 	rendered, err := RenderDynamoGraph(req, h.namespacePrefix)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentCreateResponse{}, err
 	}
 
 	if loadedPlan != nil {
 		currentDigest, err := ComputePlanDigest(req, rendered.Manifest)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "plan_digest_error", err.Error())
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusInternalServerError,
+				Code:    "plan_digest_error",
+				Message: err.Error(),
+			}
 		}
 		if currentDigest != loadedPlan.Digest {
-			httpx.WriteError(w, http.StatusConflict, "plan_stale", "deployment plan is stale: parameters or cluster state changed since plan creation")
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    "plan_stale",
+				Field:   "expected_digest",
+				Message: "deployment plan is stale: parameters or cluster state changed since plan creation",
+				Hint:    "Call deployment_plan again to generate a fresh plan_id and plan_digest.",
+			}
 		}
 	}
 
@@ -401,31 +565,36 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	target := k8s.ClusterTarget{ID: cls.ID, Kubeconfig: cls.Kubeconfig}
 	var claimedPool *k8s.NamespaceClaim
 	if h.poolMode == config.NamespacePoolModePool {
-		claim, err := h.k8s.AcquirePoolNamespace(r.Context(), cls.Kubeconfig, h.poolPrefix, cls.ID, depID, h.instanceID)
+		claim, err := h.k8s.AcquirePoolNamespace(ctx, cls.Kubeconfig, h.poolPrefix, cls.ID, depID, h.instanceID)
 		if err != nil {
-			httpx.WriteError(w, http.StatusBadGateway, "namespace_pool_error", redact.Sanitize(err.Error()))
-			return
+			return DeploymentCreateResponse{}, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "namespace_pool_error",
+				Message: redact.Sanitize(err.Error()),
+			}
 		}
 		claimedPool = &claim
 		rendered, err = RenderDynamoGraphInNamespace(req, claim.Namespace)
 		if err != nil {
-			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, claim)
-			writeDeploymentError(w, err)
-			return
+			_ = h.k8s.ReleasePoolNamespace(ctx, cls.Kubeconfig, claim)
+			return DeploymentCreateResponse{}, err
 		}
 	}
 
-	if err := h.k8s.ApplyManifest(r.Context(), target, rendered.Namespace, rendered.Manifest); err != nil {
+	if err := h.k8s.ApplyManifest(ctx, target, rendered.Namespace, rendered.Manifest); err != nil {
 		if claimedPool != nil {
-			_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo")
-			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, *claimedPool)
+			_ = h.k8s.DeleteDynamoDeployment(ctx, target, rendered.Namespace, "dynamo")
+			_ = h.k8s.ReleasePoolNamespace(ctx, cls.Kubeconfig, *claimedPool)
 		}
-		httpx.WriteError(w, http.StatusBadGateway, "apply_failed", redact.Sanitize(err.Error()))
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "apply_failed",
+			Message: redact.Sanitize(err.Error()),
+		}
 	}
 
 	status := "ready"
-	if crStatus, err := h.k8s.GetDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo"); err == nil && crStatus.Phase != "" {
+	if crStatus, err := h.k8s.GetDynamoDeployment(ctx, target, rendered.Namespace, "dynamo"); err == nil && crStatus.Phase != "" {
 		status = crStatus.Phase
 	}
 
@@ -448,13 +617,16 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		Manifest:           rendered.Manifest,
 		CreatedAt:          time.Now().UTC(),
 	}
-	if err := h.store.SaveDeployment(r.Context(), record); err != nil {
+	if err := h.store.SaveDeployment(ctx, record); err != nil {
 		if claimedPool != nil {
-			_ = h.k8s.DeleteDynamoDeployment(r.Context(), target, rendered.Namespace, "dynamo")
-			_ = h.k8s.ReleasePoolNamespace(r.Context(), cls.Kubeconfig, *claimedPool)
+			_ = h.k8s.DeleteDynamoDeployment(ctx, target, rendered.Namespace, "dynamo")
+			_ = h.k8s.ReleasePoolNamespace(ctx, cls.Kubeconfig, *claimedPool)
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentCreateResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	if claimedPool != nil {
 		h.setClaim(depID, *claimedPool)
@@ -467,6 +639,19 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	if len(preflight.Warnings) > 0 {
 		resp.Warnings = preflight.Warnings
 	}
+	return resp, nil
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req CreateDeploymentRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	resp, err := h.CreateDeployment(r.Context(), req, CreateOptions{RequirePlanForDisagg: false})
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusCreated, resp)
 }
 
@@ -477,108 +662,125 @@ func preflightReplicaCount(preset string, replicas int) int {
 	return replicas
 }
 
-func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+// GetDeploymentStatus returns live CR phase and readiness for a deployment.
+func (h *Handler) GetDeploymentStatus(ctx context.Context, id string) (k8s.DynamoDeploymentStatus, error) {
+	rec, err := h.GetDeployment(ctx, id)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
+		return k8s.DynamoDeploymentStatus{}, err
 	}
 	if rec.Status == "deleting" {
-		httpx.WriteJSON(w, http.StatusOK, k8s.DynamoDeploymentStatus{
+		return k8s.DynamoDeploymentStatus{
 			Name:      "dynamo",
 			Namespace: rec.Namespace,
 			Phase:     "deleting",
 			Ready:     false,
 			Message:   "deployment teardown in progress",
-		})
-		return
+		}, nil
 	}
 	if rec.Status == "delete_failed" {
 		msg := h.getDeleteError(rec.ID)
 		if msg == "" {
 			msg = "deployment teardown failed"
 		}
-		httpx.WriteJSON(w, http.StatusOK, k8s.DynamoDeploymentStatus{
+		return k8s.DynamoDeploymentStatus{
 			Name:      "dynamo",
 			Namespace: rec.Namespace,
 			Phase:     "delete_failed",
 			Ready:     false,
 			Message:   msg,
-		})
-		return
+		}, nil
 	}
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return k8s.DynamoDeploymentStatus{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	target := k8s.ClusterTarget{ID: rec.ClusterID, Kubeconfig: cls.Kubeconfig}
-	crStatus, err := h.k8s.GetDynamoDeployment(r.Context(), target, rec.Namespace, "dynamo")
+	crStatus, err := h.k8s.GetDynamoDeployment(ctx, target, rec.Namespace, "dynamo")
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "status_failed", err.Error())
-		return
+		return k8s.DynamoDeploymentStatus{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "status_failed",
+			Message: err.Error(),
+		}
 	}
 	if crStatus.Phase != "" && crStatus.Phase != rec.Status {
 		rec.Status = crStatus.Phase
-		_ = h.store.SaveDeployment(r.Context(), rec)
+		_ = h.store.SaveDeployment(ctx, rec)
+	}
+	return crStatus, nil
+}
+
+func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
+	crStatus, err := h.GetDeploymentStatus(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, crStatus)
 }
 
-func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	initial, ok, err := h.store.GetDeployment(r.Context(), id)
+// DeleteDeployment performs concurrent-safe timeout-bounded teardown, returning 200 deleted or 202 deleting.
+func (h *Handler) DeleteDeployment(ctx context.Context, id string) (DeleteDeploymentResponse, int, error) {
+	initial, err := h.GetDeployment(ctx, id)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteDeploymentResponse{}, 0, err
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
-	}
+	depID := initial.ID
 
 	unlock := h.lockCluster(initial.ClusterID)
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+	rec, ok, err := h.store.GetDeployment(ctx, depID)
 	if err != nil {
 		unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteDeploymentResponse{}, 0, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	if !ok {
 		unlock()
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
+		return DeleteDeploymentResponse{}, 0, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "deployment_not_found",
+			Field:   "deployment_id",
+			Message: "deployment not found",
+			Hint:    "Call deployment_list to verify active deployment IDs.",
+		}
 	}
 	if rec.Status == "deleting" {
 		unlock()
-		httpx.WriteJSON(w, http.StatusAccepted, DeleteDeploymentResponse{
+		return DeleteDeploymentResponse{
 			Deleted: false,
-			ID:      id,
+			ID:      depID,
 			Status:  "deleting",
 			Message: "deployment teardown continuing in background",
-		})
-		return
+		}, http.StatusAccepted, nil
 	}
 
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
 	if err != nil {
 		unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteDeploymentResponse{}, 0, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
 	rec.Status = "deleting"
-	if err := h.store.SaveDeployment(r.Context(), rec); err != nil {
+	if err := h.store.SaveDeployment(ctx, rec); err != nil {
 		unlock()
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeleteDeploymentResponse{}, 0, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
-	h.clearDeleteError(id)
+	h.clearDeleteError(depID)
 
 	var poolClaim *k8s.NamespaceClaim
 	if h.isPoolNamespace(rec.Namespace) {
@@ -663,24 +865,44 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	select {
 	case teardownErr := <-doneCh:
 		if teardownErr != nil {
-			httpx.WriteError(w, http.StatusBadGateway, "cleanup_failed", teardownErr.Error())
-			return
+			return DeleteDeploymentResponse{}, 0, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "cleanup_failed",
+				Message: teardownErr.Error(),
+			}
 		}
-		httpx.WriteJSON(w, http.StatusOK, DeleteDeploymentResponse{
+		return DeleteDeploymentResponse{
 			Deleted: true,
-			ID:      id,
+			ID:      depID,
 			Status:  "deleted",
-		})
+		}, http.StatusOK, nil
 	case <-timer.C:
-		httpx.WriteJSON(w, http.StatusAccepted, DeleteDeploymentResponse{
+		return DeleteDeploymentResponse{
 			Deleted: false,
-			ID:      id,
+			ID:      depID,
 			Status:  "deleting",
 			Message: "deployment teardown continuing in background",
-		})
-	case <-r.Context().Done():
-		// Client disconnected; background goroutine continues to completion.
+		}, http.StatusAccepted, nil
+	case <-ctx.Done():
+		return DeleteDeploymentResponse{
+			Deleted: false,
+			ID:      depID,
+			Status:  "deleting",
+			Message: "deployment teardown continuing in background",
+		}, http.StatusAccepted, ctx.Err()
 	}
+}
+
+func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	resp, status, err := h.DeleteDeployment(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		writeDeploymentError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, status, resp)
 }
 
 func newID(prefix string) string {

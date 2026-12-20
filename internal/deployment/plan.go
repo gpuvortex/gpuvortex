@@ -155,45 +155,63 @@ func (h *Handler) EstimateCapacity(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
-func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
-	var req CreateDeploymentRequest
-	if !httpx.DecodeJSON(w, r, &req) {
-		return
+// PlanDeployment validates roles/capacity/evaluation mode, runs preflight, freezes and persists a 30m TTL plan.
+func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentRequest) (DeploymentPlanResponse, error) {
+	clusterID := strings.TrimSpace(req.ClusterID)
+	if clusterID == "" {
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "cluster_id",
+			Message: "cluster_id is required",
+			Hint:    "Call cluster_list to select a registered cluster ID.",
+		}
 	}
-	cls, ok, err := h.store.GetCluster(r.Context(), req.ClusterID)
+	cls, ok, err := h.store.GetCluster(ctx, clusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "target cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
 	}
+	req.ClusterID = cls.ID
+
 	norm, err := normalizeDeploymentRequest(req)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentPlanResponse{}, err
 	}
-	vol, err := resolveModelCacheVolume(r.Context(), h.store, cls.ID, req.ModelCacheVolumeID)
+	vol, err := resolveModelCacheVolume(ctx, h.store, cls.ID, req.ModelCacheVolumeID)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentPlanResponse{}, err
 	}
 	req.ModelCacheVolume = vol
 
 	gpuMemGiB := req.GPUMemoryGiB
 	if gpuMemGiB == 0 {
-		gpuMemGiB = inferClusterGPUMemoryGiB(r.Context(), h.k8s, cls.Kubeconfig)
+		gpuMemGiB = inferClusterGPUMemoryGiB(ctx, h.k8s, cls.Kubeconfig)
 	}
 	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB))
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_capacity_request", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_capacity_request",
+			Message: err.Error(),
+		}
 	}
 
 	demands := roleDemandsFromNorm(norm)
 	summaryReplicas, summaryTP := preflightSummaryCounts(demands, norm)
-	preflight, err := h.k8s.CheckPlacementPreflight(r.Context(), cls.Kubeconfig, k8s.PlacementPreflightRequest{
+	preflight, err := h.k8s.CheckPlacementPreflight(ctx, cls.Kubeconfig, k8s.PlacementPreflightRequest{
 		Replicas:           summaryReplicas,
 		TensorParallelSize: summaryTP,
 		RequireGPU:         true,
@@ -201,21 +219,26 @@ func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
 		RoleDemands:        demands,
 	})
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadGateway, "placement_preflight_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "placement_preflight_error",
+			Message: err.Error(),
+		}
 	}
 
 	req.Tolerations = preflight.AutoTolerations
 	req.RuntimeClassName = preflight.ResolvedRuntimeClass
 	rendered, err := RenderDynamoGraph(req, h.namespacePrefix)
 	if err != nil {
-		writeDeploymentError(w, err)
-		return
+		return DeploymentPlanResponse{}, err
 	}
 	digest, err := ComputePlanDigest(req, rendered.Manifest)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "plan_digest_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "plan_digest_error",
+			Message: err.Error(),
+		}
 	}
 
 	storedReq := req
@@ -225,18 +248,27 @@ func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
 	storedReq.ModelCacheVolume = nil
 	reqJSON, err := json.Marshal(storedReq)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	preflightJSON, err := json.Marshal(preflight)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 	capacityJSON, err := json.Marshal(capRes)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
 	now := time.Now().UTC()
@@ -251,9 +283,12 @@ func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(planTTL),
 	}
-	if err := h.store.CreateDeploymentPlan(r.Context(), plan); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+	if err := h.store.CreateDeploymentPlan(ctx, plan); err != nil {
+		return DeploymentPlanResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
 	warnings := make([]string, 0, len(preflight.Warnings)+2)
@@ -274,6 +309,19 @@ func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(warnings) > 0 {
 		resp.Warnings = warnings
+	}
+	return resp, nil
+}
+
+func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {
+	var req CreateDeploymentRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	resp, err := h.PlanDeployment(r.Context(), req)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }

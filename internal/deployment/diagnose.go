@@ -4,6 +4,7 @@
 package deployment
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -62,27 +63,24 @@ type DeploymentDiagnoseResponse struct {
 	Truncated     bool                       `json:"truncated"`
 }
 
-// Diagnose inspects live pod states and cluster events for a deployment with RBAC degradation and redaction.
-func (h *Handler) Diagnose(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+// DiagnoseDeployment inspects live pod states and cluster events for a deployment with RBAC degradation and redaction.
+func (h *Handler) DiagnoseDeployment(ctx context.Context, id string) (DeploymentDiagnoseResponse, error) {
+	rec, err := h.GetDeployment(ctx, id)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentDiagnoseResponse{}, err
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
-	}
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return DeploymentDiagnoseResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
 	warnings := []string{}
 	target := k8s.ClusterTarget{ID: rec.ClusterID, Kubeconfig: cls.Kubeconfig}
-	crStatus, err := h.k8s.GetDynamoDeployment(r.Context(), target, rec.Namespace, "dynamo")
+	crStatus, err := h.k8s.GetDynamoDeployment(ctx, target, rec.Namespace, "dynamo")
 	if err != nil {
 		crStatus = k8s.DynamoDeploymentStatus{
 			Name:      "dynamo",
@@ -100,93 +98,204 @@ func (h *Handler) Diagnose(w http.ResponseWriter, r *http.Request) {
 		crStatus.Message = redact.Sanitize(crStatus.Message)
 	}
 
-	pods, err := h.k8s.ListPods(r.Context(), cls.Kubeconfig, rec.Namespace)
+	pods, err := h.k8s.ListPods(ctx, cls.Kubeconfig, rec.Namespace)
 	if err != nil {
 		if k8s.IsForbiddenError(err) {
 			pods = []k8s.PodDiagnostic{}
 			warnings = append(warnings, "pod listing restricted by Kubernetes RBAC (403 Forbidden)")
 		} else {
-			httpx.WriteError(w, http.StatusBadGateway, "diagnose_pods_failed", err.Error())
-			return
+			return DeploymentDiagnoseResponse{}, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "diagnose_pods_failed",
+				Message: err.Error(),
+			}
 		}
 	}
 
-	events, err := h.k8s.ListEvents(r.Context(), cls.Kubeconfig, rec.Namespace)
+	events, err := h.k8s.ListEvents(ctx, cls.Kubeconfig, rec.Namespace)
 	if err != nil {
 		if k8s.IsForbiddenError(err) {
 			events = []k8s.ClusterEvent{}
 			warnings = append(warnings, "event listing restricted by Kubernetes RBAC (403 Forbidden)")
 		} else {
-			httpx.WriteError(w, http.StatusBadGateway, "diagnose_events_failed", err.Error())
-			return
+			return DeploymentDiagnoseResponse{}, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "diagnose_events_failed",
+				Message: err.Error(),
+			}
 		}
 	}
 
-	resp := buildDiagnosticsResponse(rec.ID, rec.Name, rec.Namespace, crStatus, pods, events, warnings)
-	httpx.WriteJSON(w, http.StatusOK, resp)
+	return buildDiagnosticsResponse(rec.ID, rec.Name, rec.Namespace, crStatus, pods, events, warnings), nil
 }
 
-// Logs streams bounded, redacted logs for a specified or automatically selected unhealthy pod.
-func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+// InspectDeploymentPodsAndEvents fetches, redacts, and budgets optional live pods/events for deployment_get.
+func (h *Handler) InspectDeploymentPodsAndEvents(ctx context.Context, id string, includePods, includeEvents bool) ([]k8s.PodDiagnostic, []k8s.ClusterEvent, []string, bool, error) {
+	if !includePods && !includeEvents {
+		return nil, nil, nil, false, nil
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
-	}
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	rec, err := h.GetDeployment(ctx, id)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return nil, nil, nil, false, err
+	}
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
+	if err != nil {
+		return nil, nil, nil, false, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
-	q := r.URL.Query()
-	podName := strings.TrimSpace(q.Get("pod"))
-	container := strings.TrimSpace(q.Get("container"))
+	var (
+		rawPods   []k8s.PodDiagnostic
+		rawEvents []k8s.ClusterEvent
+		warnings  []string
+	)
+	if includePods {
+		pods, err := h.k8s.ListPods(ctx, cls.Kubeconfig, rec.Namespace)
+		if err != nil {
+			if k8s.IsForbiddenError(err) {
+				rawPods = []k8s.PodDiagnostic{}
+				warnings = append(warnings, "pod listing restricted by Kubernetes RBAC (403 Forbidden)")
+			} else {
+				return nil, nil, nil, false, &APIError{
+					Status:  http.StatusBadGateway,
+					Code:    "list_pods_failed",
+					Message: err.Error(),
+				}
+			}
+		} else {
+			rawPods = pods
+		}
+	}
+	if includeEvents {
+		events, err := h.k8s.ListEvents(ctx, cls.Kubeconfig, rec.Namespace)
+		if err != nil {
+			if k8s.IsForbiddenError(err) {
+				rawEvents = []k8s.ClusterEvent{}
+				warnings = append(warnings, "event listing restricted by Kubernetes RBAC (403 Forbidden)")
+			} else {
+				return nil, nil, nil, false, &APIError{
+					Status:  http.StatusBadGateway,
+					Code:    "list_events_failed",
+					Message: err.Error(),
+				}
+			}
+		} else {
+			rawEvents = events
+		}
+	}
+
+	pods := make([]k8s.PodDiagnostic, len(rawPods))
+	for i, p := range rawPods {
+		pod := p
+		pod.Containers = make([]k8s.ContainerDiagnostic, len(p.Containers))
+		for j, c := range p.Containers {
+			c.Message = redact.Sanitize(c.Message)
+			pod.Containers[j] = c
+		}
+		pod.Conditions = make([]k8s.PodCondition, len(p.Conditions))
+		for j, cond := range p.Conditions {
+			cond.Message = redact.Sanitize(cond.Message)
+			pod.Conditions[j] = cond
+		}
+		pods[i] = pod
+	}
+	events := make([]k8s.ClusterEvent, len(rawEvents))
+	for i, e := range rawEvents {
+		ev := e
+		ev.Message = redact.Sanitize(ev.Message)
+		events[i] = ev
+	}
+	var highlights []DiagnosticHighlight
+	truncated := enforceDiagnosticBudget(&highlights, &pods, &events, MaxDiagnosticBudgetBytes)
+	if !includePods {
+		pods = nil
+	}
+	if !includeEvents {
+		events = nil
+	}
+	return pods, events, warnings, truncated, nil
+}
+
+// GetDeploymentLogs fetches bounded, redacted pod logs for a deployment.
+func (h *Handler) GetDeploymentLogs(ctx context.Context, id string, req LogsRequest) (k8s.PodLogResponse, error) {
+	rec, err := h.GetDeployment(ctx, id)
+	if err != nil {
+		return k8s.PodLogResponse{}, err
+	}
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
+	if err != nil {
+		return k8s.PodLogResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+
+	podName := strings.TrimSpace(req.Pod)
+	container := strings.TrimSpace(req.Container)
 
 	tailLines := k8s.DefaultPodLogTailLines
-	if rawTail := strings.TrimSpace(q.Get("tailLines")); rawTail != "" {
-		v, err := strconv.ParseInt(rawTail, 10, 64)
-		if err != nil || v <= 0 {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_query", "tailLines must be a positive integer")
-			return
+	if req.TailLines < 0 {
+		return k8s.PodLogResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_query",
+			Field:   "tail_lines",
+			Message: "tailLines must be a positive integer",
+			Hint:    "Omit tail_lines for default (200) or provide a positive integer up to 2000.",
 		}
-		if v > k8s.MaxPodLogTailLines {
-			v = k8s.MaxPodLogTailLines
+	}
+	if req.TailLines > 0 {
+		tailLines = req.TailLines
+		if tailLines > k8s.MaxPodLogTailLines {
+			tailLines = k8s.MaxPodLogTailLines
 		}
-		tailLines = v
 	}
 
 	limitBytes := k8s.MaxPodLogBytes
-	if rawLimit := strings.TrimSpace(q.Get("limitBytes")); rawLimit != "" {
-		v, err := strconv.ParseInt(rawLimit, 10, 64)
-		if err != nil || v <= 0 {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_query", "limitBytes must be a positive integer")
-			return
+	if req.LimitBytes < 0 {
+		return k8s.PodLogResponse{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_query",
+			Field:   "limit_bytes",
+			Message: "limitBytes must be a positive integer",
+			Hint:    "Omit limit_bytes for default (65536) or provide a positive integer up to 65536.",
 		}
-		if v > k8s.MaxPodLogBytes {
-			v = k8s.MaxPodLogBytes
+	}
+	if req.LimitBytes > 0 {
+		limitBytes = req.LimitBytes
+		if limitBytes > k8s.MaxPodLogBytes {
+			limitBytes = k8s.MaxPodLogBytes
 		}
-		limitBytes = v
 	}
 
 	if podName == "" {
-		pods, err := h.k8s.ListPods(r.Context(), cls.Kubeconfig, rec.Namespace)
+		pods, err := h.k8s.ListPods(ctx, cls.Kubeconfig, rec.Namespace)
 		if err != nil {
 			if k8s.IsForbiddenError(err) {
-				httpx.WriteError(w, http.StatusForbidden, "rbac_forbidden", "insufficient Kubernetes RBAC permission to list pods")
-				return
+				return k8s.PodLogResponse{}, &APIError{
+					Status:  http.StatusForbidden,
+					Code:    "rbac_forbidden",
+					Message: "insufficient Kubernetes RBAC permission to list pods",
+					Hint:    "Grant pod list permission or specify pod explicitly.",
+				}
 			}
-			httpx.WriteError(w, http.StatusBadGateway, "list_pods_failed", err.Error())
-			return
+			return k8s.PodLogResponse{}, &APIError{
+				Status:  http.StatusBadGateway,
+				Code:    "list_pods_failed",
+				Message: err.Error(),
+			}
 		}
 		if len(pods) == 0 {
-			httpx.WriteError(w, http.StatusNotFound, "pod_not_found", "no pods found in deployment namespace")
-			return
+			return k8s.PodLogResponse{}, &APIError{
+				Status:  http.StatusNotFound,
+				Code:    "pod_not_found",
+				Field:   "pod",
+				Message: "no pods found in deployment namespace",
+				Hint:    "Check deployment_diagnose to verify pod scheduling status.",
+			}
 		}
 		selected := selectPreferredLogPod(pods)
 		podName = selected.Name
@@ -195,16 +304,65 @@ func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	logRes, err := h.k8s.GetPodLogs(r.Context(), cls.Kubeconfig, rec.Namespace, podName, container, tailLines, limitBytes)
+	logRes, err := h.k8s.GetPodLogs(ctx, cls.Kubeconfig, rec.Namespace, podName, container, tailLines, limitBytes)
 	if err != nil {
 		if k8s.IsForbiddenError(err) {
-			httpx.WriteError(w, http.StatusForbidden, "rbac_forbidden", "insufficient Kubernetes RBAC permission to read pod logs")
-			return
+			return k8s.PodLogResponse{}, &APIError{
+				Status:  http.StatusForbidden,
+				Code:    "rbac_forbidden",
+				Message: "insufficient Kubernetes RBAC permission to read pod logs",
+			}
 		}
-		httpx.WriteError(w, http.StatusBadGateway, "pod_logs_failed", err.Error())
+		return k8s.PodLogResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "pod_logs_failed",
+			Message: err.Error(),
+		}
+	}
+	logRes.Content = redact.Sanitize(logRes.Content)
+	logRes.Bytes = len(logRes.Content)
+	logRes.UntrustedText = true
+	return logRes, nil
+}
+
+// Diagnose inspects live pod states and cluster events for a deployment with RBAC degradation and redaction.
+func (h *Handler) Diagnose(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.DiagnoseDeployment(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDeploymentError(w, err)
 		return
 	}
-	logRes.UntrustedText = true
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// Logs streams bounded, redacted logs for a specified or automatically selected unhealthy pod.
+func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	req := LogsRequest{
+		Pod:       strings.TrimSpace(q.Get("pod")),
+		Container: strings.TrimSpace(q.Get("container")),
+	}
+	if rawTail := strings.TrimSpace(q.Get("tailLines")); rawTail != "" {
+		v, err := strconv.ParseInt(rawTail, 10, 64)
+		if err != nil || v <= 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_query", "tailLines must be a positive integer")
+			return
+		}
+		req.TailLines = v
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limitBytes")); rawLimit != "" {
+		v, err := strconv.ParseInt(rawLimit, 10, 64)
+		if err != nil || v <= 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_query", "limitBytes must be a positive integer")
+			return
+		}
+		req.LimitBytes = v
+	}
+	logRes, err := h.GetDeploymentLogs(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, logRes)
 }
 

@@ -20,10 +20,11 @@ const (
 	ErrCodeScopeRequired = "scope_required"
 )
 
-// SafetyError describes a guardrail violation with a structured error code and remediation hint.
+// SafetyError describes a guardrail violation with a structured error code, field, and remediation hint.
 type SafetyError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Field   string `json:"field,omitempty"`
 	Hint    string `json:"hint,omitempty"`
 }
 
@@ -52,6 +53,7 @@ func scanValueForSecrets(val any, path string) error {
 			return &SafetyError{
 				Code:    ErrCodeSecretInArgument,
 				Message: fmt.Sprintf("argument %s appears to contain a plaintext secret", path),
+				Field:   path,
 				Hint:    "Pass a Kubernetes Secret name reference instead of raw credentials",
 			}
 		}
@@ -75,6 +77,7 @@ func scanValueForSecrets(val any, path string) error {
 					return &SafetyError{
 						Code:    ErrCodeSecretInArgument,
 						Message: fmt.Sprintf("argument %s assigns a value to sensitive key %q", childPath, k),
+						Field:   childPath,
 						Hint:    "Pass a Kubernetes Secret name reference instead of raw credentials",
 					}
 				}

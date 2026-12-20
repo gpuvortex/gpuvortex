@@ -70,7 +70,9 @@ func validateEvaluationAutoscaling(req CreateDeploymentRequest) error {
 		return &APIError{
 			Status:  http.StatusUnprocessableEntity,
 			Code:    "autoscaling_disabled_for_evaluation",
+			Field:   "autoscaling.enabled",
 			Message: "autoscaling must be disabled when evaluationMode is enabled",
+			Hint:    "Set autoscaling.enabled to false or disable evaluationMode before planning or deploying.",
 		}
 	}
 	return nil

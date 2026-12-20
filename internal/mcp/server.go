@@ -12,7 +12,10 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/gpuvortex/gpuvortex/internal/cluster"
+	"github.com/gpuvortex/gpuvortex/internal/deployment"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
+	"github.com/gpuvortex/gpuvortex/internal/storage"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
@@ -24,23 +27,33 @@ type BuildInfo struct {
 
 // Options configures a stateless MCP Server instance.
 type Options struct {
-	Store     store.Store
-	K8s       k8s.ClusterClient
-	Profiles  []string
-	BuildInfo BuildInfo
-	Logger    *slog.Logger
+	Store               store.Store
+	K8s                 k8s.ClusterClient
+	Profiles            []string
+	StoragePathPrefixes []string
+	StorageNamespace    string
+	DeploymentOptions   deployment.Options
+	Clusters            *cluster.Handler
+	Deployments         *deployment.Handler
+	Storage             *storage.Handler
+	BuildInfo           BuildInfo
+	Logger              *slog.Logger
 }
 
 // Server dispatches stateless MCP JSON-RPC 2.0 requests over HTTP or stdio.
 type Server struct {
-	registry  *Registry
-	store     store.Store
-	k8s       k8s.ClusterClient
-	buildInfo BuildInfo
-	logger    *slog.Logger
+	registry            *Registry
+	store               store.Store
+	k8s                 k8s.ClusterClient
+	clusters            *cluster.Handler
+	deployments         *deployment.Handler
+	storage             *storage.Handler
+	storagePathPrefixes []string
+	buildInfo           BuildInfo
+	logger              *slog.Logger
 }
 
-// NewServer constructs an MCP Server and registers the built-in core tools.
+// NewServer constructs an MCP Server and registers the built-in core and storage tools.
 func NewServer(opts Options) *Server {
 	info := opts.BuildInfo
 	if strings.TrimSpace(info.Version) == "" {
@@ -49,13 +62,37 @@ func NewServer(opts Options) *Server {
 	if strings.TrimSpace(info.Commit) == "" {
 		info.Commit = "dev"
 	}
+	clusters := opts.Clusters
+	if clusters == nil && opts.Store != nil && opts.K8s != nil {
+		clusters = cluster.NewHandler(opts.Store, opts.K8s)
+	}
+	deployments := opts.Deployments
+	if deployments == nil && opts.Store != nil && opts.K8s != nil {
+		depOpts := opts.DeploymentOptions
+		if strings.TrimSpace(depOpts.StorageNamespace) == "" {
+			depOpts.StorageNamespace = opts.StorageNamespace
+		}
+		deployments = deployment.NewHandlerWithOptions(opts.Store, opts.K8s, depOpts)
+	}
+	stg := opts.Storage
+	if stg == nil && opts.Store != nil && opts.K8s != nil {
+		stgNS := strings.TrimSpace(opts.StorageNamespace)
+		if stgNS == "" {
+			stgNS = strings.TrimSpace(opts.DeploymentOptions.StorageNamespace)
+		}
+		stg = storage.NewHandler(opts.Store, opts.K8s, stgNS)
+	}
 	reg := NewRegistry(opts.Profiles)
 	s := &Server{
-		registry:  reg,
-		store:     opts.Store,
-		k8s:       opts.K8s,
-		buildInfo: info,
-		logger:    opts.Logger,
+		registry:            reg,
+		store:               opts.Store,
+		k8s:                 opts.K8s,
+		clusters:            clusters,
+		deployments:         deployments,
+		storage:             stg,
+		storagePathPrefixes: normalizeStoragePrefixes(opts.StoragePathPrefixes),
+		buildInfo:           info,
+		logger:              opts.Logger,
 	}
 	_ = s.registry.Register(ToolDefinition{
 		Profile: ProfileCore,
@@ -84,6 +121,9 @@ func NewServer(opts Options) *Server {
 			}), nil
 		},
 	})
+	s.registerClusterTools()
+	s.registerDeploymentTools()
+	s.registerStorageTools()
 	return s
 }
 
@@ -163,7 +203,7 @@ func (s *Server) handleToolCall(ctx context.Context, req Request) *Response {
 	if err := ValidateArgumentsNoSecrets(params.Arguments); err != nil {
 		var se *SafetyError
 		if errors.As(err, &se) {
-			return newResultResponse(req.ID, ToolErrorResult(se.Code, se.Message, se.Hint))
+			return newResultResponse(req.ID, ToolErrorResultWithField(se.Code, se.Message, se.Field, se.Hint))
 		}
 		return newErrorResponse(req.ID, ErrCodeInvalidParams, "invalid tool arguments", nil)
 	}
@@ -171,7 +211,7 @@ func (s *Server) handleToolCall(ctx context.Context, req Request) *Response {
 	if !s.registry.IsProfileEnabled(def.Profile) {
 		msg := fmt.Sprintf("tool %q requires MCP profile %q which is not enabled", def.Spec.Name, def.Profile)
 		hint := fmt.Sprintf("Enable profile %q via GPUVORTEX_MCP_PROFILES", def.Profile)
-		return newResultResponse(req.ID, ToolErrorResult(ErrCodeScopeRequired, msg, hint))
+		return newResultResponse(req.ID, ToolErrorResultWithField(ErrCodeScopeRequired, msg, "profile", hint))
 	}
 
 	res, err := def.Handler(ctx, params.Arguments)

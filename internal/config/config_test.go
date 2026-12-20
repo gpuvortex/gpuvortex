@@ -27,6 +27,7 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	t.Setenv("GPUVORTEX_AIPERF_IMAGE", "")
 	t.Setenv("GPUVORTEX_SIMULATION_DATA_DIR", "")
 	t.Setenv("GPUVORTEX_MCP_PROFILES", "")
+	t.Setenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES", "")
 	t.Setenv("GPUVORTEX_CORS_ORIGINS", "")
 
 	cfg, err := LoadFromArgs(nil)
@@ -56,6 +57,9 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	}
 	if len(cfg.MCPProfiles) != 1 || cfg.MCPProfiles[0] != MCPProfileCore {
 		t.Fatalf("unexpected default MCPProfiles: %+v", cfg.MCPProfiles)
+	}
+	if len(cfg.MCPStoragePathPrefixes) != 0 {
+		t.Fatalf("expected empty default MCPStoragePathPrefixes, got %+v", cfg.MCPStoragePathPrefixes)
 	}
 	if len(cfg.CORSOrigins) != 0 {
 		t.Fatalf("expected empty default CORSOrigins, got %+v", cfg.CORSOrigins)
@@ -314,6 +318,7 @@ func TestLoadMCPProfilesAndCORSOrigins(t *testing.T) {
 
 	// Reject malformed profiles and unsafe/malformed CORS origins.
 	t.Setenv("GPUVORTEX_MCP_PROFILES", "")
+	t.Setenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES", "")
 	t.Setenv("GPUVORTEX_CORS_ORIGINS", "")
 	if _, err := LoadFromArgs([]string{"--mcp-profiles=,"}); err == nil {
 		t.Fatal("expected error for empty comma-only MCP profiles")
@@ -321,6 +326,36 @@ func TestLoadMCPProfilesAndCORSOrigins(t *testing.T) {
 	for _, badOrigin := range []string{"*", "https://a.example.com,*", "ftp://a.example.com", "https://a.example.com/path", "https://a.example.com?x=1", "not-a-url"} {
 		if _, err := LoadFromArgs([]string{"--cors-origins=" + badOrigin}); err == nil {
 			t.Fatalf("expected error for invalid CORS origin %q", badOrigin)
+		}
+	}
+}
+
+func TestLoadMCPStoragePathPrefixes(t *testing.T) {
+	t.Setenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES", " /mnt/models/, /data/cache, /mnt/models ")
+
+	cfg, err := LoadFromArgs(nil)
+	if err != nil {
+		t.Fatalf("LoadFromArgs storage prefixes env: %v", err)
+	}
+	want := []string{"/mnt/models", "/data/cache"}
+	if len(cfg.MCPStoragePathPrefixes) != len(want) || cfg.MCPStoragePathPrefixes[0] != want[0] || cfg.MCPStoragePathPrefixes[1] != want[1] {
+		t.Fatalf("expected prefixes %v, got %v", want, cfg.MCPStoragePathPrefixes)
+	}
+
+	// Flag override recovers from invalid env value.
+	t.Setenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES", "relative/path")
+	if _, err := LoadFromArgs(nil); err == nil {
+		t.Fatal("expected error for relative path prefix")
+	}
+	recovered, err := LoadFromArgs([]string{"--mcp-storage-path-prefixes=/var/gpuvortex/models/"})
+	if err != nil || len(recovered.MCPStoragePathPrefixes) != 1 || recovered.MCPStoragePathPrefixes[0] != "/var/gpuvortex/models" {
+		t.Fatalf("expected flag override to recover prefixes, got %v err=%v", recovered.MCPStoragePathPrefixes, err)
+	}
+
+	t.Setenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES", "")
+	for _, bad := range []string{",", "models", "/", "/mnt/../etc", "/mnt/a;rm", "/mnt/with space", "/mnt/$HOME"} {
+		if _, err := LoadFromArgs([]string{"--mcp-storage-path-prefixes=" + bad}); err == nil {
+			t.Fatalf("expected error for invalid storage path prefix %q", bad)
 		}
 	}
 }

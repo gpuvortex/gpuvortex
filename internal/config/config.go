@@ -79,6 +79,7 @@ type Config struct {
 	AIPerfImage                     string
 	SimulationDataDir               string
 	MCPProfiles                     []string
+	MCPStoragePathPrefixes          []string
 	CORSOrigins                     []string
 }
 
@@ -180,6 +181,10 @@ func Load() Config {
 	if err != nil {
 		mcpProfiles = []string{MCPProfileCore}
 	}
+	mcpStoragePathPrefixes, err := parseMCPStoragePathPrefixes(os.Getenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES"))
+	if err != nil {
+		mcpStoragePathPrefixes = nil
+	}
 	corsOrigins, err := parseCORSOrigins(os.Getenv("GPUVORTEX_CORS_ORIGINS"))
 	if err != nil {
 		corsOrigins = nil
@@ -214,6 +219,7 @@ func Load() Config {
 		AIPerfImage:                     aiperfImage,
 		SimulationDataDir:               simDataDir,
 		MCPProfiles:                     mcpProfiles,
+		MCPStoragePathPrefixes:          mcpStoragePathPrefixes,
 		CORSOrigins:                     corsOrigins,
 	}
 }
@@ -250,8 +256,10 @@ func LoadFromArgs(args []string) (Config, error) {
 	fs.StringVar(&cfg.AIPerfImage, "aiperf-image", cfg.AIPerfImage, "AIPerf container image for in-cluster simulations")
 	fs.StringVar(&cfg.SimulationDataDir, "simulation-data-dir", cfg.SimulationDataDir, "Restricted directory for copied simulation artifacts")
 	rawMCPProfiles := envOr("GPUVORTEX_MCP_PROFILES", MCPProfileCore)
+	rawMCPStoragePathPrefixes := os.Getenv("GPUVORTEX_MCP_STORAGE_PATH_PREFIXES")
 	rawCORSOrigins := os.Getenv("GPUVORTEX_CORS_ORIGINS")
 	fs.StringVar(&rawMCPProfiles, "mcp-profiles", rawMCPProfiles, "Comma-separated enabled MCP profiles: core,storage,estimate,simulation")
+	fs.StringVar(&rawMCPStoragePathPrefixes, "mcp-storage-path-prefixes", rawMCPStoragePathPrefixes, "Optional comma-separated absolute path prefixes allowed for local-disk volume creation via MCP")
 	fs.StringVar(&rawCORSOrigins, "cors-origins", rawCORSOrigins, "Optional comma-separated exact CORS origin allowlist")
 
 	if err := fs.Parse(args); err != nil {
@@ -367,6 +375,12 @@ func LoadFromArgs(args []string) (Config, error) {
 	}
 	cfg.MCPProfiles = mcpProfiles
 
+	mcpStoragePathPrefixes, err := parseMCPStoragePathPrefixes(rawMCPStoragePathPrefixes)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.MCPStoragePathPrefixes = mcpStoragePathPrefixes
+
 	corsOrigins, err := parseCORSOrigins(rawCORSOrigins)
 	if err != nil {
 		return Config{}, err
@@ -420,6 +434,50 @@ func parseMCPProfiles(raw string) ([]string, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("invalid MCP profiles %q: at least one profile name is required", raw)
+	}
+	return out, nil
+}
+
+func parseMCPStoragePathPrefixes(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if !strings.HasPrefix(p, "/") {
+			return nil, fmt.Errorf("invalid MCP storage path prefix %q: must be an absolute path", p)
+		}
+		if strings.ContainsAny(p, "\\ \t\r\n;$`|&()<>'\"") || strings.ContainsRune(p, '\x00') || strings.Contains(p, "..") {
+			return nil, fmt.Errorf("invalid MCP storage path prefix %q: contains forbidden characters or sequence", p)
+		}
+		for i := 0; i < len(p); i++ {
+			ch := p[i]
+			ok := (ch >= 'a' && ch <= 'z') ||
+				(ch >= 'A' && ch <= 'Z') ||
+				(ch >= '0' && ch <= '9') ||
+				ch == '/' || ch == '.' || ch == '_' || ch == '-'
+			if !ok {
+				return nil, fmt.Errorf("invalid MCP storage path prefix %q: contains disallowed character", p)
+			}
+		}
+		cleaned := filepath.Clean(p)
+		if cleaned == "/" || cleaned == "." {
+			return nil, fmt.Errorf("invalid MCP storage path prefix %q: root path is not allowed", p)
+		}
+		if _, exists := seen[cleaned]; !exists {
+			seen[cleaned] = struct{}{}
+			out = append(out, cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("invalid MCP storage path prefixes %q: at least one path prefix is required", raw)
 	}
 	return out, nil
 }

@@ -30,15 +30,39 @@ type DeploymentRoles = store.DeploymentRoles
 type AutoscalingConfig = store.AutoscalingConfig
 type PreviewDeploymentRequest = CreateDeploymentRequest
 
-// APIError carries an explicit HTTP status code and machine-readable error code.
+// ConflictInfo describes an existing deployment that caused a duplicate-name conflict.
+type ConflictInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Namespace string `json:"namespace"`
+}
+
+// APIError carries an explicit HTTP status code, machine-readable error code, optional field, hint, and conflict details.
 type APIError struct {
-	Status  int
-	Code    string
-	Message string
+	Status        int
+	Code          string
+	Message       string
+	Field         string
+	Hint          string
+	ConflictState *ConflictInfo
 }
 
 func (e *APIError) Error() string {
 	return e.Message
+}
+
+// CreateOptions controls policy gates during deployment creation.
+type CreateOptions struct {
+	RequirePlanForDisagg bool
+}
+
+// LogsRequest specifies bounded pod log fetch parameters.
+type LogsRequest struct {
+	Pod        string
+	Container  string
+	TailLines  int64
+	LimitBytes int64
 }
 
 // CreateDeploymentRequest specifies a DynamoGraphDeployment to render, plan, or deploy.

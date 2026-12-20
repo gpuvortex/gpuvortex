@@ -103,37 +103,40 @@ var sensitiveArgFlags = map[string]struct{}{
 	"--access_token":    {},
 }
 
-// GetRuntimeConfig returns the live or stored editable runtime configuration for a deployment.
-func (h *Handler) GetRuntimeConfig(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
+// GetDeploymentRuntimeConfig loads the live or stored editable runtime configuration for a deployment.
+func (h *Handler) GetDeploymentRuntimeConfig(ctx context.Context, id string) (RuntimeConfigResponse, error) {
+	rec, err := h.GetDeployment(ctx, id)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return RuntimeConfigResponse{}, err
 	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
-	}
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+		return RuntimeConfigResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
 	}
 
-	manifest, source, warnings := h.loadCurrentManifest(r.Context(), rec, cls)
+	manifest, source, warnings := h.loadCurrentManifest(ctx, rec, cls)
 	parsed, err := parseRuntimeConfigFromManifest(manifest, rec.Engine)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "manifest_parse_error", err.Error())
-		return
+		return RuntimeConfigResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "manifest_parse_error",
+			Message: err.Error(),
+		}
 	}
 	canonical, err := marshalCanonicalJSON(parsed.doc)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "manifest_encode_error", err.Error())
-		return
+		return RuntimeConfigResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "manifest_encode_error",
+			Message: err.Error(),
+		}
 	}
 
-	resp := RuntimeConfigResponse{
+	return RuntimeConfigResponse{
 		DeploymentID:     rec.ID,
 		Name:             rec.Name,
 		Namespace:        rec.Namespace,
@@ -145,8 +148,96 @@ func (h *Handler) GetRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 		ProtectedEnvKeys: parsed.protected,
 		Manifest:         canonical,
 		Warnings:         warnings,
+	}, nil
+}
+
+// GetRuntimeConfig returns the live or stored editable runtime configuration for a deployment.
+func (h *Handler) GetRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.GetDeploymentRuntimeConfig(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// PatchDeploymentRuntimeConfig validates, diffs, and optionally applies live runtime configuration edits.
+func (h *Handler) PatchDeploymentRuntimeConfig(ctx context.Context, id string, req RuntimeConfigPatchRequest) (RuntimeConfigPatchResponse, error) {
+	rec, err := h.GetDeployment(ctx, id)
+	if err != nil {
+		return RuntimeConfigPatchResponse{}, err
+	}
+	cls, _, err := h.store.GetCluster(ctx, rec.ClusterID)
+	if err != nil {
+		return RuntimeConfigPatchResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+
+	manifest, _, warnings := h.loadCurrentManifest(ctx, rec, cls)
+	res, updatedRoles, updatedReplicas, err := applyRuntimeConfigPatch(manifest, rec.Engine, req)
+	if err != nil {
+		return RuntimeConfigPatchResponse{}, err
+	}
+	res.Warnings = warnings
+
+	if req.DryRun {
+		res.DryRun = true
+		res.Applied = false
+		res.Manifest = ""
+		return res, nil
+	}
+
+	unlock := h.lockCluster(rec.ClusterID)
+	defer unlock()
+
+	if !res.Changed {
+		res.DryRun = false
+		res.Applied = false
+		res.Manifest = res.BeforeManifest
+		res.BeforeManifest = ""
+		res.AfterManifest = ""
+		return res, nil
+	}
+
+	patched, err := h.k8s.PatchDynamoDeployment(ctx, cls.Kubeconfig, rec.Namespace, "dynamo", []byte(res.AfterManifest))
+	if err != nil {
+		if k8s.IsForbiddenError(err) {
+			return RuntimeConfigPatchResponse{}, &APIError{
+				Status:  http.StatusForbidden,
+				Code:    "rbac_forbidden",
+				Message: "insufficient Kubernetes RBAC permission to patch deployment: " + err.Error(),
+			}
+		}
+		return RuntimeConfigPatchResponse{}, &APIError{
+			Status:  http.StatusBadGateway,
+			Code:    "patch_failed",
+			Message: err.Error(),
+		}
+	}
+
+	if strings.TrimSpace(patched) != "" {
+		rec.Manifest = patched
+	} else {
+		rec.Manifest = res.AfterManifest
+	}
+	applyRoleRecordUpdates(&rec, updatedRoles, updatedReplicas)
+	if err := h.store.SaveDeployment(ctx, rec); err != nil {
+		return RuntimeConfigPatchResponse{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+
+	res.DryRun = false
+	res.Applied = true
+	res.Manifest = rec.Manifest
+	res.BeforeManifest = ""
+	res.AfterManifest = ""
+	return res, nil
 }
 
 // PatchRuntimeConfig validates, diffs, and optionally applies live runtime configuration edits.
@@ -159,77 +250,11 @@ func (h *Handler) PatchRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("dryRun")), "true") {
 		req.DryRun = true
 	}
-
-	rec, ok, err := h.store.GetDeployment(r.Context(), id)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-	if !ok {
-		httpx.WriteError(w, http.StatusNotFound, "deployment_not_found", "deployment not found")
-		return
-	}
-	cls, _, err := h.store.GetCluster(r.Context(), rec.ClusterID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-
-	manifest, _, warnings := h.loadCurrentManifest(r.Context(), rec, cls)
-	res, updatedRoles, updatedReplicas, err := applyRuntimeConfigPatch(manifest, rec.Engine, req)
+	res, err := h.PatchDeploymentRuntimeConfig(r.Context(), id, req)
 	if err != nil {
 		writeDeploymentError(w, err)
 		return
 	}
-	res.Warnings = warnings
-
-	if req.DryRun {
-		res.DryRun = true
-		res.Applied = false
-		res.Manifest = ""
-		httpx.WriteJSON(w, http.StatusOK, res)
-		return
-	}
-
-	unlock := h.lockCluster(rec.ClusterID)
-	defer unlock()
-
-	if !res.Changed {
-		res.DryRun = false
-		res.Applied = false
-		res.Manifest = res.BeforeManifest
-		res.BeforeManifest = ""
-		res.AfterManifest = ""
-		httpx.WriteJSON(w, http.StatusOK, res)
-		return
-	}
-
-	patched, err := h.k8s.PatchDynamoDeployment(r.Context(), cls.Kubeconfig, rec.Namespace, "dynamo", []byte(res.AfterManifest))
-	if err != nil {
-		if k8s.IsForbiddenError(err) {
-			httpx.WriteError(w, http.StatusForbidden, "rbac_forbidden", "insufficient Kubernetes RBAC permission to patch deployment: "+err.Error())
-			return
-		}
-		httpx.WriteError(w, http.StatusBadGateway, "patch_failed", err.Error())
-		return
-	}
-
-	if strings.TrimSpace(patched) != "" {
-		rec.Manifest = patched
-	} else {
-		rec.Manifest = res.AfterManifest
-	}
-	applyRoleRecordUpdates(&rec, updatedRoles, updatedReplicas)
-	if err := h.store.SaveDeployment(r.Context(), rec); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
-	}
-
-	res.DryRun = false
-	res.Applied = true
-	res.Manifest = rec.Manifest
-	res.BeforeManifest = ""
-	res.AfterManifest = ""
 	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
@@ -346,28 +371,36 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_router_env",
+				Field:   "router_env",
 				Message: "routerEnv key cannot be empty",
+				Hint:    "Provide non-empty DYN_ROUTER_* environment variable names.",
 			}
 		}
 		if _, isProtected := globalProtected[key]; isProtected {
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusUnprocessableEntity,
 				Code:    "protected_env_immutable",
+				Field:   "router_env." + key,
 				Message: fmt.Sprintf("environment variable %q is Secret-backed (valueFrom) and cannot be modified or unset", key),
+				Hint:    "Update the backing Kubernetes Secret directly instead of patching this env var.",
 			}
 		}
 		if !strings.HasPrefix(key, "DYN_ROUTER_") {
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_router_env",
+				Field:   "router_env." + key,
 				Message: fmt.Sprintf("routerEnv key %q must start with DYN_ROUTER_", key),
+				Hint:    "Only DYN_ROUTER_* keys are permitted in router_env.",
 			}
 		}
 		if v != "" && (redact.ContainsPlaintextSecret(v) || redact.ContainsPlaintextSecret(key+"="+v) || redact.IsSensitiveEnvKey(key)) {
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusUnprocessableEntity,
 				Code:    "secret_in_runtime_config",
+				Field:   "router_env." + key,
 				Message: fmt.Sprintf("plaintext secret detected in routerEnv %q; use a Kubernetes Secret valueFrom reference instead", key),
+				Hint:    "Store credentials in a Kubernetes Secret and reference them via valueFrom.",
 			}
 		}
 		routerKeys = append(routerKeys, key)
@@ -394,7 +427,9 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "unknown_component",
+				Field:   "components." + rawKey,
 				Message: fmt.Sprintf("component %q does not exist in deployment manifest", rawKey),
+				Hint:    "Call deployment_get with include=[\"configuration\"] to inspect valid component names.",
 			}
 		}
 		patch := req.Components[rawKey]
@@ -408,21 +443,27 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_runtime_config",
+				Field:   "components." + compKey + ".replicas",
 				Message: fmt.Sprintf("component %q replicas must be >= 1", compKey),
+				Hint:    "Set replicas to an integer >= 1.",
 			}
 		}
 		if patch.MaxModelLen != nil && *patch.MaxModelLen < 0 {
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_runtime_config",
+				Field:   "components." + compKey + ".max_model_len",
 				Message: fmt.Sprintf("component %q maxModelLen must be >= 0", compKey),
+				Hint:    "Set max_model_len to 0 (unset) or a positive integer.",
 			}
 		}
 		if patch.GPUMemoryUtilization != nil && *patch.GPUMemoryUtilization != 0 && (*patch.GPUMemoryUtilization <= 0 || *patch.GPUMemoryUtilization > 1) {
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_runtime_config",
+				Field:   "components." + compKey + ".gpu_memory_utilization",
 				Message: fmt.Sprintf("component %q gpuMemoryUtilization must be in (0, 1]", compKey),
+				Hint:    "Provide a fraction strictly greater than 0 and at most 1.0 (or 0 to unset).",
 			}
 		}
 
@@ -436,7 +477,9 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 					Status:  http.StatusUnprocessableEntity,
 					Code:    "protected_env_immutable",
+					Field:   "components." + compKey + ".unset_env." + key,
 					Message: fmt.Sprintf("environment variable %q on component %q is Secret-backed (valueFrom) and cannot be unset", key, compKey),
+					Hint:    "Secret-backed valueFrom env vars are preserved and immutable via runtime-config patches.",
 				}
 			}
 		}
@@ -447,21 +490,27 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 					Status:  http.StatusBadRequest,
 					Code:    "invalid_runtime_config",
+					Field:   "components." + compKey + ".env",
 					Message: fmt.Sprintf("component %q has an empty env key", compKey),
+					Hint:    "Provide non-empty environment variable names.",
 				}
 			}
 			if _, isProt := compProtected[key]; isProt {
 				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 					Status:  http.StatusUnprocessableEntity,
 					Code:    "protected_env_immutable",
+					Field:   "components." + compKey + ".env." + key,
 					Message: fmt.Sprintf("environment variable %q on component %q is Secret-backed (valueFrom) and cannot be modified", key, compKey),
+					Hint:    "Secret-backed valueFrom env vars are preserved and immutable via runtime-config patches.",
 				}
 			}
 			if redact.ContainsPlaintextSecret(v) || redact.ContainsPlaintextSecret(key+"="+v) || (v != "" && redact.IsSensitiveEnvKey(key)) {
 				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 					Status:  http.StatusUnprocessableEntity,
 					Code:    "secret_in_runtime_config",
+					Field:   "components." + compKey + ".env." + key,
 					Message: fmt.Sprintf("plaintext secret detected in component %q env %q; use a Kubernetes Secret valueFrom reference instead", compKey, key),
+					Hint:    "Store credentials in a Kubernetes Secret and reference them via valueFrom.",
 				}
 			}
 			envPatchKeys = append(envPatchKeys, k)
@@ -598,7 +647,9 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 				Status:  http.StatusBadRequest,
 				Code:    "unknown_component",
+				Field:   "router_env",
 				Message: "frontend component not found in deployment manifest",
+				Hint:    "Ensure the deployment includes a frontend component before setting router_env.",
 			}
 		}
 		feObj, _ := rawComps[feIdx].(map[string]any)
@@ -668,7 +719,9 @@ func validateEngineArgsNoSecrets(args []string, compKey string) error {
 			return &APIError{
 				Status:  http.StatusUnprocessableEntity,
 				Code:    "secret_in_runtime_config",
+				Field:   "components." + compKey + ".engine_args",
 				Message: fmt.Sprintf("plaintext secret detected in component %q engineArgs; use a Kubernetes Secret valueFrom reference instead", compKey),
+				Hint:    "Store credentials in a Kubernetes Secret and reference them via valueFrom.",
 			}
 		}
 		lower := strings.ToLower(arg)
@@ -679,7 +732,9 @@ func validateEngineArgsNoSecrets(args []string, compKey string) error {
 				return &APIError{
 					Status:  http.StatusUnprocessableEntity,
 					Code:    "secret_in_runtime_config",
+					Field:   "components." + compKey + ".engine_args",
 					Message: fmt.Sprintf("plaintext secret flag %q rejected in component %q engineArgs", flag, compKey),
+					Hint:    "Store credentials in a Kubernetes Secret and reference them via valueFrom.",
 				}
 			}
 			continue
@@ -690,7 +745,9 @@ func validateEngineArgsNoSecrets(args []string, compKey string) error {
 				return &APIError{
 					Status:  http.StatusUnprocessableEntity,
 					Code:    "secret_in_runtime_config",
+					Field:   "components." + compKey + ".engine_args",
 					Message: fmt.Sprintf("plaintext secret flag %q rejected in component %q engineArgs", lower, compKey),
+					Hint:    "Store credentials in a Kubernetes Secret and reference them via valueFrom.",
 				}
 			}
 		}

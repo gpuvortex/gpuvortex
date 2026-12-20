@@ -2773,3 +2773,273 @@ func TestCORSAllowlistEnforcement(t *testing.T) {
 		t.Fatalf("expected 204 with exact ACAO on allowed preflight, got %d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
+
+func callMCPHTTP(t *testing.T, h http.Handler, token, toolName string, args map[string]any) (mcp.CallToolResult, map[string]any) {
+	t.Helper()
+	res := doJSON(t, h, http.MethodPost, "/api/mcp", token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      toolName,
+			"arguments": args,
+		},
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("POST /api/mcp %s: expected 200, got %d: %s", toolName, res.Code, res.Body.String())
+	}
+	var rpc struct {
+		Result mcp.CallToolResult `json:"result"`
+		Error  *mcp.RPCError      `json:"error"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &rpc); err != nil {
+		t.Fatalf("unmarshal /api/mcp %s response: %v (%s)", toolName, err, res.Body.String())
+	}
+	if rpc.Error != nil {
+		t.Fatalf("unexpected JSON-RPC error on %s: %+v", toolName, rpc.Error)
+	}
+	if len(rpc.Result.Content) != 1 {
+		t.Fatalf("expected 1 content block for %s, got %+v", toolName, rpc.Result)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &payload); err != nil {
+		t.Fatalf("unmarshal %s payload JSON %q: %v", toolName, rpc.Result.Content[0].Text, err)
+	}
+	return rpc.Result, payload
+}
+
+func TestMCPAgentFullChainOverHTTP(t *testing.T) {
+	ctx := context.Background()
+
+	// Core-only router enforces scope_required on storage tools over HTTP with gv-tok-* token.
+	coreStore := store.NewMemoryStore()
+	coreCfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("mcp-core-chain-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+		MCPProfiles:      []string{"core"},
+	}
+	coreAuth := auth.NewServiceWithStore(coreCfg.AdminUsername, coreCfg.AdminPassword, coreCfg.SessionSecret, coreStore)
+	coreRouter := NewRouterWithOptions(coreCfg, coreAuth, coreStore, k8s.NewStubClient(), nil, RouterOptions{Version: "0.4.2", Commit: "abc0001"})
+	coreLogin := doJSON(t, coreRouter, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var coreSess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(coreLogin.Body.Bytes(), &coreSess)
+	coreTokRes := doJSON(t, coreRouter, http.MethodPost, "/api/v1/auth/tokens", coreSess.Token, map[string]any{"name": "core-agent"})
+	var coreAPITok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(coreTokRes.Body.Bytes(), &coreAPITok)
+
+	scopeRes, scopePayload := callMCPHTTP(t, coreRouter, coreAPITok.Token, "storage_volume_list", map[string]any{})
+	if !scopeRes.IsError || scopePayload["code"] != mcp.ErrCodeScopeRequired {
+		t.Fatalf("expected scope_required for core-only router, got: %+v", scopePayload)
+	}
+
+	// Full core+storage router exercises the full Agent chain over POST /api/mcp with gv-tok-* token.
+	st := store.NewMemoryStore()
+	stub := k8s.NewStubClient()
+	cfg := config.Config{
+		AdminUsername:            "admin",
+		AdminPassword:            "secret",
+		SessionSecret:            []byte("mcp-full-chain-secret"),
+		NamespacePrefix:          "gpuvortex-run-",
+		StorageNamespace:         "gpuvortex-storage",
+		DeleteSyncTimeoutSeconds: 1,
+		MCPProfiles:              []string{"core", "storage"},
+		MCPStoragePathPrefixes:   []string{"/mnt/models"},
+	}
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	h := NewRouterWithOptions(cfg, authSvc, st, stub, nil, RouterOptions{Version: "0.4.2", Commit: "def0002"})
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var sess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+	tokRes := doJSON(t, h, http.MethodPost, "/api/v1/auth/tokens", sess.Token, map[string]any{"name": "full-agent", "expiresInDays": 7})
+	var apiTok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(tokRes.Body.Bytes(), &apiTok)
+	if !strings.HasPrefix(apiTok.Token, auth.APITokenPrefix) {
+		t.Fatalf("expected gv-tok-* API token, got %q", apiTok.Token)
+	}
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]string{"name": "mcp-http-h100"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+
+	listRes, listPayload := callMCPHTTP(t, h, apiTok.Token, "cluster_list", map[string]any{})
+	if listRes.IsError || listPayload["count"] != float64(1) {
+		t.Fatalf("cluster_list: %+v", listPayload)
+	}
+	srvMeta := listPayload["server"].(map[string]any)
+	if srvMeta["product"] != "gpuvortex" || srvMeta["version"] != "0.4.2" || srvMeta["commit"] != "def0002" {
+		t.Fatalf("unexpected server metadata: %+v", srvMeta)
+	}
+
+	probeRes, probePayload := callMCPHTTP(t, h, apiTok.Token, "placement_probe", map[string]any{"cluster_id": cls.ID, "replicas": 2, "tensor_parallel_size": 2})
+	if probeRes.IsError || probePayload["fits_now"] != true {
+		t.Fatalf("placement_probe: %+v", probePayload)
+	}
+
+	// plan_required before planning dynamo-disagg.
+	reqRes, reqPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"name": "http-pd", "cluster_id": cls.ID, "model": "Qwen/Qwen3-8B", "preset": "dynamo-disagg",
+	})
+	if !reqRes.IsError || reqPayload["code"] != "plan_required" {
+		t.Fatalf("expected plan_required, got: %+v", reqPayload)
+	}
+
+	planRes, planPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_plan", map[string]any{
+		"name": "http-pd", "cluster_id": cls.ID, "model": "Qwen/Qwen3-8B", "preset": "dynamo-disagg",
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 1, "tensor_parallel_size": 2},
+			"decode":  map[string]any{"replicas": 1, "tensor_parallel_size": 2},
+		},
+	})
+	if planRes.IsError {
+		t.Fatalf("deployment_plan: %+v", planPayload)
+	}
+	planID := planPayload["plan_id"].(string)
+	planDigest := planPayload["plan_digest"].(string)
+
+	// plan_stale on mismatched digest.
+	staleRes, stalePayload := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"cluster_id": cls.ID, "plan_id": planID, "expected_digest": "sha256:mismatch",
+	})
+	if !staleRes.IsError || stalePayload["code"] != "plan_stale" {
+		t.Fatalf("expected plan_stale, got: %+v", stalePayload)
+	}
+
+	createRes, createPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"cluster_id": cls.ID, "plan_id": planID, "expected_digest": planDigest,
+	})
+	if createRes.IsError {
+		t.Fatalf("deployment_create: %+v", createPayload)
+	}
+	depID := createPayload["id"].(string)
+
+	dupRes, dupPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"name": "http-pd", "cluster_id": cls.ID, "model": "Qwen/Qwen3-8B", "preset": "dynamo-agg",
+	})
+	if !dupRes.IsError || dupPayload["code"] != "duplicate_deployment_name" {
+		t.Fatalf("expected duplicate_deployment_name, got: %+v", dupPayload)
+	}
+	if cs, ok := dupPayload["conflict_state"].(map[string]any); !ok || cs["id"] != depID {
+		t.Fatalf("expected conflict_state.id=%s, got: %+v", depID, dupPayload)
+	}
+
+	trimRes, trimPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_get", map[string]any{"deployment_id": depID})
+	if trimRes.IsError {
+		t.Fatalf("deployment_get trimmed: %+v", trimPayload)
+	}
+	if _, hasManifest := trimPayload["manifest"]; hasManifest {
+		t.Fatal("trimmed deployment_get must omit manifest")
+	}
+
+	fullGetRes, fullGetPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_get", map[string]any{
+		"deployment_id": depID,
+		"include":       []string{"configuration", "pods", "events"},
+	})
+	if fullGetRes.IsError || fullGetPayload["manifest"] == nil || fullGetPayload["pods"] == nil || fullGetPayload["events"] == nil {
+		t.Fatalf("deployment_get full include failed: %+v", fullGetPayload)
+	}
+
+	diagRes, diagPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_diagnose", map[string]any{"deployment_id": depID})
+	if diagRes.IsError || diagPayload["untrustedText"] != true {
+		t.Fatalf("deployment_diagnose: %+v", diagPayload)
+	}
+
+	logsRes, logsPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_logs", map[string]any{"deployment_id": depID})
+	if logsRes.IsError || logsPayload["untrustedText"] != true || strings.Contains(logsRes.Content[0].Text, "hf_stubexample1234567890") {
+		t.Fatalf("deployment_logs: %+v", logsPayload)
+	}
+
+	dryRes, dryPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_runtime_config_patch", map[string]any{
+		"deployment_id": depID,
+		"components":    map[string]any{"decode": map[string]any{"env": map[string]string{"VLLM_LOGGING_LEVEL": "INFO"}}},
+	})
+	if dryRes.IsError || dryPayload["dry_run"] != true || dryPayload["applied"] != false {
+		t.Fatalf("patch dry_run default failed: %+v", dryPayload)
+	}
+
+	applyRes, applyPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_runtime_config_patch", map[string]any{
+		"deployment_id": depID,
+		"dry_run":       false,
+		"components":    map[string]any{"decode": map[string]any{"env": map[string]string{"VLLM_LOGGING_LEVEL": "INFO"}}},
+	})
+	if applyRes.IsError || applyPayload["applied"] != true {
+		t.Fatalf("patch apply failed: %+v", applyPayload)
+	}
+
+	protRes, protPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_runtime_config_patch", map[string]any{
+		"deployment_id": depID,
+		"components":    map[string]any{"decode": map[string]any{"unset_env": []string{"HF_TOKEN"}}},
+	})
+	if !protRes.IsError || protPayload["code"] != "protected_env_immutable" {
+		t.Fatalf("expected protected_env_immutable, got: %+v", protPayload)
+	}
+
+	// Sync delete -> deleted.
+	delRes, delPayload := callMCPHTTP(t, h, apiTok.Token, "deployment_delete", map[string]any{"deployment_id": depID})
+	if delRes.IsError || delPayload["status"] != "deleted" {
+		t.Fatalf("deployment_delete sync: %+v", delPayload)
+	}
+
+	// Async delete -> deleting then removed in background.
+	stub.SetDeleteDelay(1150 * time.Millisecond)
+	slowCreateRes, slowCreate := callMCPHTTP(t, h, apiTok.Token, "deployment_create", map[string]any{
+		"name": "http-slow", "cluster_id": cls.ID, "model": "Qwen/Qwen3-8B",
+	})
+	if slowCreateRes.IsError {
+		t.Fatalf("create http-slow: %+v", slowCreate)
+	}
+	slowID := slowCreate["id"].(string)
+	slowDelRes, slowDel := callMCPHTTP(t, h, apiTok.Token, "deployment_delete", map[string]any{"deployment_id": slowID})
+	if slowDelRes.IsError || slowDel["status"] != "deleting" {
+		t.Fatalf("expected status=deleting on slow HTTP MCP delete, got: %+v", slowDel)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, found, _ := st.GetDeployment(ctx, slowID); !found {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, found, _ := st.GetDeployment(ctx, slowID); found {
+		t.Fatal("expected async HTTP MCP delete to finish in background")
+	}
+
+	// Storage chain: unallowed local-disk blocked; allowed local-disk + scan + model cache create/delete succeed.
+	denyVolRes, denyVol := callMCPHTTP(t, h, apiTok.Token, "storage_volume_create", map[string]any{
+		"cluster_id": cls.ID, "name": "blocked", "kind": "local-disk", "path": "/etc/blocked",
+	})
+	if !denyVolRes.IsError || denyVol["code"] != "storage_path_not_allowed" {
+		t.Fatalf("expected storage_path_not_allowed, got: %+v", denyVol)
+	}
+
+	volRes, vol := callMCPHTTP(t, h, apiTok.Token, "storage_volume_create", map[string]any{
+		"cluster_id": cls.ID, "name": "http-nfs", "kind": "nfs", "capacity": "200Gi",
+	})
+	if volRes.IsError {
+		t.Fatalf("storage_volume_create nfs: %+v", vol)
+	}
+	volID := vol["id"].(string)
+
+	mcRes, mc := callMCPHTTP(t, h, apiTok.Token, "model_cache_create", map[string]any{
+		"cluster_id": cls.ID, "volume_id": volID, "repo_id": "Qwen/Qwen3-8B", "revision": "main",
+	})
+	if mcRes.IsError || mc["status"] != "ready" {
+		t.Fatalf("model_cache_create: %+v", mc)
+	}
+
+	scanRes, scan := callMCPHTTP(t, h, apiTok.Token, "storage_volume_scan", map[string]any{"volume_id": volID})
+	if scanRes.IsError || scan["volume"] == nil {
+		t.Fatalf("storage_volume_scan: %+v", scan)
+	}
+
+	mcDelRes, mcDel := callMCPHTTP(t, h, apiTok.Token, "model_cache_delete", map[string]any{"model_cache_id": mc["id"]})
+	if mcDelRes.IsError || mcDel["deleted"] != true {
+		t.Fatalf("model_cache_delete: %+v", mcDel)
+	}
+	if _, stillOK, _ := st.GetVolume(ctx, volID); !stillOK {
+		t.Fatal("model_cache_delete must not delete backing volume")
+	}
+}
