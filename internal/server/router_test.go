@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/redact"
+	"github.com/gpuvortex/gpuvortex/internal/simulation"
 	"github.com/gpuvortex/gpuvortex/internal/store"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/version"
@@ -2036,5 +2039,266 @@ func TestSimulationRoutesAuthAutoscalingGateAndPersistence(t *testing.T) {
 	}
 	if len(inStub.RecordedDeletedPods()) != 2 {
 		t.Fatalf("expected guaranteed DeletePod for failed incluster pod, got %v", inStub.RecordedDeletedPods())
+	}
+}
+
+func TestSimulationTelemetryRoutesAuthDRAAndClockSkew(t *testing.T) {
+	ctx := context.Background()
+	remoteNow := time.Now().UTC().Add(25 * time.Second)
+	var mu sync.Mutex
+	var lastEnd float64
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query().Get("query")
+		switch r.URL.Path {
+		case "/api/v1/query":
+			if q == "time()" {
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"scalar","result":[%d,"%d"]}}`, remoteNow.Unix(), remoteNow.Unix())))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		case "/api/v1/query_range":
+			if eVal, err := strconv.ParseFloat(r.URL.Query().Get("end"), 64); err == nil {
+				mu.Lock()
+				lastEnd = eVal
+				mu.Unlock()
+			}
+			ts := remoteNow.Unix()
+			switch {
+			case strings.Contains(q, "DCGM_FI_DEV_GPU_UTIL"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{"instance":"h100-node-0:9400","exported_pod":"dynamo-prefill-0"},"values":[[%d,"85"]]},
+					{"metric":{"instance":"h100-node-0:9400","exported_pod":"dynamo-decode-0"},"values":[[%d,"67"]]}
+				]}}`, ts, ts)))
+			case strings.Contains(q, "generation_tokens_total"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[
+					{"metric":{"pod":"dynamo-decode-0"},"values":[[%d,"740"]]}
+				]}}`, ts)))
+			default:
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer promSrv.Close()
+
+	// 1. Auth gates and 404 handling on stub router (zero-GPU mode, no Prometheus URL).
+	stubCfg := config.Config{
+		AdminUsername:                   "admin",
+		AdminPassword:                   "secret",
+		SessionSecret:                   []byte("sim-tel-secret"),
+		NamespacePrefix:                 "gpuvortex-run-",
+		StorageNamespace:                "gpuvortex-storage",
+		SimulationMode:                  config.SimulationModeStub,
+		SimulationStartupTimeoutSeconds: 30,
+	}
+	authSvc := auth.NewService(stubCfg.AdminUsername, stubCfg.AdminPassword, stubCfg.SessionSecret)
+	stubStore := store.NewMemoryStore()
+	stubRouter := NewRouter(stubCfg, authSvc, stubStore, k8s.NewStubClient(), nil)
+
+	for _, p := range []string{"/api/v1/simulations/sim-x/telemetry/live", "/api/v1/simulations/sim-x/telemetry/post"} {
+		if rec := doJSON(t, stubRouter, http.MethodGet, p, "", nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on anonymous GET %s, got %d", p, rec.Code)
+		}
+	}
+	login := doJSON(t, stubRouter, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &tok)
+
+	if rec := doJSON(t, stubRouter, http.MethodGet, "/api/v1/simulations/missing/telemetry/live", tok.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing simulation live telemetry, got %d", rec.Code)
+	}
+	if rec := doJSON(t, stubRouter, http.MethodGet, "/api/v1/simulations/missing/telemetry/post", tok.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing simulation post telemetry, got %d", rec.Code)
+	}
+
+	// Stub mode disaggregated deployment returns 200 OK with differentiated prefill/decode telemetry.
+	clsRes := doJSON(t, stubRouter, http.MethodPost, "/api/v1/clusters", tok.Token, map[string]string{"name": "stub-tel"})
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+	depRes := doJSON(t, stubRouter, http.MethodPost, "/api/v1/deployments", tok.Token, map[string]any{
+		"name":      "pd-stub",
+		"clusterId": cls.ID,
+		"model":     "Qwen/Qwen3-8B",
+		"preset":    "dynamo-disagg",
+		"engine":    "vllm",
+		"replicas":  1,
+		"tensorParallelSize": 2,
+	})
+	var dep store.DeploymentRecord
+	_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+	simRes := doJSON(t, stubRouter, http.MethodPost, "/api/v1/simulations", tok.Token, map[string]any{
+		"deploymentId": dep.ID,
+		"traceId":      "rag-shared-prefix-4k",
+	})
+	var sim store.SimulationRun
+	_ = json.Unmarshal(simRes.Body.Bytes(), &sim)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r := doJSON(t, stubRouter, http.MethodGet, "/api/v1/simulations/"+sim.ID, tok.Token, nil)
+		_ = json.Unmarshal(r.Body.Bytes(), &sim)
+		if sim.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stubLive := doJSON(t, stubRouter, http.MethodGet, "/api/v1/simulations/"+sim.ID+"/telemetry/live", tok.Token, nil)
+	stubPost := doJSON(t, stubRouter, http.MethodGet, "/api/v1/simulations/"+sim.ID+"/telemetry/post", tok.Token, nil)
+	if stubLive.Code != http.StatusOK || stubPost.Code != http.StatusOK {
+		t.Fatalf("expected 200 on stub live/post telemetry, got live=%d post=%d", stubLive.Code, stubPost.Code)
+	}
+	if !strings.Contains(stubLive.Body.String(), `"prefill"`) || !strings.Contains(stubLive.Body.String(), `"decode"`) || !strings.Contains(stubLive.Body.String(), `"scope":"graph"`) {
+		t.Fatalf("unexpected stub live body: %s", stubLive.Body.String())
+	}
+
+	// 2. Live Prometheus (+25s skew) + fake KubeClient shared-node prefill/decode with DRA v1 and 403 degradation.
+	ns := "gpuvortex-run-dra-router"
+	pfClaim := "prefill-claim"
+	dcClaim := "decode-claim"
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "h100-node-0",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "dynamo-prefill-0", Namespace: ns, Labels: map[string]string{"nvidia.com/dynamo-component-type": "prefill"}},
+			Spec: corev1.PodSpec{
+				NodeName:       "h100-node-0",
+				Containers:     []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("2")}}}},
+				ResourceClaims: []corev1.PodResourceClaim{{Name: "pf", ResourceClaimName: &pfClaim}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "dynamo-decode-0", Namespace: ns, Labels: map[string]string{"nvidia.com/dynamo-component-type": "decode"}},
+			Spec: corev1.PodSpec{
+				NodeName:       "h100-node-0",
+				ResourceClaims: []corev1.PodResourceClaim{{Name: "dc", ResourceClaimName: &dcClaim}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.32.0"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+		k8s.ResourceClaimV1GVR:       "ResourceClaimList",
+		k8s.ResourceClaimV1Beta1GVR:  "ResourceClaimList",
+	})
+	_, _ = dyn.Resource(k8s.ResourceClaimV1GVR).Namespace(ns).Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "resource.k8s.io/v1",
+			"kind":       "ResourceClaim",
+			"metadata":   map[string]any{"name": pfClaim, "namespace": ns},
+			"status": map[string]any{
+				"allocation": map[string]any{
+					"devices": map[string]any{
+						"results": []any{
+							map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-0"},
+						},
+					},
+				},
+			},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = dyn.Resource(k8s.ResourceClaimV1GVR).Namespace(ns).Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "resource.k8s.io/v1",
+			"kind":       "ResourceClaim",
+			"metadata":   map[string]any{"name": dcClaim, "namespace": ns},
+			"status": map[string]any{
+				"allocation": map[string]any{
+					"devices": map[string]any{
+						"results": []any{
+							map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-1"},
+							map[string]any{"request": "gpu", "driver": "gpu.nvidia.com", "pool": "node-0", "device": "gpu-2"},
+						},
+					},
+				},
+			},
+		},
+	}, metav1.CreateOptions{})
+
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	liveCfg := stubCfg
+	liveCfg.PrometheusURL = promSrv.URL
+	liveCfg.SimulationMode = config.SimulationModeInCluster
+	liveStore := store.NewMemoryStore()
+	_ = liveStore.SaveCluster(ctx, store.ClusterRecord{ID: "cls-live", Name: "live-h100", Ready: true, CreatedAt: time.Now().UTC()})
+	_ = liveStore.SaveDeployment(ctx, store.DeploymentRecord{ID: "dep-live", ClusterID: "cls-live", Namespace: ns, Preset: "dynamo-disagg", Engine: "vllm", Replicas: 1, TensorPar: 2, CreatedAt: time.Now().UTC()})
+	_ = liveStore.CreateSimulationRun(ctx, store.SimulationRun{
+		ID:           "sim-live-1",
+		DeploymentID: "dep-live",
+		ClusterID:    "cls-live",
+		Namespace:    ns,
+		Status:       "succeeded",
+		StartedAt:    time.Now().UTC().Add(-3 * time.Minute).Format(time.RFC3339),
+		FinishedAt:   time.Now().UTC().Format(time.RFC3339),
+		ClientMetrics: &store.ClientMetrics{
+			TTFTAvgMs:              30.0,
+			TTFTP95Ms:              44.0,
+			TTFTP99Ms:              58.0,
+			OutputThroughputTokSec: 750.0,
+		},
+		Artifacts: []string{},
+		CreatedAt: time.Now().UTC().Add(-3 * time.Minute),
+	})
+
+	liveRouter := NewRouter(liveCfg, authSvc, liveStore, kc, nil)
+	resLive := doJSON(t, liveRouter, http.MethodGet, "/api/v1/simulations/sim-live-1/telemetry/live", tok.Token, nil)
+	if resLive.Code != http.StatusOK {
+		t.Fatalf("live telemetry: %d %s", resLive.Code, resLive.Body.String())
+	}
+	liveBody := resLive.Body.String()
+	if !strings.Contains(liveBody, `"clockSkewWarning"`) || !strings.Contains(liveBody, `"acceleratorDisplay":"3"`) || !strings.Contains(liveBody, `"acceleratorDisplay":"2"`) || !strings.Contains(liveBody, `"draStatus":"verified"`) {
+		t.Fatalf("expected clock skew warning and verified isolated DRA counts (prefill=3, decode=2), got: %s", liveBody)
+	}
+	mu.Lock()
+	gotLastEnd := lastEnd
+	mu.Unlock()
+	if gotLastEnd < float64(remoteNow.Add(-5*time.Second).Unix()) {
+		t.Fatalf("expected PromQL query_range end shifted toward remote clock %d, got %f", remoteNow.Unix(), gotLastEnd)
+	}
+
+	// Inject 403 Forbidden on resourceclaims and verify graceful >=2 / - degradation on /telemetry/post.
+	dyn.PrependReactor("list", "resourceclaims", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "", errors.New("denied"))
+	})
+	resPost := doJSON(t, liveRouter, http.MethodGet, "/api/v1/simulations/sim-live-1/telemetry/post", tok.Token, nil)
+	if resPost.Code != http.StatusOK {
+		t.Fatalf("post telemetry 403 degradation: %d %s", resPost.Code, resPost.Body.String())
+	}
+	var postResp simulation.SimulationTelemetryResponse
+	if err := json.Unmarshal(resPost.Body.Bytes(), &postResp); err != nil {
+		t.Fatalf("unmarshal post telemetry: %v", err)
+	}
+	byRole := make(map[string]simulation.RoleHardwareAllocation, len(postResp.HardwareAllocation))
+	for _, a := range postResp.HardwareAllocation {
+		byRole[a.Role] = a
+	}
+	pfAlloc := byRole["prefill"]
+	dcAlloc := byRole["decode"]
+	if pfAlloc.DRAStatus != "unverified" || pfAlloc.ExactAccelerators != nil || pfAlloc.AcceleratorDisplay != ">=2" || len(pfAlloc.Warnings) == 0 {
+		t.Fatalf("expected prefill 403 DRA degradation (>=2 with warning), got %+v", pfAlloc)
+	}
+	if dcAlloc.DRAStatus != "unverified" || dcAlloc.ExactAccelerators != nil || dcAlloc.AcceleratorDisplay != "-" || len(dcAlloc.Warnings) == 0 {
+		t.Fatalf("expected decode 403 DRA degradation (- with warning), got %+v", dcAlloc)
+	}
+	if !strings.Contains(strings.Join(postResp.Warnings, " "), "403 Forbidden") {
+		t.Fatalf("expected 403 Forbidden warning in post response, got %v", postResp.Warnings)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,12 +19,17 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/httpx"
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 	"github.com/gpuvortex/gpuvortex/internal/store"
+	"github.com/gpuvortex/gpuvortex/internal/telemetry"
 )
 
 // HandlerOptions configures simulation HTTP handler defaults.
 type HandlerOptions struct {
 	DefaultStartupTimeoutSeconds int
 	DataDir                      string
+	PrometheusURL                string
+	SimulationMode               string
+	ClockSkewThresholdSeconds    float64
+	NowFunc                      func() time.Time
 }
 
 // Handler serves trace registry and simulation orchestration endpoints.
@@ -31,6 +37,10 @@ type Handler struct {
 	store                 store.Store
 	k8s                   k8s.ClusterClient
 	runner                Runner
+	promClient            *telemetry.PrometheusClient
+	simulationMode        string
+	clockSkewThreshold    float64
+	nowFn                 func() time.Time
 	defaultStartupTimeout int
 	dataDir               string
 }
@@ -48,10 +58,30 @@ func NewHandler(st store.Store, client k8s.ClusterClient, runner Runner, opts Ha
 	if runner == nil {
 		runner = NewStubRunner(st)
 	}
+	var promClient *telemetry.PrometheusClient
+	if promURL := strings.TrimSpace(opts.PrometheusURL); promURL != "" {
+		promClient = telemetry.NewPrometheusClient(promURL, 5*time.Second)
+	}
+	simMode := strings.ToLower(strings.TrimSpace(opts.SimulationMode))
+	if simMode == "" {
+		simMode = config.SimulationModeStub
+	}
+	threshold := opts.ClockSkewThresholdSeconds
+	if threshold <= 0 {
+		threshold = telemetry.DefaultClockSkewThresholdSeconds
+	}
+	nowFn := opts.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &Handler{
 		store:                 st,
 		k8s:                   client,
 		runner:                runner,
+		promClient:            promClient,
+		simulationMode:        simMode,
+		clockSkewThreshold:    threshold,
+		nowFn:                 nowFn,
 		defaultStartupTimeout: timeoutSec,
 		dataDir:               dataDir,
 	}
@@ -333,6 +363,107 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(dir)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+// TelemetryLive handles GET /api/v1/simulations/{id}/telemetry/live.
+func (h *Handler) TelemetryLive(w http.ResponseWriter, r *http.Request) {
+	windowSec, err := parseOptionalPositiveIntQuery(r, "windowSeconds", 30, 3600)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_telemetry_query", err.Error())
+		return
+	}
+	stepSec, err := parseOptionalPositiveIntQuery(r, "stepSeconds", 5, 300)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_telemetry_query", err.Error())
+		return
+	}
+
+	run, dep, cls, initWarnings, ok := h.loadTelemetryContext(w, r)
+	if !ok {
+		return
+	}
+	resp := CollectLiveTelemetry(r.Context(), run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
+		Window:                    time.Duration(windowSec) * time.Second,
+		Step:                      time.Duration(stepSec) * time.Second,
+		SimulationMode:            h.simulationMode,
+		ClockSkewThresholdSeconds: h.clockSkewThreshold,
+		NowFunc:                   h.nowFn,
+		InitialWarnings:           initWarnings,
+	})
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// TelemetryPost handles GET /api/v1/simulations/{id}/telemetry/post.
+func (h *Handler) TelemetryPost(w http.ResponseWriter, r *http.Request) {
+	stepSec, err := parseOptionalPositiveIntQuery(r, "stepSeconds", 5, 300)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_telemetry_query", err.Error())
+		return
+	}
+
+	run, dep, cls, initWarnings, ok := h.loadTelemetryContext(w, r)
+	if !ok {
+		return
+	}
+	resp := CollectPostRunTelemetry(r.Context(), run, dep, cls, h.k8s, h.promClient, TelemetryCollectorOptions{
+		Step:                      time.Duration(stepSec) * time.Second,
+		SimulationMode:            h.simulationMode,
+		ClockSkewThresholdSeconds: h.clockSkewThreshold,
+		NowFunc:                   h.nowFn,
+		InitialWarnings:           initWarnings,
+	})
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) loadTelemetryContext(w http.ResponseWriter, r *http.Request) (SimulationRunRecord, store.DeploymentRecord, store.ClusterRecord, []string, bool) {
+	id := r.PathValue("id")
+	run, ok, err := h.store.GetSimulationRun(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+	}
+	if !ok {
+		httpx.WriteError(w, http.StatusNotFound, "simulation_not_found", "simulation run not found")
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+	}
+
+	warnings := make([]string, 0)
+	dep, depFound, err := h.store.GetDeployment(r.Context(), run.DeploymentID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+	}
+	if !depFound {
+		dep = store.DeploymentRecord{
+			ID:        run.DeploymentID,
+			ClusterID: run.ClusterID,
+			Namespace: run.Namespace,
+		}
+		warnings = append(warnings, "target deployment record not found; telemetry scoped by simulation metadata")
+	}
+
+	cls, clsFound, err := h.store.GetCluster(r.Context(), run.ClusterID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		return SimulationRunRecord{}, store.DeploymentRecord{}, store.ClusterRecord{}, nil, false
+	}
+	if !clsFound {
+		cls = store.ClusterRecord{ID: run.ClusterID}
+		warnings = append(warnings, "target cluster record not found; Kubernetes hardware discovery skipped")
+	}
+	return run, dep, cls, warnings, true
+}
+
+func parseOptionalPositiveIntQuery(r *http.Request, name string, minVal, maxVal int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < minVal || v > maxVal {
+		return 0, errors.New(name + " must be an integer between " + strconv.Itoa(minVal) + " and " + strconv.Itoa(maxVal))
+	}
+	return v, nil
 }
 
 func writeSimError(w http.ResponseWriter, err error) {

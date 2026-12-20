@@ -69,6 +69,8 @@ func NewRouter(
 	simHandler := simulation.NewHandler(st, k8sClient, simRunner, simulation.HandlerOptions{
 		DefaultStartupTimeoutSeconds: simTimeoutSec,
 		DataDir:                      cfg.SimulationDataDir,
+		PrometheusURL:                cfg.PrometheusURL,
+		SimulationMode:               cfg.SimulationMode,
 	})
 
 	protected := http.NewServeMux()
@@ -118,6 +120,8 @@ func NewRouter(
 	protected.HandleFunc("POST /api/v1/simulations", simHandler.Create)
 	protected.HandleFunc("GET /api/v1/simulations", simHandler.List)
 	protected.HandleFunc("GET /api/v1/simulations/{id}", simHandler.Get)
+	protected.HandleFunc("GET /api/v1/simulations/{id}/telemetry/live", simHandler.TelemetryLive)
+	protected.HandleFunc("GET /api/v1/simulations/{id}/telemetry/post", simHandler.TelemetryPost)
 	protected.HandleFunc("POST /api/v1/simulations/{id}/stop", simHandler.Stop)
 	protected.HandleFunc("DELETE /api/v1/simulations/{id}", simHandler.Delete)
 
