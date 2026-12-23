@@ -1,6 +1,12 @@
 <div align="center">
 
-# GPUVortex
+<a href="https://gpuvortex.ai">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img src="docs/assets/logo-light.svg" alt="GPUVortex" width="258" />
+  </picture>
+</a>
 
 **Kubernetes-Native Go Control Plane for Distributed NVIDIA Dynamo Inference**
 
@@ -344,6 +350,8 @@ gpuvortex/
 │   ├── store/                   # Store interface, MemoryStore & pure-Go SQLiteStore
 │   └── telemetry/               # Telemetry overview KPI & monitoring stack API
 ├── web/
+│   ├── public/
+│   │   └── favicon.svg          # Canonical gpuvortex.ai SVG favicon
 │   ├── src/
 │   │   ├── api/client.ts        # Typed browser API client
 │   │   ├── components/          # Collapsible AdminShell & top app bar
@@ -356,6 +364,9 @@ gpuvortex/
 ├── deploy/k8s/                  # Kubernetes Namespace, RBAC, PVC, Deployment & Service manifests
 ├── docs/
 │   ├── assets/
+│   │   ├── logo-light.svg       # Canonical brand lockup (light mode)
+│   │   ├── logo-dark.svg        # Canonical brand lockup (dark mode)
+│   │   ├── logo-mark.svg        # Canonical vortex spiral mark
 │   │   ├── console-light.png    # Signal UI Light mode screenshot
 │   │   └── console-dark.png     # Signal UI Dark mode screenshot
 │   ├── architecture.md          # Core architecture principles

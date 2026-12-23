@@ -19,7 +19,7 @@ Signal is the GPUVortex control-plane design system. It defaults to a warm light
 | Warning (`--status-warning` / `--status-warning-bg`) | `#855100` / `#FBEDD5` | `#E8C17F` / `#403320` |
 | Danger (`--status-danger` / `--status-danger-bg`) | `#A12F3F` / `#F9E4E5` | `#FFABAE` / `#46282F` |
 
-Preserve the teal swirl product mark (`VortexMark`) alongside the Signal accent palette.
+Preserve the canonical `gpuvortex.ai` teal vortex mark (`VortexMark`: `#1E8E8E` light / `#56C2C7` dark, `web/public/favicon.svg`, `docs/assets/logo-mark.svg`, `docs/assets/logo-light.svg`, `docs/assets/logo-dark.svg`) alongside the Signal accent palette.
 
 ## Typography, Layout, and Motion
 

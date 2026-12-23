@@ -66,6 +66,16 @@ test('auth, Signal UI theme persistence, and sidebar navigation', async ({ page 
   const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   expect(lightBg).toBe('rgb(247, 247, 242)');
 
+  // Canonical gpuvortex.ai favicon and VortexMark light-mode color.
+  await expect(page.locator('head link[rel="icon"][type="image/svg+xml"]')).toHaveAttribute('href', '/favicon.svg');
+  const faviconRes = await page.request.get('/favicon.svg');
+  expect(faviconRes.status()).toBe(200);
+  expect(faviconRes.headers()['content-type'] || '').toContain('image/svg+xml');
+  const faviconSvg = await faviconRes.text();
+  expect(faviconSvg).toContain('#1E8E8E');
+  expect(faviconSvg).toContain('cx="16.2" cy="16.2" r="2"');
+  await expect(page.locator('svg[viewBox="0 0 32 32"]').first()).toHaveCSS('color', 'rgb(30, 142, 142)');
+
   // Wrong password stays on login screen and displays an alert.
   await page.locator('#login-password').fill('wrong-password');
   await page.getByRole('button', { name: 'Sign in as Admin' }).click();
@@ -76,6 +86,7 @@ test('auth, Signal UI theme persistence, and sidebar navigation', async ({ page 
   await page.getByRole('button', { name: 'Switch to dark mode' }).click();
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
   expect(await page.evaluate(() => localStorage.getItem('gpuvortex-theme'))).toBe('dark');
+  await expect(page.locator('svg[viewBox="0 0 32 32"]').first()).toHaveCSS('color', 'rgb(86, 194, 199)');
 
   await page.reload();
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
@@ -87,6 +98,14 @@ test('auth, Signal UI theme persistence, and sidebar navigation', async ({ page 
   await page.getByRole('button', { name: 'Sign in as Admin' }).click();
   await expect(page.getByRole('heading', { name: 'Telemetry Overview' })).toBeVisible();
   await expect(page.getByText('NVIDIA Dynamo', { exact: true })).toBeVisible();
+  await expect(page.locator('aside svg[viewBox="0 0 32 32"]').first()).toHaveCSS('color', 'rgb(30, 142, 142)');
+
+  // AdminShell dark-mode VortexMark contrast color.
+  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+  await expect(page.locator('aside svg[viewBox="0 0 32 32"]').first()).toHaveCSS('color', 'rgb(86, 194, 199)');
+  await page.getByRole('button', { name: 'Switch to light mode' }).click();
+  await expect(page.locator('html')).not.toHaveClass(/\bdark\b/);
 
   // Session survives reload.
   await page.reload();

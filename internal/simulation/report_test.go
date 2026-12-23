@@ -147,6 +147,8 @@ func TestSimulationReportHTMLHeadersOfflineXSSAndDownload(t *testing.T) {
 		"SLO Violated",
 		"Per-Role Telemetry &amp; Hardware / DRA Breakdown",
 		"#F7F7F2",
+		`href="data:image/svg+xml;base64,`,
+		`stroke-opacity="0.25"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected report HTML to contain %q", want)

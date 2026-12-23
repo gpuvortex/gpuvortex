@@ -3237,3 +3237,49 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 		t.Fatalf("idempotent simulation_stop HTTP: %+v", stopPayload)
 	}
 }
+
+func TestSPAHandlerServesFaviconSVG(t *testing.T) {
+	staticDir := t.TempDir()
+	const canonicalSVG = `<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="16.2" cy="16.2" r="2" fill="#1E8E8E" /></svg>`
+	const indexHTML = `<!doctype html><html><head><link rel="icon" type="image/svg+xml" href="/favicon.svg" /></head><body>spa</body></html>`
+	if err := os.WriteFile(filepath.Join(staticDir, "favicon.svg"), []byte(canonicalSVG), 0o644); err != nil {
+		t.Fatalf("write favicon.svg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+
+	st := store.NewMemoryStore()
+	authSvc := auth.NewService("admin", "secret", []byte("favicon-test-secret"))
+	h := NewRouter(config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("favicon-test-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+		StaticDir:        staticDir,
+	}, authSvc, st, k8s.NewStubClient(), nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.svg status=%d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Fatalf("GET /favicon.svg Content-Type=%q, want image/svg+xml", ct)
+	}
+	if got := rec.Body.String(); got != canonicalSVG {
+		t.Fatalf("GET /favicon.svg body=%q, want canonical SVG", got)
+	}
+
+	fallbackReq := httptest.NewRequest(http.MethodGet, "/clusters/unknown-route", nil)
+	fallbackRec := httptest.NewRecorder()
+	h.ServeHTTP(fallbackRec, fallbackReq)
+	if fallbackRec.Code != http.StatusOK {
+		t.Fatalf("GET /clusters/unknown-route status=%d, want 200", fallbackRec.Code)
+	}
+	if got := fallbackRec.Body.String(); got != indexHTML {
+		t.Fatalf("GET /clusters/unknown-route body=%q, want SPA index.html", got)
+	}
+}
