@@ -1,6 +1,12 @@
 <div align="center">
 
-# GPUVortex
+<a href="https://gpuvortex.ai/zh/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img src="docs/assets/logo-light.svg" alt="GPUVortex" width="258" />
+  </picture>
+</a>
 
 **原生面向 NVIDIA Dynamo 分布式推理的云原生 Go 控制面**
 
@@ -343,6 +349,8 @@ gpuvortex/
 │   ├── store/                   # Store 接口、MemoryStore 与纯 Go SQLiteStore
 │   └── telemetry/               # 遥测概览与监控组件接口
 ├── web/
+│   ├── public/
+│   │   └── favicon.svg          # gpuvortex.ai 标准 SVG 图标
 │   ├── src/
 │   │   ├── api/client.ts        # 强类型 API 客户端
 │   │   ├── components/          # 可折叠 AdminShell 与顶部应用栏
@@ -355,6 +363,9 @@ gpuvortex/
 ├── deploy/k8s/                  # Kubernetes Namespace、RBAC、PVC、Deployment 与 Service 清单
 ├── docs/
 │   ├── assets/
+│   │   ├── logo-light.svg       # 标准品牌组合标识（浅色模式）
+│   │   ├── logo-dark.svg        # 标准品牌组合标识（暗黑模式）
+│   │   ├── logo-mark.svg        # 标准漩涡图形标识
 │   │   ├── console-light.png    # Signal UI 浅色模式截图
 │   │   └── console-dark.png     # Signal UI 暗黑模式截图
 │   ├── architecture.md          # 核心架构说明
