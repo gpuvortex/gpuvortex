@@ -53,11 +53,13 @@ type CreateSimulationRequest struct {
 	StartupTimeoutSeconds int    `json:"startupTimeoutSeconds,omitempty"`
 }
 
-// APIError carries an explicit HTTP status code and machine-readable error code.
+// APIError carries an explicit HTTP status code, machine-readable error code, optional field, and hint.
 type APIError struct {
 	Status  int
 	Code    string
 	Message string
+	Field   string
+	Hint    string
 }
 
 func (e *APIError) Error() string {

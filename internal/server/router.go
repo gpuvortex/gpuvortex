@@ -69,26 +69,6 @@ func NewRouterWithOptions(
 	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
 	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
 
-	mcpSrv := opts.MCPServer
-	if mcpSrv == nil {
-		mcpSrv = mcp.NewServer(mcp.Options{
-			Store:               st,
-			K8s:                 k8sClient,
-			Profiles:            cfg.MCPProfiles,
-			StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
-			StorageNamespace:    cfg.StorageNamespace,
-			DeploymentOptions:   depOpts,
-			Clusters:            clusters,
-			Deployments:         deployments,
-			Storage:             storageHandler,
-			BuildInfo: mcp.BuildInfo{
-				Version: opts.Version,
-				Commit:  opts.Commit,
-			},
-			Logger: logger,
-		})
-	}
-
 	estimateProvider := estimate.NewProviderFromConfig(cfg)
 	estimateSvc := estimate.NewService(estimateProvider, st, estimate.ServiceOptions{
 		Mode:           cfg.AISimulateMode,
@@ -121,6 +101,29 @@ func NewRouterWithOptions(
 	evalHandler := evaluation.NewHandler(st, evaluation.HandlerOptions{
 		PrometheusURL: cfg.PrometheusURL,
 	})
+
+	mcpSrv := opts.MCPServer
+	if mcpSrv == nil {
+		mcpSrv = mcp.NewServer(mcp.Options{
+			Store:               st,
+			K8s:                 k8sClient,
+			Profiles:            cfg.MCPProfiles,
+			StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
+			StorageNamespace:    cfg.StorageNamespace,
+			DeploymentOptions:   depOpts,
+			Clusters:            clusters,
+			Deployments:         deployments,
+			Storage:             storageHandler,
+			Estimate:            estimateSvc,
+			Simulation:          simHandler,
+			Evaluation:          evalHandler,
+			BuildInfo: mcp.BuildInfo{
+				Version: opts.Version,
+				Commit:  opts.Commit,
+			},
+			Logger: logger,
+		})
+	}
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/v1/auth/session", authSvc.HandleSession)

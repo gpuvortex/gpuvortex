@@ -149,6 +149,18 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 		"model_cache_create",
 		"model_cache_delete",
 	}
+	estimateTools := []string{
+		"estimate_support",
+		"estimate_replay",
+		"estimate_recommend",
+	}
+	simulationTools := []string{
+		"trace_list",
+		"simulation_start",
+		"simulation_get",
+		"simulation_stop",
+		"evaluation_compare",
+	}
 
 	coreEnv := newFullTestEnv(t, []string{"core"}, nil)
 	coreList := coreEnv.srv.HandleRequest(context.Background(), Request{
@@ -169,9 +181,9 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 			t.Fatalf("missing core tool %q in tools/list", want)
 		}
 	}
-	for _, hidden := range storageTools {
+	for _, hidden := range append(append([]string{}, storageTools...), append(estimateTools, simulationTools...)...) {
 		if _, ok := coreMap[hidden]; ok {
-			t.Fatalf("storage tool %q must be hidden when only core profile is enabled", hidden)
+			t.Fatalf("non-core tool %q must be hidden when only core profile is enabled", hidden)
 		}
 	}
 	if !coreMap["deployment_delete"].Annotations.DestructiveHint {
