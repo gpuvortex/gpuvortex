@@ -2643,3 +2643,161 @@ func TestKubeClientListPodsRequestedGPUsAndDRAClaims(t *testing.T) {
 		t.Fatalf("expected DRAClaims %v, got %v", wantClaims, pods[0].DRAClaims)
 	}
 }
+
+func TestKubeClientProbeStorageReuse(t *testing.T) {
+	ctx := context.Background()
+	const secretVal = "hf_SuperSecretValue1234567890"
+	scRWX := "efs-rwx"
+
+	// 1. Verified namespace with 2 PVCs (sorted, Status.Capacity vs Spec.Resources.Requests fallback) and Secret Data never leaked.
+	client, typed, _ := newFakeKubeClient(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "zeta-cache", Namespace: "gpuvortex-storage"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: &scRWX,
+				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("200Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase:    corev1.ClaimBound,
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("250Gi")},
+			},
+		},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "alpha-cache", Namespace: "gpuvortex-storage"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("100Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase: corev1.ClaimPending,
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: defaultHFSecretName, Namespace: "gpuvortex-storage"},
+			Data:       map[string][]byte{"HF_TOKEN": []byte(secretVal)},
+			StringData: map[string]string{"HF_TOKEN": secretVal},
+		},
+	)
+	probe, err := client.ProbeStorageReuse(ctx, "", "")
+	if err != nil {
+		t.Fatalf("ProbeStorageReuse verified: %v", err)
+	}
+	if probe.Namespace != "gpuvortex-storage" || !probe.NamespaceExists || probe.AccessLevel != InventoryVerified {
+		t.Fatalf("unexpected probe header: %+v", probe)
+	}
+	if probe.HFTokenSecretPresent == nil || !*probe.HFTokenSecretPresent || probe.HFTokenSecretName != defaultHFSecretName {
+		t.Fatalf("expected HF token secret present=true, got %+v", probe)
+	}
+	if len(probe.PVCs) != 2 || probe.PVCs[0].Name != "alpha-cache" || probe.PVCs[1].Name != "zeta-cache" {
+		t.Fatalf("expected sorted PVCs [alpha-cache, zeta-cache], got %+v", probe.PVCs)
+	}
+	if probe.PVCs[0].Capacity != "100Gi" || probe.PVCs[0].Phase != "Pending" || len(probe.PVCs[0].AccessModes) != 1 || probe.PVCs[0].AccessModes[0] != "ReadWriteOnce" {
+		t.Fatalf("unexpected alpha-cache fallback fields: %+v", probe.PVCs[0])
+	}
+	if probe.PVCs[1].Capacity != "250Gi" || probe.PVCs[1].StorageClass != "efs-rwx" || probe.PVCs[1].Phase != "Bound" || probe.PVCs[1].AccessModes[0] != "ReadWriteMany" {
+		t.Fatalf("unexpected zeta-cache status fields: %+v", probe.PVCs[1])
+	}
+	raw, _ := json.Marshal(probe)
+	if strings.Contains(string(raw), secretVal) {
+		t.Fatalf("ProbeStorageReuse leaked secret value in JSON: %s", string(raw))
+	}
+	for _, action := range typed.Actions() {
+		if verb := action.GetVerb(); verb != "get" && verb != "list" {
+			t.Fatalf("ProbeStorageReuse performed non-read-only verb %q on %s", verb, action.GetResource().Resource)
+		}
+	}
+
+	// 2. Missing storage namespace returns NamespaceExists=false and HFTokenSecretPresent=false.
+	missingClient, _, _ := newFakeKubeClient()
+	missingProbe, err := missingClient.ProbeStorageReuse(ctx, "", "gpuvortex-storage")
+	if err != nil {
+		t.Fatalf("ProbeStorageReuse missing ns: %v", err)
+	}
+	if missingProbe.NamespaceExists || missingProbe.AccessLevel != InventoryVerified || missingProbe.HFTokenSecretPresent == nil || *missingProbe.HFTokenSecretPresent || len(missingProbe.PVCs) != 0 || len(missingProbe.Warnings) != 0 {
+		t.Fatalf("unexpected missing ns probe: %+v", missingProbe)
+	}
+
+	// 3. Existing namespace without HF token Secret reports HFTokenSecretPresent=false.
+	noSecClient, _, _ := newFakeKubeClient(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}})
+	noSecProbe, err := noSecClient.ProbeStorageReuse(ctx, "", "gpuvortex-storage")
+	if err != nil {
+		t.Fatalf("ProbeStorageReuse missing secret: %v", err)
+	}
+	if !noSecProbe.NamespaceExists || noSecProbe.AccessLevel != InventoryVerified || noSecProbe.HFTokenSecretPresent == nil || *noSecProbe.HFTokenSecretPresent {
+		t.Fatalf("unexpected missing secret probe: %+v", noSecProbe)
+	}
+
+	// 4. 403 Forbidden on Secret check degrades only Secret to nil while keeping PVCs.
+	sec403Client, sec403Typed, _ := newFakeKubeClient(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "reuse-pvc", Namespace: "gpuvortex-storage"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("50Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		},
+	)
+	sec403Typed.PrependReactor("get", "secrets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, defaultHFSecretName, errors.New("forbidden"))
+	})
+	sec403Probe, err := sec403Client.ProbeStorageReuse(ctx, "", "gpuvortex-storage")
+	if err != nil {
+		t.Fatalf("ProbeStorageReuse secret 403: %v", err)
+	}
+	if sec403Probe.AccessLevel != InventoryUnverified || sec403Probe.HFTokenSecretPresent != nil || len(sec403Probe.PVCs) != 1 || len(sec403Probe.Warnings) == 0 {
+		t.Fatalf("unexpected secret 403 probe: %+v", sec403Probe)
+	}
+	sec403JSON, _ := json.Marshal(sec403Probe)
+	if !strings.Contains(string(sec403JSON), `"hfTokenSecretPresent":null`) {
+		t.Fatalf("expected explicit null hfTokenSecretPresent in JSON, got %s", string(sec403JSON))
+	}
+
+	// 5. 403 Forbidden on namespace, PVCs, and Secret degrades gracefully without error.
+	all403Client, all403Typed, _ := newFakeKubeClient()
+	all403Typed.PrependReactor("get", "namespaces", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "gpuvortex-storage", errors.New("forbidden"))
+	})
+	all403Typed.PrependReactor("list", "persistentvolumeclaims", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, "", errors.New("forbidden"))
+	})
+	all403Typed.PrependReactor("get", "secrets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, defaultHFSecretName, errors.New("forbidden"))
+	})
+	all403Probe, err := all403Client.ProbeStorageReuse(ctx, "", "gpuvortex-storage")
+	if err != nil {
+		t.Fatalf("ProbeStorageReuse all 403: %v", err)
+	}
+	if all403Probe.AccessLevel != InventoryUnverified || all403Probe.HFTokenSecretPresent != nil || len(all403Probe.Warnings) < 3 {
+		t.Fatalf("unexpected all 403 probe: %+v", all403Probe)
+	}
+
+	// 6. StubClient default fixture and override.
+	stub := NewStubClient()
+	stubProbe, err := stub.ProbeStorageReuse(ctx, "", "")
+	if err != nil {
+		t.Fatalf("StubClient.ProbeStorageReuse: %v", err)
+	}
+	if !stubProbe.NamespaceExists || stubProbe.AccessLevel != InventoryVerified || stubProbe.HFTokenSecretPresent == nil || !*stubProbe.HFTokenSecretPresent || len(stubProbe.PVCs) == 0 {
+		t.Fatalf("unexpected stub storage reuse fixture: %+v", stubProbe)
+	}
+	stub.SetStorageReuseProbeResult(StorageReuseProbe{
+		Namespace:       "custom-storage",
+		NamespaceExists: false,
+		AccessLevel:     InventoryUnverified,
+		Warnings:        []string{"custom warning"},
+	}, nil)
+	overrideProbe, err := stub.ProbeStorageReuse(ctx, "", "")
+	if err != nil || overrideProbe.Namespace != "custom-storage" || overrideProbe.AccessLevel != InventoryUnverified || len(overrideProbe.Warnings) != 1 {
+		t.Fatalf("unexpected stub override probe: %+v err=%v", overrideProbe, err)
+	}
+}

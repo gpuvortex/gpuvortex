@@ -2103,6 +2103,129 @@ func (c *KubeClient) ProbeMonitoringStack(ctx context.Context, kubeconfig string
 	return results, uniqueStrings(warnings), nil
 }
 
+// ProbeStorageReuse performs read-only discovery of the storage namespace, existing PVCs,
+// and gpuvortex-hf-token Secret existence without ever reading Secret Data or StringData.
+func (c *KubeClient) ProbeStorageReuse(ctx context.Context, kubeconfig, storageNamespace string) (StorageReuseProbe, error) {
+	ns := strings.TrimSpace(storageNamespace)
+	if ns == "" {
+		ns = strings.TrimSpace(c.storageNamespace)
+	}
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+
+	bundle, err := c.clientsFor(kubeconfig)
+	if err != nil {
+		return StorageReuseProbe{}, err
+	}
+
+	res := StorageReuseProbe{
+		Namespace:         ns,
+		AccessLevel:       InventoryVerified,
+		HFTokenSecretName: defaultHFSecretName,
+		PVCs:              []ReusablePVCInfo{},
+		Warnings:          []string{},
+	}
+
+	// Check 1: Namespace existence.
+	_, nsErr := bundle.Typed.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	switch {
+	case nsErr == nil:
+		res.NamespaceExists = true
+	case apierrors.IsNotFound(nsErr):
+		res.NamespaceExists = false
+		present := false
+		res.HFTokenSecretPresent = &present
+		return res, nil
+	case IsForbiddenError(nsErr):
+		res.AccessLevel = InventoryUnverified
+		res.Warnings = append(res.Warnings, fmt.Sprintf("namespace %q inspection restricted by Kubernetes RBAC (403 Forbidden)", ns))
+	default:
+		return StorageReuseProbe{}, wrapKubeError("get storage namespace "+ns, nsErr)
+	}
+
+	// Check 2: Existing PVCs in storage namespace (read-only list).
+	pvcList, pvcErr := bundle.Typed.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{})
+	switch {
+	case pvcErr == nil && pvcList != nil:
+		items := make([]corev1.PersistentVolumeClaim, len(pvcList.Items))
+		copy(items, pvcList.Items)
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].Name < items[j].Name
+		})
+		for _, pvc := range items {
+			capacity := ""
+			if qty, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && !qty.IsZero() {
+				capacity = qty.String()
+			} else if qty, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && !qty.IsZero() {
+				capacity = qty.String()
+			}
+			storageClass := ""
+			if pvc.Spec.StorageClassName != nil {
+				storageClass = strings.TrimSpace(*pvc.Spec.StorageClassName)
+			}
+			rawModes := pvc.Status.AccessModes
+			if len(rawModes) == 0 {
+				rawModes = pvc.Spec.AccessModes
+			}
+			modes := make([]string, 0, len(rawModes))
+			for _, m := range rawModes {
+				if trimmed := strings.TrimSpace(string(m)); trimmed != "" {
+					modes = append(modes, trimmed)
+				}
+			}
+			res.PVCs = append(res.PVCs, ReusablePVCInfo{
+				Name:         pvc.Name,
+				Capacity:     capacity,
+				StorageClass: storageClass,
+				Phase:        string(pvc.Status.Phase),
+				AccessModes:  modes,
+			})
+		}
+		if len(res.PVCs) > 0 {
+			res.NamespaceExists = true
+		}
+	case IsForbiddenError(pvcErr):
+		res.AccessLevel = InventoryUnverified
+		res.Warnings = append(res.Warnings, fmt.Sprintf("PVC discovery in namespace %q restricted by Kubernetes RBAC (403 Forbidden)", ns))
+	case apierrors.IsNotFound(pvcErr):
+		// No PVCs found in namespace.
+	case apierrors.IsUnauthorized(pvcErr):
+		return StorageReuseProbe{}, wrapKubeError("list pvcs in "+ns, pvcErr)
+	case pvcErr != nil:
+		res.AccessLevel = InventoryUnverified
+		res.Warnings = append(res.Warnings, fmt.Sprintf("PVC discovery in namespace %q failed: %s", ns, redact.Sanitize(pvcErr.Error())))
+	}
+
+	// Check 3: Secret existence metadata only (NEVER read, return, or log Data or StringData).
+	sec, secErr := bundle.Typed.CoreV1().Secrets(ns).Get(ctx, defaultHFSecretName, metav1.GetOptions{})
+	switch {
+	case secErr == nil:
+		present := true
+		res.HFTokenSecretPresent = &present
+		res.NamespaceExists = true
+		if sec != nil && strings.TrimSpace(sec.Name) != "" {
+			res.HFTokenSecretName = sec.Name
+		}
+	case apierrors.IsNotFound(secErr):
+		present := false
+		res.HFTokenSecretPresent = &present
+	case IsForbiddenError(secErr):
+		res.AccessLevel = InventoryUnverified
+		res.HFTokenSecretPresent = nil
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Secret %q existence check in namespace %q restricted by Kubernetes RBAC (403 Forbidden)", defaultHFSecretName, ns))
+	case apierrors.IsUnauthorized(secErr):
+		return StorageReuseProbe{}, wrapKubeError("get secret "+ns+"/"+defaultHFSecretName, secErr)
+	default:
+		res.AccessLevel = InventoryUnverified
+		res.HFTokenSecretPresent = nil
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Secret %q existence check in namespace %q failed: %s", defaultHFSecretName, ns, redact.Sanitize(secErr.Error())))
+	}
+
+	res.Warnings = uniqueStrings(res.Warnings)
+	return res, nil
+}
+
 const (
 	defaultRunnerStartupTimeout = 600 * time.Second
 	runnerDiagTimeout           = 5 * time.Second

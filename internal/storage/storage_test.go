@@ -511,3 +511,74 @@ func TestConcurrentDeleteVolumeListAndDeleteModelRaceSafety(t *testing.T) {
 		}
 	}
 }
+
+type failOnWriteKubeClient struct {
+	*k8s.StubClient
+	nsWrites  int
+	pvcWrites int
+}
+
+func (c *failOnWriteKubeClient) EnsureNamespace(_ context.Context, _ k8s.ClusterTarget, _ string, _ map[string]string) error {
+	c.nsWrites++
+	return nil
+}
+
+func (c *failOnWriteKubeClient) EnsurePVC(_ context.Context, _ k8s.ClusterTarget, _ k8s.PVCRequest) error {
+	c.pvcWrites++
+	return nil
+}
+
+func TestAdoptVolumeRecordIdempotentNoK8sWrites(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	seedCluster(t, st, "cls-adopt")
+	kc := &failOnWriteKubeClient{StubClient: k8s.NewStubClient()}
+	h := NewHandler(st, kc, "gpuvortex-storage")
+
+	// Reject invalid inputs before mutating state.
+	for _, bad := range []AdoptVolumeRequest{
+		{ClusterID: "cls-adopt", Name: ""},
+		{ClusterID: "cls-adopt", Name: "vol-1", Kind: "s3"},
+		{ClusterID: "cls-adopt", Name: "vol-1", Namespace: "default"},
+		{ClusterID: "cls-adopt", Name: "vol-1", Path: "../escape"},
+	} {
+		if _, err := h.ValidateAdoptVolumeRequest(bad); err == nil {
+			t.Fatalf("expected ValidateAdoptVolumeRequest(%+v) error", bad)
+		}
+	}
+
+	// First adoption creates store record with ZERO K8s namespace/PVC writes.
+	vol1, created1, err := h.AdoptVolumeRecord(ctx, AdoptVolumeRequest{
+		ClusterID:    "cls-adopt",
+		Name:         "existing-model-pvc",
+		Capacity:     "500Gi",
+		StorageClass: "standard-rwx",
+	})
+	if err != nil {
+		t.Fatalf("AdoptVolumeRecord create: %v", err)
+	}
+	if !created1 || vol1.Kind != "pvc" || vol1.Namespace != "gpuvortex-storage" || vol1.Capacity != "500Gi" || vol1.Status != StatusReady {
+		t.Fatalf("unexpected adopted volume: created=%v vol=%+v", created1, vol1)
+	}
+	if kc.nsWrites != 0 || kc.pvcWrites != 0 {
+		t.Fatalf("AdoptVolumeRecord must not write to K8s, got nsWrites=%d pvcWrites=%d", kc.nsWrites, kc.pvcWrites)
+	}
+
+	// Repeat adoption for same (clusterId, name) is idempotent.
+	vol2, created2, err := h.AdoptVolumeRecord(ctx, AdoptVolumeRequest{
+		ClusterID: "cls-adopt",
+		Name:      "existing-model-pvc",
+		Kind:      "pvc",
+		Capacity:  "500Gi",
+	})
+	if err != nil {
+		t.Fatalf("AdoptVolumeRecord duplicate: %v", err)
+	}
+	if created2 || vol2.ID != vol1.ID {
+		t.Fatalf("expected idempotent duplicate return, got created=%v vol1=%s vol2=%s", created2, vol1.ID, vol2.ID)
+	}
+	vols, _ := st.ListVolumes(ctx)
+	if len(vols) != 1 {
+		t.Fatalf("expected 1 volume stored, got %d", len(vols))
+	}
+}

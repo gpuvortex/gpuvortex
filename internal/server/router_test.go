@@ -178,6 +178,368 @@ func TestHealthAndAdminFlow(t *testing.T) {
 	}
 }
 
+func TestClusterPreProbeStatelessReadOnlyAndRedaction(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "probe.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const secretVal = "hf_ProbeSecretDoNotLeak12345"
+	sc := "standard-rwx"
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "gpu-0",
+				Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "existing-cache", Namespace: "gpuvortex-storage"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: &sc,
+				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("300Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase:    corev1.ClaimBound,
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("300Gi")},
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-hf-token", Namespace: "gpuvortex-storage"},
+			Data:       map[string][]byte{"HF_TOKEN": []byte(secretVal)},
+			StringData: map[string]string{"HF_TOKEN": secretVal},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(inline string) (k8s.ClientBundle, error) {
+		if strings.Contains(inline, "bad-kubeconfig") {
+			return k8s.ClientBundle{}, errors.New("unreachable cluster with Bearer LeakedKubeErrToken99")
+		}
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("probe-test-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	// 1. Unauthenticated request rejected with 401.
+	if unauth := doJSON(t, h, http.MethodPost, "/api/v1/clusters/probe", "", map[string]any{}); unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated probe, got %d", unauth.Code)
+	}
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var sess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+
+	// 2. Credentialed unreachable Prometheus URL + missing Dynamo & monitoring produce setupHints with zero writes and zero secret leakage.
+	deadProm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	deadPromURL := strings.Replace(deadProm.URL, "http://", "http://promadmin:PromSuperSecret77@", 1)
+	deadProm.Close()
+
+	res := doJSON(t, h, http.MethodPost, "/api/v1/clusters/probe", sess.Token, map[string]any{
+		"prometheusUrl": deadPromURL,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected 200 probe, got %d: %s", res.Code, res.Body.String())
+	}
+	body := res.Body.String()
+	if strings.Contains(body, secretVal) || strings.Contains(body, "PromSuperSecret77") || strings.Contains(body, "promadmin") {
+		t.Fatalf("probe response leaked secret material: %s", body)
+	}
+	var payload struct {
+		Ready          bool                   `json:"ready"`
+		K8sVersion     string                 `json:"k8sVersion"`
+		InventoryLevel string                 `json:"inventoryLevel"`
+		GPUs           []k8s.GPUGroup         `json:"gpus"`
+		Dynamo         k8s.DynamoPlatformStatus `json:"dynamo"`
+		StorageReuse   k8s.StorageReuseProbe  `json:"storageReuse"`
+		SetupHints     []struct {
+			Component string `json:"component"`
+		} `json:"setupHints"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal probe response: %v", err)
+	}
+	if !payload.Ready || payload.K8sVersion != "v1.31.4" || payload.InventoryLevel != k8s.InventoryVerified {
+		t.Fatalf("unexpected probe header: %+v", payload)
+	}
+	if len(payload.GPUs) != 1 || payload.GPUs[0].TotalGPUs != 8 {
+		t.Fatalf("unexpected probed GPUs: %+v", payload.GPUs)
+	}
+	if payload.Dynamo.Installed {
+		t.Fatalf("expected dynamo.installed=false, got %+v", payload.Dynamo)
+	}
+	if len(payload.StorageReuse.PVCs) != 1 || payload.StorageReuse.PVCs[0].Name != "existing-cache" || payload.StorageReuse.HFTokenSecretPresent == nil || !*payload.StorageReuse.HFTokenSecretPresent {
+		t.Fatalf("unexpected storageReuse: %+v", payload.StorageReuse)
+	}
+	hintSet := make(map[string]bool)
+	for _, hint := range payload.SetupHints {
+		hintSet[hint.Component] = true
+	}
+	for _, want := range []string{"dynamo", "prometheus", "dcgm-exporter"} {
+		if !hintSet[want] {
+			t.Fatalf("expected setupHint for %q, got %+v", want, payload.SetupHints)
+		}
+	}
+
+	// Assert ZERO K8s write actions.
+	for _, act := range typed.Actions() {
+		if v := act.GetVerb(); v == "create" || v == "update" || v == "patch" || v == "delete" || v == "delete-collection" {
+			t.Fatalf("probe performed mutating typed K8s verb %q on %s", v, act.GetResource().Resource)
+		}
+	}
+	for _, act := range dyn.Actions() {
+		if v := act.GetVerb(); v == "create" || v == "update" || v == "patch" || v == "delete" || v == "delete-collection" {
+			t.Fatalf("probe performed mutating dynamic K8s verb %q on %s", v, act.GetResource().Resource)
+		}
+	}
+	// Assert ZERO SQLite writes.
+	clusters, _ := st.ListClusters(ctx)
+	vols, _ := st.ListVolumes(ctx)
+	models, _ := st.ListModelCache(ctx)
+	if len(clusters) != 0 || len(vols) != 0 || len(models) != 0 {
+		t.Fatalf("probe wrote to SQLite: clusters=%d vols=%d models=%d", len(clusters), len(vols), len(models))
+	}
+
+	// 3. 403 RBAC degradation returns 200 with unverified inventory and explicit null hfTokenSecretPresent.
+	rbTyped := kubefake.NewSimpleClientset()
+	if fd, ok := rbTyped.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	rbTyped.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("denied"))
+	})
+	rbTyped.PrependReactor("get", "namespaces", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("denied"))
+	})
+	rbTyped.PrependReactor("list", "persistentvolumeclaims", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, "", errors.New("denied"))
+	})
+	rbTyped.PrependReactor("get", "secrets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", errors.New("denied"))
+	})
+	rbKC := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: rbTyped, Dynamic: dyn}, nil
+	})
+	rbH := NewRouter(cfg, authSvc, st, rbKC, nil)
+	rbRes := doJSON(t, rbH, http.MethodPost, "/api/v1/clusters/probe", sess.Token, map[string]any{})
+	if rbRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 on RBAC 403 probe, got %d: %s", rbRes.Code, rbRes.Body.String())
+	}
+	rbBody := rbRes.Body.String()
+	if !strings.Contains(rbBody, `"inventoryLevel":"unverified"`) || !strings.Contains(rbBody, `"accessLevel":"unverified"`) || !strings.Contains(rbBody, `"hfTokenSecretPresent":null`) {
+		t.Fatalf("unexpected RBAC 403 probe body: %s", rbBody)
+	}
+
+	// 4. Unreachable cluster returns 502 with redacted error.
+	badRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters/probe", sess.Token, map[string]any{
+		"kubeconfig": "bad-kubeconfig",
+	})
+	if badRes.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for unreachable cluster, got %d: %s", badRes.Code, badRes.Body.String())
+	}
+	if strings.Contains(badRes.Body.String(), "LeakedKubeErrToken99") {
+		t.Fatalf("unreachable probe error leaked bearer token: %s", badRes.Body.String())
+	}
+}
+
+type failingScanClusterClient struct {
+	*k8s.StubClient
+	scanErr error
+}
+
+func (c *failingScanClusterClient) ScanStorageVolume(_ context.Context, _, _, _, _, _ string) ([]k8s.VolumeScanArtifact, []string, error) {
+	return nil, nil, c.scanErr
+}
+
+func TestClusterCreateAdoptVolumesAndOptionalScan(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "adopt.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	typed := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Allocatable: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpuvortex-storage"}},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "preexisting-pvc", Namespace: "gpuvortex-storage"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("200Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		},
+	)
+	if fd, ok := typed.Discovery().(*fakediscovery.FakeDiscovery); ok {
+		fd.FakedServerVersion = &version.Info{GitVersion: "v1.31.4"}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		k8s.DynamoGraphDeploymentGVR: "DynamoGraphDeploymentList",
+	})
+	kc := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{Typed: typed, Dynamic: dyn}, nil
+	})
+	cfg := config.Config{
+		AdminUsername:    "admin",
+		AdminPassword:    "secret",
+		SessionSecret:    []byte("adopt-test-secret"),
+		NamespacePrefix:  "gpuvortex-run-",
+		StorageNamespace: "gpuvortex-storage",
+	}
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var sess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+
+	// 1. Backward compatibility: omitting adoptVolumes omits adoptedVolumeIds and creates 0 volumes.
+	plainRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]any{
+		"name": "plain-cluster",
+	})
+	if plainRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 plain cluster, got %d: %s", plainRes.Code, plainRes.Body.String())
+	}
+	if strings.Contains(plainRes.Body.String(), "adoptedVolumeIds") {
+		t.Fatalf("expected adoptedVolumeIds omitted for plain cluster create: %s", plainRes.Body.String())
+	}
+	vols, _ := st.ListVolumes(ctx)
+	if len(vols) != 0 {
+		t.Fatalf("expected 0 volumes after plain create, got %d", len(vols))
+	}
+
+	// 2. Invalid adoptVolumes spec fails with 400 and does NOT save cluster.
+	badRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]any{
+		"name": "bad-adopt",
+		"adoptVolumes": []map[string]any{
+			{"name": "bad-vol", "kind": "invalid-kind"},
+		},
+	})
+	if badRes.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid adoptVolumes, got %d: %s", badRes.Code, badRes.Body.String())
+	}
+	clustersAfterBad, _ := st.ListClusters(ctx)
+	if len(clustersAfterBad) != 1 {
+		t.Fatalf("expected bad create to save no cluster, got %d clusters", len(clustersAfterBad))
+	}
+
+	// 3. Adopt existing PVC (with duplicate entry in request) without scanning or creating K8s PVCs.
+	adoptRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]any{
+		"name": "adopted-cluster",
+		"adoptVolumes": []map[string]any{
+			{"name": "preexisting-pvc", "kind": "pvc", "capacity": "200Gi", "storageClass": "standard-rwx"},
+			{"name": "preexisting-pvc", "kind": "pvc", "capacity": "200Gi"},
+		},
+		"scanAdoptedVolumes": false,
+	})
+	if adoptRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 adopt cluster, got %d: %s", adoptRes.Code, adoptRes.Body.String())
+	}
+	var adoptPayload struct {
+		ID               string               `json:"id"`
+		AdoptedVolumeIDs []string             `json:"adoptedVolumeIds"`
+		AdoptedVolumes   []store.VolumeRecord `json:"adoptedVolumes"`
+	}
+	_ = json.Unmarshal(adoptRes.Body.Bytes(), &adoptPayload)
+	if len(adoptPayload.AdoptedVolumeIDs) != 1 || len(adoptPayload.AdoptedVolumes) != 1 {
+		t.Fatalf("expected 1 deduplicated adopted volume, got %+v", adoptPayload)
+	}
+	for _, act := range typed.Actions() {
+		resName := act.GetResource().Resource
+		if act.GetVerb() == "create" && (resName == "namespaces" || resName == "persistentvolumeclaims") {
+			t.Fatalf("cluster create adoptVolumes must not create K8s %s", resName)
+		}
+	}
+
+	// 4. Adopt with scanAdoptedVolumes=true populates lastScanAt and scanResults.
+	stub := k8s.NewStubClient()
+	stub.SetVolumeScanArtifacts("gpuvortex-storage", "gpuvortex-model-cache", []k8s.VolumeScanArtifact{
+		{RepoID: "Qwen/Qwen3-8B", Revision: "main", TargetSubpath: "models/Qwen--Qwen3-8B/main", SizeBytes: 1024, Present: true, Nodes: []string{"stub-gpu-node-0"}},
+	}, []string{"stub-gpu-node-0"})
+	stubH := NewRouter(cfg, authSvc, st, stub, nil)
+	scanRes := doJSON(t, stubH, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]any{
+		"name": "adopted-scan-cluster",
+		"adoptVolumes": []map[string]any{
+			{"name": "gpuvortex-model-cache", "kind": "pvc", "capacity": "500Gi"},
+		},
+		"scanAdoptedVolumes": true,
+	})
+	if scanRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 adopt+scan cluster, got %d: %s", scanRes.Code, scanRes.Body.String())
+	}
+	var scanPayload struct {
+		AdoptedVolumes []store.VolumeRecord `json:"adoptedVolumes"`
+		ScanResults    []struct {
+			VolumeID       string `json:"volumeId"`
+			ScannedAt      string `json:"scannedAt"`
+			ArtifactsFound int    `json:"artifactsFound"`
+		} `json:"scanResults"`
+	}
+	_ = json.Unmarshal(scanRes.Body.Bytes(), &scanPayload)
+	if len(scanPayload.AdoptedVolumes) != 1 || scanPayload.AdoptedVolumes[0].LastScanAt == "" {
+		t.Fatalf("expected lastScanAt populated on adopted volume, got %+v", scanPayload.AdoptedVolumes)
+	}
+	if len(scanPayload.ScanResults) != 1 || scanPayload.ScanResults[0].ArtifactsFound != 1 || scanPayload.ScanResults[0].ScannedAt == "" {
+		t.Fatalf("expected scanResults with 1 artifact, got %+v", scanPayload.ScanResults)
+	}
+
+	// 5. Scan failure does NOT fail registration and redacts secrets in scanWarnings.
+	failKC := &failingScanClusterClient{
+		StubClient: k8s.NewStubClient(),
+		scanErr:    errors.New("scan error Bearer ScanLeakSecret99"),
+	}
+	failH := NewRouter(cfg, authSvc, st, failKC, nil)
+	failRes := doJSON(t, failH, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]any{
+		"name": "adopted-scan-warn-cluster",
+		"adoptVolumes": []map[string]any{
+			{"name": "warn-pvc", "kind": "pvc", "capacity": "100Gi"},
+		},
+		"scanAdoptedVolumes": true,
+	})
+	if failRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 even when scan fails, got %d: %s", failRes.Code, failRes.Body.String())
+	}
+	if strings.Contains(failRes.Body.String(), "ScanLeakSecret99") || !strings.Contains(failRes.Body.String(), "scanWarnings") {
+		t.Fatalf("expected redacted scanWarnings on scan failure, got %s", failRes.Body.String())
+	}
+}
+
 func TestKubeModeWithSQLitePersistence(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "gpuvortex.db")
@@ -3128,7 +3490,7 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	var apiTok struct{ Token string `json:"token"` }
 	_ = json.Unmarshal(tokRes.Body.Bytes(), &apiTok)
 
-	// tools/list advertises all 28 tools.
+	// tools/list advertises all 29 tools.
 	listReq := httptest.NewRequest(http.MethodPost, "/api/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	listReq.Header.Set("Authorization", "Bearer "+apiTok.Token)
 	listRR := httptest.NewRecorder()
@@ -3142,8 +3504,8 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 28 {
-		t.Fatalf("expected 28 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 29 {
+		t.Fatalf("expected 29 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
 	}
 
 	// Estimate chain: support -> replay -> recommend.

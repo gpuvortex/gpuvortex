@@ -26,7 +26,7 @@ var (
 	bearerRe       = regexp.MustCompile(`(?i)\b(Bearer\s+)([^\s"',;}\]]+)`)
 	bearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+([^\s"',;}\]]{6,})`)
 	cloudPrefixRe  = regexp.MustCompile(`(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})`)
-	kvSecretRe     = regexp.MustCompile(`(?i)\b(hf_token|huggingface_hub_token|hugging_face_hub_token|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"',;}\]]+))`)
+	kvSecretRe     = regexp.MustCompile(`(?i)\b(hf_token|huggingface_hub_token|hugging_face_hub_token|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|client[_-]?key[_-]?data|private[_-]?key|password|passwd|token|secret)(["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"',;}\]]+))`)
 )
 
 // Sanitize strips or masks sensitive credentials from logs, event messages, and pod diagnostics.
@@ -140,10 +140,11 @@ func IsSensitiveEnvKey(key string) bool {
 		"PASSWORD",
 		"PASSWD",
 		"PRIVATE_KEY",
-		"AUTHORIZATION":
+		"AUTHORIZATION",
+		"KUBECONFIG":
 		return true
 	}
-	for _, suffix := range []string{"_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_PASSWD", "_PRIVATE_KEY"} {
+	for _, suffix := range []string{"_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_PASSWD", "_PRIVATE_KEY", "_KUBECONFIG"} {
 		if strings.HasSuffix(upper, suffix) {
 			return true
 		}

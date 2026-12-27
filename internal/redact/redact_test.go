@@ -81,6 +81,12 @@ func TestSanitize(t *testing.T) {
 			notWant: []string{"pw123", "sec456", "key789", "tok000", "jsonkey"},
 		},
 		{
+			name:    "kubeconfig client key data",
+			input:   `client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ==`,
+			want:    `client-key-data: [REDACTED]`,
+			notWant: []string{"LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ=="},
+		},
+		{
 			name: "complete pem private key",
 			input: "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA123456\nabcdef\n-----END RSA PRIVATE KEY-----\nafter",
 			want: "before\n[REDACTED_PRIVATE_KEY]\nafter",
@@ -133,6 +139,7 @@ func TestContainsPlaintextSecret(t *testing.T) {
 		"api_key=realvalue",
 		"HF_TOKEN=shortval",
 		"password: mypassword",
+		"client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ==",
 	}
 	for _, s := range positives {
 		if !ContainsPlaintextSecret(s) {
@@ -177,6 +184,9 @@ func TestIsSensitiveEnvKey(t *testing.T) {
 		"DB_PASSWD",
 		"PRIVATE_KEY",
 		"AUTHORIZATION",
+		"kubeconfig",
+		"KUBECONFIG",
+		"CLUSTER_KUBECONFIG",
 	}
 	for _, k := range positives {
 		if !IsSensitiveEnvKey(k) {
