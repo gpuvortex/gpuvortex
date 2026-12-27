@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -180,7 +181,7 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (ReplayResponse
 
 // Recommend searches Dynamo-ready configurations and persists the run record.
 func (s *Service) Recommend(ctx context.Context, req RecommendRequest) (RecommendResponse, error) {
-	norm, err := validateRecommendRequest(req)
+	norm, defaultsApplied, err := validateRecommendRequest(req)
 	if err != nil {
 		return RecommendResponse{}, err
 	}
@@ -193,6 +194,33 @@ func (s *Service) Recommend(ctx context.Context, req RecommendRequest) (Recommen
 	runCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
+	if norm.SearchSpace == nil {
+		norm.SearchSpace = &SearchSpaceConfig{}
+	}
+	serviceWarnings := make([]string, 0)
+	userSpecifiedMaxGPUs := norm.SearchSpace.MaxTotalGPUs > 0
+	if !userSpecifiedMaxGPUs {
+		norm.SearchSpace.MaxTotalGPUs = DefaultMaxTotalGPUs
+	}
+	healthyGPUs, clusterKnown, clusterWarn := s.resolveClusterHealthyGPUs(runCtx, norm.ClusterID)
+	if clusterWarn != "" {
+		serviceWarnings = append(serviceWarnings, clusterWarn)
+	}
+	clusterCapacityCapped := false
+	if clusterKnown && healthyGPUs > 0 && norm.SearchSpace.MaxTotalGPUs > healthyGPUs {
+		prev := norm.SearchSpace.MaxTotalGPUs
+		norm.SearchSpace.MaxTotalGPUs = healthyGPUs
+		clusterCapacityCapped = true
+		if userSpecifiedMaxGPUs {
+			defaultsApplied = append(defaultsApplied, fmt.Sprintf("searchSpace.maxTotalGpus=%d (capped from %d to cluster %s healthy allocatable GPUs)", healthyGPUs, prev, norm.ClusterID))
+		} else {
+			defaultsApplied = append(defaultsApplied, fmt.Sprintf("searchSpace.maxTotalGpus=%d (synthetic default %d capped to cluster %s healthy allocatable GPUs)", healthyGPUs, DefaultMaxTotalGPUs, norm.ClusterID))
+		}
+		serviceWarnings = append(serviceWarnings, fmt.Sprintf("searchSpace.maxTotalGpus capped to %d healthy allocatable GPUs on cluster %s", healthyGPUs, norm.ClusterID))
+	} else if !userSpecifiedMaxGPUs {
+		defaultsApplied = append(defaultsApplied, fmt.Sprintf("searchSpace.maxTotalGpus=%d (synthetic default, not observed cluster capacity)", DefaultMaxTotalGPUs))
+	}
+
 	reqJSON := mustMarshalJSON(norm)
 	resp, callErr := s.provider.Recommend(runCtx, norm)
 	if callErr != nil {
@@ -202,12 +230,157 @@ func (s *Service) Recommend(ctx context.Context, req RecommendRequest) (Recommen
 	if resp.RuntimeProfile == "" {
 		resp.RuntimeProfile = RuntimeProfileEngineReplayV1
 	}
+	resp.Model = firstNonEmpty(resp.Model, norm.Model)
+	resp.GPUSku = firstNonEmpty(resp.GPUSku, norm.GPUSku, defaultGPUSku)
+	resp.Objective = firstNonEmpty(resp.Objective, norm.Objective)
+	resp.Strategy = firstNonEmpty(resp.Strategy, norm.Strategy)
+
+	excluded := append([]ExcludedCandidateSummary(nil), resp.ExcludedCandidates...)
+	validCandidates := make([]RecommendationCandidate, 0, len(resp.Candidates))
+	for _, rawCand := range resp.Candidates {
+		cand := normalizeCandidateFields(rawCand)
+		ok, reason := validateCandidateAgainstSearchSpace(cand, norm)
+		if !ok {
+			excluded = append(excluded, ExcludedCandidateSummary{
+				Preset:    cand.Preset,
+				Engine:    cand.Engine,
+				TotalGPUs: maxInt(cand.TotalGPUs, totalGPUsForRoles(cand.Preset, cand.Roles)),
+				Reason:    reason,
+			})
+			continue
+		}
+		cand.TotalGPUs = maxInt(cand.TotalGPUs, totalGPUsForRoles(cand.Preset, cand.Roles))
+		cand.Offload = cloneOffload(cand.Offload)
+
+		if norm.ValidateAdaptations && (cand.CapacityAdapted || clusterCapacityCapped) {
+			rolesCopy := cloneRoles(cand.Roles)
+			replayReq := ReplayRequest{
+				ClusterID:           norm.ClusterID,
+				Model:               norm.Model,
+				GPUSku:              firstNonEmpty(norm.GPUSku, resp.GPUSku),
+				GPUMemoryGiB:        norm.GPUMemoryGiB,
+				ModelParamsBillions: norm.ModelParamsBillions,
+				Preset:              cand.Preset,
+				Engine:              cand.Engine,
+				EngineVersion:       cand.EngineVersion,
+				Quantization:        cand.Quantization,
+				Roles:               &rolesCopy,
+				Workload:            norm.Workload,
+				Offload:             cloneOffload(cand.Offload),
+			}
+			replayResp, rErr := s.provider.Replay(runCtx, replayReq)
+			if rErr != nil {
+				if errors.Is(rErr, ErrProviderUnavailable) ||
+					errors.Is(rErr, context.Canceled) ||
+					errors.Is(rErr, context.DeadlineExceeded) ||
+					errors.Is(ctx.Err(), context.Canceled) {
+					return RecommendResponse{}, s.handleProviderError(ctx, RunKindRecommend, norm.ClusterID, norm.Model, norm.EngineVersion, reqJSON, rErr)
+				}
+				excluded = append(excluded, ExcludedCandidateSummary{
+					Preset:    cand.Preset,
+					Engine:    cand.Engine,
+					TotalGPUs: cand.TotalGPUs,
+					Reason:    "adaptation replay validation failed: " + redact.Sanitize(rErr.Error()),
+				})
+				continue
+			}
+			replayedMetrics := PredictedMetrics{
+				TTFTMs:                 replayResp.TTFTMs,
+				TPOTMs:                 replayResp.TPOTMs,
+				ITLMs:                  replayResp.ITLMs,
+				E2EMs:                  replayResp.E2EMs,
+				ThroughputTokensPerSec: replayResp.ThroughputTokensPerSec,
+				RequestRateRps:         replayResp.RequestRateRps,
+				PrefixCacheReusedRatio: replayResp.PrefixCacheReusedRatio,
+				RequestAccounting:      replayResp.RequestAccounting,
+			}
+			if hasInvalidMetrics(replayedMetrics) {
+				excluded = append(excluded, ExcludedCandidateSummary{
+					Preset:    cand.Preset,
+					Engine:    cand.Engine,
+					TotalGPUs: cand.TotalGPUs,
+					Reason:    "adaptation replay returned non-finite metrics",
+				})
+				continue
+			}
+			replayedGPUs := replayResp.TotalGPUs
+			if replayedGPUs <= 0 {
+				replayedGPUs = cand.TotalGPUs
+			}
+			if norm.SearchSpace.MaxTotalGPUs > 0 && replayedGPUs > norm.SearchSpace.MaxTotalGPUs {
+				excluded = append(excluded, ExcludedCandidateSummary{
+					Preset:    cand.Preset,
+					Engine:    cand.Engine,
+					TotalGPUs: replayedGPUs,
+					Reason:    fmt.Sprintf("adaptation replay totalGpus=%d exceeds maxTotalGpus=%d", replayedGPUs, norm.SearchSpace.MaxTotalGPUs),
+				})
+				continue
+			}
+			replayedSLAMet := evaluateSLA(replayedMetrics, norm.SLA)
+			if norm.SLA != nil && !replayedSLAMet {
+				excluded = append(excluded, ExcludedCandidateSummary{
+					Preset:    cand.Preset,
+					Engine:    cand.Engine,
+					TotalGPUs: replayedGPUs,
+					Reason:    fmt.Sprintf("adaptation replay violated SLA (%s)", firstViolatedSLA(replayedMetrics, norm.SLA)),
+				})
+				continue
+			}
+			cand.PredictedMetrics = replayedMetrics
+			cand.TotalGPUs = replayedGPUs
+			cand.SLAMet = replayedSLAMet
+			cand.Score = 0
+			cand.Notes = append(append([]string(nil), cand.Notes...), "replay-verified adapted topology")
+			if ok, reason := validateCandidateAgainstSearchSpace(cand, norm); !ok {
+				excluded = append(excluded, ExcludedCandidateSummary{
+					Preset:    cand.Preset,
+					Engine:    cand.Engine,
+					TotalGPUs: cand.TotalGPUs,
+					Reason:    "post-replay validation failed: " + reason,
+				})
+				continue
+			}
+		}
+
+		cand.ScoreSource = ScoreSourceAISimulate
+		cand.EstablishedOptimizations = deriveEstablishedOptimizations(cand)
+		validCandidates = append(validCandidates, cand)
+	}
+
+	maxCandidates := norm.MaxCandidates
+	if maxCandidates <= 0 {
+		maxCandidates = defaultMaxCandidates
+	}
+	if maxCandidates > maxAllowedCandidates {
+		maxCandidates = maxAllowedCandidates
+	}
+
+	needsScoring := false
+	for _, c := range validCandidates {
+		if !(c.Score > 0) || math.IsNaN(c.Score) || math.IsInf(c.Score, 0) {
+			needsScoring = true
+			break
+		}
+	}
+	if needsScoring && len(validCandidates) > 0 {
+		computeCandidateScores(validCandidates, norm.Strategy, norm.Objective)
+	}
+
+	resp.Candidates = finalizeCandidates(validCandidates, norm.Strategy, norm.Objective, maxCandidates, norm.JointSearch)
 	if resp.Candidates == nil {
 		resp.Candidates = []RecommendationCandidate{}
 	}
-	if resp.Warnings == nil {
-		resp.Warnings = []string{}
+	resp.ExcludedCandidates = excluded
+	resp.DefaultsApplied = dedupeStrings(append(defaultsApplied, resp.DefaultsApplied...))
+
+	warnings := make([]string, 0, len(serviceWarnings)+len(resp.Warnings)+1)
+	warnings = append(warnings, serviceWarnings...)
+	warnings = append(warnings, resp.Warnings...)
+	if len(resp.Candidates) == 0 {
+		warnings = append(warnings, "zero candidates satisfied the requested search space and constraints; no synthetic fallback or draft was fabricated")
 	}
+	resp.Warnings = dedupeStrings(warnings)
+
 	resp.RunID = newID("est")
 	engineVer := norm.EngineVersion
 	if engineVer == "" && len(resp.Candidates) > 0 {
@@ -228,6 +401,42 @@ func (s *Service) Recommend(ctx context.Context, req RecommendRequest) (Recommen
 		return RecommendResponse{}, err
 	}
 	return resp, nil
+}
+
+func (s *Service) resolveClusterHealthyGPUs(ctx context.Context, clusterID string) (int, bool, string) {
+	if clusterID == "" || s.store == nil {
+		return 0, false, ""
+	}
+	cls, ok, err := s.store.GetCluster(ctx, clusterID)
+	if err != nil || !ok {
+		return 0, false, ""
+	}
+	allocatable := 0
+	for _, g := range cls.GPUs {
+		if g.AllocatableGPUs > 0 {
+			allocatable += g.AllocatableGPUs
+		}
+	}
+	if cls.NodeSummary.TotalNodes > 0 {
+		healthyNodes := cls.NodeSummary.ReadyNodes
+		if cls.NodeSummary.SchedulableNodes < healthyNodes {
+			healthyNodes = cls.NodeSummary.SchedulableNodes
+		}
+		if healthyNodes <= 0 {
+			return 0, true, fmt.Sprintf("cluster %s reports 0 healthy schedulable nodes", clusterID)
+		}
+		if healthyNodes < cls.NodeSummary.TotalNodes && allocatable > 0 {
+			healthy := (allocatable * healthyNodes) / cls.NodeSummary.TotalNodes
+			if healthy > 0 {
+				return healthy, true, ""
+			}
+			return 0, true, fmt.Sprintf("cluster %s reports 0 healthy allocatable GPUs after scaling by %d/%d healthy nodes", clusterID, healthyNodes, cls.NodeSummary.TotalNodes)
+		}
+	}
+	if allocatable <= 0 {
+		return 0, true, fmt.Sprintf("cluster %s reports 0 healthy allocatable GPUs", clusterID)
+	}
+	return allocatable, true, ""
 }
 
 // ListRuns returns persisted estimate runs ordered newest-first, optionally filtered.
@@ -403,7 +612,7 @@ func validateReplayRequest(req ReplayRequest) (ReplayRequest, error) {
 		return ReplayRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: fmt.Sprintf("unsupported quantization %q (supported: fp32, bf16, fp16, fp8, int8, int4)", req.Quantization)}
 	}
 
-	wl, err := validateWorkload(req.Workload, true)
+	wl, _, err := validateWorkload(req.Workload, true)
 	if err != nil {
 		return ReplayRequest{}, err
 	}
@@ -430,20 +639,20 @@ func validateReplayRequest(req ReplayRequest) (ReplayRequest, error) {
 	return req, nil
 }
 
-func validateRecommendRequest(req RecommendRequest) (RecommendRequest, error) {
+func validateRecommendRequest(req RecommendRequest) (RecommendRequest, []string, error) {
 	req.ClusterID = strings.TrimSpace(req.ClusterID)
 	req.Model = strings.TrimSpace(req.Model)
 	if req.Model == "" {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "model is required"}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "model is required"}
 	}
 	if req.GPUMemoryGiB < 0 || math.IsNaN(req.GPUMemoryGiB) || math.IsInf(req.GPUMemoryGiB, 0) {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "gpuMemoryGiB must be a finite number >= 0"}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "gpuMemoryGiB must be a finite number >= 0"}
 	}
 	if req.ModelParamsBillions < 0 || math.IsNaN(req.ModelParamsBillions) || math.IsInf(req.ModelParamsBillions, 0) {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "modelParamsBillions must be a finite number >= 0"}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "modelParamsBillions must be a finite number >= 0"}
 	}
 	if req.MaxCandidates < 0 {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "maxCandidates must be >= 0"}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "maxCandidates must be >= 0"}
 	}
 
 	req.GPUSku = strings.TrimSpace(req.GPUSku)
@@ -451,45 +660,44 @@ func validateRecommendRequest(req RecommendRequest) (RecommendRequest, error) {
 	if req.Objective == "" {
 		req.Objective = ObjectiveFindConfiguration
 	} else if req.Objective != ObjectiveFindConfiguration && req.Objective != ObjectiveFindCapacity {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_objective", Message: fmt.Sprintf("unsupported objective %q (supported: find_configuration, find_capacity)", req.Objective)}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_objective", Message: fmt.Sprintf("unsupported objective %q (supported: find_configuration, find_capacity)", req.Objective)}
 	}
 
 	req.Strategy = strings.ToLower(strings.TrimSpace(req.Strategy))
 	if req.Strategy == "" {
 		req.Strategy = StrategyPareto
-	} else if req.Strategy != StrategyPareto && req.Strategy != StrategyMinGPUs {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_strategy", Message: fmt.Sprintf("unsupported strategy %q (supported: pareto, min_gpus)", req.Strategy)}
+	} else if !isValidStrategy(req.Strategy) {
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_strategy", Message: fmt.Sprintf("unsupported strategy %q (supported: pareto, min_gpus, throughput_per_gpu, e2e_latency, throughput)", req.Strategy)}
 	}
 
 	req.Preset = strings.ToLower(strings.TrimSpace(req.Preset))
 	if req.Preset != "" && !isValidPreset(req.Preset) {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)", req.Preset)}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)", req.Preset)}
 	}
 
 	req.Engine = strings.ToLower(strings.TrimSpace(req.Engine))
 	if req.Engine != "" && !isValidEngine(req.Engine) {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_engine", Message: fmt.Sprintf("unsupported engine %q (supported: vllm, sglang, trtllm)", req.Engine)}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_engine", Message: fmt.Sprintf("unsupported engine %q (supported: vllm, sglang, trtllm)", req.Engine)}
 	}
 
 	req.EngineVersion = strings.TrimSpace(req.EngineVersion)
 	req.Quantization = strings.ToLower(strings.TrimSpace(req.Quantization))
 	if req.Quantization != "" && !isValidQuantization(req.Quantization) {
-		return RecommendRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: fmt.Sprintf("unsupported quantization %q (supported: fp32, bf16, fp16, fp8, int8, int4)", req.Quantization)}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: fmt.Sprintf("unsupported quantization %q (supported: fp32, bf16, fp16, fp8, int8, int4)", req.Quantization)}
 	}
 
-	defaultLoad := req.Objective == ObjectiveFindConfiguration
-	wl, err := validateWorkload(req.Workload, defaultLoad)
+	wl, defaultsApplied, err := validateWorkload(req.Workload, true)
 	if err != nil {
-		return RecommendRequest{}, err
+		return RecommendRequest{}, nil, err
 	}
 	req.Workload = wl
 
 	if err := validateSLA(req.SLA); err != nil {
-		return RecommendRequest{}, err
+		return RecommendRequest{}, nil, err
 	}
 	space, err := validateSearchSpace(req.SearchSpace)
 	if err != nil {
-		return RecommendRequest{}, err
+		return RecommendRequest{}, nil, err
 	}
 	req.SearchSpace = space
 
@@ -498,74 +706,82 @@ func validateRecommendRequest(req RecommendRequest) (RecommendRequest, error) {
 	}
 
 	if err := validateOffload(req.Offload, candidateEngines(req)); err != nil {
-		return RecommendRequest{}, err
+		return RecommendRequest{}, nil, err
 	}
 	req.Offload = cloneOffload(req.Offload)
-	return req, nil
+	return req, defaultsApplied, nil
 }
 
-func validateWorkload(w WorkloadConfig, defaultConcurrency bool) (WorkloadConfig, error) {
+func validateWorkload(w WorkloadConfig, defaultConcurrency bool) (WorkloadConfig, []string, error) {
 	if w.TargetConcurrency != nil && w.TargetRequestRate != nil {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "targetConcurrency and targetRequestRate are mutually exclusive",
 		}
 	}
 	if w.InputTokens < 0 || w.OutputTokens < 0 {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "inputTokens and outputTokens must be >= 0",
 		}
 	}
 	if w.CachedPrefixTokens < 0 {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "cachedPrefixTokens must be >= 0",
 		}
 	}
 	if math.IsNaN(w.RandomRangeRatio) || math.IsInf(w.RandomRangeRatio, 0) || w.RandomRangeRatio < 0 || w.RandomRangeRatio > 1 {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "randomRangeRatio must be a finite number in [0, 1]",
 		}
 	}
 	if w.TargetConcurrency != nil && *w.TargetConcurrency <= 0 {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "targetConcurrency must be >= 1",
 		}
 	}
 	if w.TargetRequestRate != nil && (math.IsNaN(*w.TargetRequestRate) || math.IsInf(*w.TargetRequestRate, 0) || *w.TargetRequestRate <= 0) {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "targetRequestRate must be a finite number > 0",
 		}
 	}
 
+	var defaults []string
 	if w.InputTokens == 0 {
-		w.InputTokens = 512
+		w.InputTokens = DefaultInputTokens
+		defaults = append(defaults, fmt.Sprintf("workload.inputTokens=%d (synthetic default, not observed traffic)", DefaultInputTokens))
 	}
 	if w.OutputTokens == 0 {
-		w.OutputTokens = 128
+		w.OutputTokens = DefaultOutputTokens
+		defaults = append(defaults, fmt.Sprintf("workload.outputTokens=%d (synthetic default, not observed traffic)", DefaultOutputTokens))
+	}
+	if w.CachedPrefixTokens == 0 {
+		w.CachedPrefixTokens = DefaultCachedPrefixTokens
+		defaults = append(defaults, fmt.Sprintf("workload.cachedPrefixTokens=%d (synthetic default, not observed traffic)", DefaultCachedPrefixTokens))
 	}
 	if w.CachedPrefixTokens > w.InputTokens {
-		return WorkloadConfig{}, &APIError{
+		return WorkloadConfig{}, nil, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    "invalid_workload",
 			Message: "cachedPrefixTokens cannot exceed inputTokens",
 		}
 	}
 	if defaultConcurrency && w.TargetConcurrency == nil && w.TargetRequestRate == nil {
-		c := 16
+		c := DefaultTargetConcurrency
 		w.TargetConcurrency = &c
+		defaults = append(defaults, fmt.Sprintf("workload.targetConcurrency=%d (synthetic default, not observed traffic)", DefaultTargetConcurrency))
 	}
-	return w, nil
+	return w, defaults, nil
 }
 
 func validateOffload(offload *OffloadConfig, engines []string) error {
@@ -794,6 +1010,15 @@ func validateRoleSearchBounds(name string, b *RoleSearchBounds) error {
 	return nil
 }
 
+func isValidStrategy(s string) bool {
+	switch s {
+	case StrategyPareto, StrategyMinGPUs, StrategyThroughputPerGPU, StrategyE2ELatency, StrategyThroughput:
+		return true
+	default:
+		return false
+	}
+}
+
 func isValidPreset(p string) bool {
 	return p == PresetAggregated || p == PresetKVRouter || p == PresetDisaggregated
 }
@@ -808,12 +1033,345 @@ func isValidQuantization(q string) bool {
 	return ok
 }
 
+func normalizeCandidateFields(c RecommendationCandidate) RecommendationCandidate {
+	c.Preset = strings.ToLower(strings.TrimSpace(c.Preset))
+	c.Engine = strings.ToLower(strings.TrimSpace(c.Engine))
+	c.Quantization = strings.ToLower(strings.TrimSpace(c.Quantization))
+	c.EngineVersion = strings.TrimSpace(c.EngineVersion)
+	return c
+}
+
+func validateCandidateAgainstSearchSpace(cand RecommendationCandidate, req RecommendRequest) (bool, string) {
+	if !isValidPreset(cand.Preset) {
+		return false, fmt.Sprintf("invalid preset %q", cand.Preset)
+	}
+	if req.SearchSpace != nil && len(req.SearchSpace.Presets) > 0 {
+		if !containsString(req.SearchSpace.Presets, cand.Preset) {
+			return false, fmt.Sprintf("preset %q is outside searchSpace.presets", cand.Preset)
+		}
+	} else if !req.JointSearch && req.Preset != "" && cand.Preset != req.Preset {
+		return false, fmt.Sprintf("preset %q does not match requested preset %q", cand.Preset, req.Preset)
+	}
+
+	if !isValidEngine(cand.Engine) {
+		return false, fmt.Sprintf("invalid engine %q", cand.Engine)
+	}
+	if req.SearchSpace != nil && len(req.SearchSpace.Engines) > 0 {
+		if !containsString(req.SearchSpace.Engines, cand.Engine) {
+			return false, fmt.Sprintf("engine %q is outside searchSpace.engines", cand.Engine)
+		}
+	} else if req.Engine != "" && cand.Engine != req.Engine {
+		return false, fmt.Sprintf("engine %q does not match requested engine %q", cand.Engine, req.Engine)
+	}
+
+	if cand.Quantization != "" {
+		if !isValidQuantization(cand.Quantization) {
+			return false, fmt.Sprintf("invalid quantization %q", cand.Quantization)
+		}
+		if req.SearchSpace != nil && len(req.SearchSpace.Quantizations) > 0 {
+			if !containsString(req.SearchSpace.Quantizations, cand.Quantization) {
+				return false, fmt.Sprintf("quantization %q is outside searchSpace.quantizations", cand.Quantization)
+			}
+		} else if req.Quantization != "" && cand.Quantization != req.Quantization {
+			return false, fmt.Sprintf("quantization %q does not match requested quantization %q", cand.Quantization, req.Quantization)
+		}
+	}
+
+	var gpusPerNode, maxTotalGPUs int
+	var workerBounds, prefillBounds, decodeBounds *RoleSearchBounds
+	if req.SearchSpace != nil {
+		gpusPerNode = req.SearchSpace.GPUsPerNode
+		maxTotalGPUs = req.SearchSpace.MaxTotalGPUs
+		workerBounds = req.SearchSpace.Worker
+		prefillBounds = req.SearchSpace.Prefill
+		decodeBounds = req.SearchSpace.Decode
+	}
+
+	if cand.Preset == PresetDisaggregated {
+		if cand.Roles.Worker != nil || cand.Roles.Prefill == nil || cand.Roles.Decode == nil {
+			return false, "dynamo-disagg requires prefill and decode roles without worker role"
+		}
+		if ok, reason := checkRoleBounds("prefill", cand.Roles.Prefill, prefillBounds, gpusPerNode); !ok {
+			return false, reason
+		}
+		if ok, reason := checkRoleBounds("decode", cand.Roles.Decode, decodeBounds, gpusPerNode); !ok {
+			return false, reason
+		}
+	} else {
+		if cand.Roles.Prefill != nil || cand.Roles.Decode != nil || cand.Roles.Worker == nil {
+			return false, fmt.Sprintf("%s requires worker role without prefill/decode roles", cand.Preset)
+		}
+		if ok, reason := checkRoleBounds("worker", cand.Roles.Worker, workerBounds, gpusPerNode); !ok {
+			return false, reason
+		}
+	}
+
+	effectiveTotal := maxInt(cand.TotalGPUs, totalGPUsForRoles(cand.Preset, cand.Roles))
+	if effectiveTotal <= 0 {
+		return false, "totalGpus must be > 0"
+	}
+	if maxTotalGPUs > 0 && effectiveTotal > maxTotalGPUs {
+		return false, fmt.Sprintf("totalGpus=%d exceeds maxTotalGpus=%d", effectiveTotal, maxTotalGPUs)
+	}
+
+	if cand.Offload != nil {
+		if math.IsNaN(cand.Offload.CPUKVCacheGiB) || math.IsInf(cand.Offload.CPUKVCacheGiB, 0) || cand.Offload.CPUKVCacheGiB < 0 {
+			return false, "offload.cpuKvCacheGiB must be a finite number >= 0"
+		}
+		if cand.Offload.KVCacheBytesPerToken < 0 {
+			return false, "offload.kvCacheBytesPerToken must be >= 0"
+		}
+		if cand.Offload.Enabled {
+			if req.Offload != nil && !req.Offload.Enabled {
+				return false, "offload was explicitly disabled in request"
+			}
+			if cand.Engine != EngineVLLM {
+				return false, fmt.Sprintf("CPU KV-cache offload requires engine \"vllm\", got %q", cand.Engine)
+			}
+			if !cand.Offload.PrefixCachingEnabled {
+				return false, "CPU KV-cache offload requires prefixCachingEnabled=true"
+			}
+			if cand.Offload.CPUKVCacheGiB <= 0 {
+				return false, "CPU KV-cache offload requires cpuKvCacheGiB > 0"
+			}
+		}
+	}
+
+	if hasInvalidMetrics(cand.PredictedMetrics) {
+		return false, "predictedMetrics contains non-finite values"
+	}
+	return true, ""
+}
+
+func checkRoleBounds(roleName string, rc *RoleConfig, bounds *RoleSearchBounds, gpusPerNode int) (bool, string) {
+	if rc == nil {
+		return false, fmt.Sprintf("missing %s role", roleName)
+	}
+	if rc.Replicas < 1 {
+		return false, fmt.Sprintf("%s.replicas=%d must be >= 1", roleName, rc.Replicas)
+	}
+	if rc.TensorParallelSize < 1 {
+		return false, fmt.Sprintf("%s.tensorParallelSize=%d must be >= 1", roleName, rc.TensorParallelSize)
+	}
+	if rc.PipelineParallelSize < 0 || rc.DataParallelSize < 0 || rc.ExpertParallelSize < 0 {
+		return false, fmt.Sprintf("%s parallelism values must be >= 0", roleName)
+	}
+	if gpusPerNode > 0 && rc.TensorParallelSize > gpusPerNode {
+		return false, fmt.Sprintf("%s.tensorParallelSize=%d exceeds gpusPerNode=%d", roleName, rc.TensorParallelSize, gpusPerNode)
+	}
+	if bounds == nil {
+		return true, ""
+	}
+	pp := defaultMinOne(rc.PipelineParallelSize)
+	dp := defaultMinOne(rc.DataParallelSize)
+	ep := rc.ExpertParallelSize
+	for _, check := range []struct {
+		field string
+		val   int
+		b     IntBounds
+	}{
+		{"replicas", rc.Replicas, bounds.Replicas},
+		{"tensorParallelSize", rc.TensorParallelSize, bounds.TensorParallelSize},
+		{"pipelineParallelSize", pp, bounds.PipelineParallelSize},
+		{"dataParallelSize", dp, bounds.DataParallelSize},
+		{"expertParallelSize", ep, bounds.ExpertParallelSize},
+	} {
+		if check.b.Min > 0 && check.val < check.b.Min {
+			return false, fmt.Sprintf("%s.%s=%d is below min=%d", roleName, check.field, check.val, check.b.Min)
+		}
+		if check.b.Max > 0 && check.val > check.b.Max {
+			return false, fmt.Sprintf("%s.%s=%d exceeds max=%d", roleName, check.field, check.val, check.b.Max)
+		}
+	}
+	return true, ""
+}
+
+func hasInvalidMetrics(m PredictedMetrics) bool {
+	for _, v := range []float64{
+		m.TTFTMs,
+		m.TPOTMs,
+		m.ITLMs,
+		m.E2EMs,
+		m.ThroughputTokensPerSec,
+		m.RequestRateRps,
+		m.PrefixCacheReusedRatio,
+	} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func totalGPUsForRoles(preset string, roles DeploymentRoles) int {
+	if preset == PresetDisaggregated {
+		if roles.Prefill == nil || roles.Decode == nil {
+			return 0
+		}
+		return maxInt(roles.Prefill.Replicas, 1)*roleGPUs(roles.Prefill) +
+			maxInt(roles.Decode.Replicas, 1)*roleGPUs(roles.Decode)
+	}
+	if roles.Worker == nil {
+		return 0
+	}
+	return maxInt(roles.Worker.Replicas, 1) * roleGPUs(roles.Worker)
+}
+
+func deriveEstablishedOptimizations(cand RecommendationCandidate) []string {
+	set := make(map[string]struct{})
+	hasOffload := cand.Offload != nil &&
+		cand.Offload.Enabled &&
+		cand.Engine == EngineVLLM &&
+		cand.Offload.PrefixCachingEnabled &&
+		!math.IsNaN(cand.Offload.CPUKVCacheGiB) &&
+		!math.IsInf(cand.Offload.CPUKVCacheGiB, 0) &&
+		cand.Offload.CPUKVCacheGiB > 0
+	hasPrefixCaching := cand.Offload != nil && cand.Offload.PrefixCachingEnabled
+
+	if cand.Preset == PresetKVRouter {
+		set["kv_aware_routing"] = struct{}{}
+	}
+	if cand.Preset == PresetDisaggregated {
+		set["disaggregated_prefill_decode"] = struct{}{}
+	}
+	if hasOffload {
+		set["prefix_caching"] = struct{}{}
+		set["cpu_kv_offload"] = struct{}{}
+	} else if hasPrefixCaching {
+		set["prefix_caching"] = struct{}{}
+	}
+	switch cand.Quantization {
+	case "fp8", "int8", "int4":
+		set["quantization_"+cand.Quantization] = struct{}{}
+	}
+	hasEP, hasDP := false, false
+	for _, r := range []*RoleConfig{cand.Roles.Worker, cand.Roles.Prefill, cand.Roles.Decode} {
+		if r == nil {
+			continue
+		}
+		if r.ExpertParallelSize > 1 {
+			hasEP = true
+		}
+		if r.DataParallelSize > 1 {
+			hasDP = true
+		}
+	}
+	if hasEP {
+		set["expert_parallelism"] = struct{}{}
+	}
+	if hasDP {
+		set["data_parallelism"] = struct{}{}
+	}
+
+	for _, raw := range cand.EstablishedOptimizations {
+		opt := strings.ToLower(strings.TrimSpace(raw))
+		if opt == "" {
+			continue
+		}
+		switch opt {
+		case "cpu_kv_offload":
+			if !hasOffload {
+				continue
+			}
+		case "prefix_caching":
+			if !hasPrefixCaching && !hasOffload {
+				continue
+			}
+		case "disaggregated_prefill_decode":
+			if cand.Preset != PresetDisaggregated {
+				continue
+			}
+		case "kv_aware_routing":
+			if cand.Preset != PresetKVRouter {
+				continue
+			}
+		case "expert_parallelism":
+			if !hasEP {
+				continue
+			}
+		case "data_parallelism":
+			if !hasDP {
+				continue
+			}
+		}
+		if strings.HasPrefix(opt, "quantization_") && opt != "quantization_"+cand.Quantization {
+			continue
+		}
+		set[opt] = struct{}{}
+	}
+
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cloneRoles(src DeploymentRoles) DeploymentRoles {
+	var out DeploymentRoles
+	if src.Worker != nil {
+		cp := *src.Worker
+		if len(src.Worker.EngineArgs) > 0 {
+			cp.EngineArgs = append([]string(nil), src.Worker.EngineArgs...)
+		}
+		out.Worker = &cp
+	}
+	if src.Prefill != nil {
+		cp := *src.Prefill
+		if len(src.Prefill.EngineArgs) > 0 {
+			cp.EngineArgs = append([]string(nil), src.Prefill.EngineArgs...)
+		}
+		out.Prefill = &cp
+	}
+	if src.Decode != nil {
+		cp := *src.Decode
+		if len(src.Decode.EngineArgs) > 0 {
+			cp.EngineArgs = append([]string(nil), src.Decode.EngineArgs...)
+		}
+		out.Decode = &cp
+	}
+	return out
+}
+
 func cloneOffload(src *OffloadConfig) *OffloadConfig {
 	if src == nil {
 		return nil
 	}
 	cp := *src
 	return &cp
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func mustMarshalJSON(v any) string {

@@ -397,3 +397,104 @@ func TestEstimateValidationUnavailableBusyAndRedaction(t *testing.T) {
 		t.Fatalf("expected leaked secret to be redacted, got %q", leakRes.Content[0].Text)
 	}
 }
+
+func TestEstimateRecommendJointSearchSchemaDefaultsAndErrors(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	estSvc := estimate.NewService(estimate.NewStubProvider(), st, estimate.ServiceOptions{Mode: "stub"})
+	srv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"core", "storage", "estimate", "simulation"},
+		Estimate: estSvc,
+	})
+
+	// 1. Tool count stays 29 total, schema exposes joint_search, validate_adaptations, and 5 strategies.
+	listRes := srv.HandleRequest(ctx, Request{
+		JSONRPC: JSONRPCVersion,
+		ID:      json.RawMessage(`99`),
+		Method:  "tools/list",
+	}).Result.(ListToolsResult)
+	if len(listRes.Tools) != 29 {
+		t.Fatalf("expected 29 tools, got %d", len(listRes.Tools))
+	}
+	var recSpec *ToolSpec
+	for i := range listRes.Tools {
+		if listRes.Tools[i].Name == "estimate_recommend" {
+			recSpec = &listRes.Tools[i]
+			break
+		}
+	}
+	if recSpec == nil {
+		t.Fatal("estimate_recommend missing from tools/list")
+	}
+	props := recSpec.InputSchema["properties"].(map[string]any)
+	for _, key := range []string{"joint_search", "jointSearch", "validate_adaptations", "validateAdaptations"} {
+		if _, ok := props[key]; !ok {
+			t.Fatalf("expected %q in estimate_recommend schema", key)
+		}
+	}
+	stratEnum := props["strategy"].(map[string]any)["enum"].([]string)
+	if len(stratEnum) != 5 {
+		t.Fatalf("expected 5 strategies in enum, got %+v", stratEnum)
+	}
+
+	// 2. Round-trip joint_search + validate_adaptations + throughput_per_gpu returns new metadata fields.
+	res, payload := callTool(t, srv, "estimate_recommend", map[string]any{
+		"model":                "Qwen/Qwen3-8B",
+		"strategy":             "throughput_per_gpu",
+		"joint_search":         true,
+		"validate_adaptations": true,
+	})
+	if res.IsError {
+		t.Fatalf("joint estimate_recommend failed: %+v", payload)
+	}
+	candidates := payload["candidates"].([]any)
+	if len(candidates) == 0 {
+		t.Fatalf("expected non-empty candidates, got %+v", payload)
+	}
+	first := candidates[0].(map[string]any)
+	if first["scoreSource"] != "aisimulate" || first["score"].(float64) <= 0 {
+		t.Fatalf("expected scoreSource=aisimulate and positive score, got %+v", first)
+	}
+	if first["selectionReason"] == "" {
+		t.Fatalf("expected selectionReason on rank #1, got %+v", first)
+	}
+	defaults, ok := payload["defaultsApplied"].([]any)
+	if !ok || len(defaults) == 0 {
+		t.Fatalf("expected defaultsApplied in response, got %+v", payload)
+	}
+
+	// 3. Unknown strategy rejected with invalid_strategy; conflicting joint flags rejected.
+	badStratRes, badStrat := callTool(t, srv, "estimate_recommend", map[string]any{
+		"model":    "Qwen/Qwen3-8B",
+		"strategy": "unknown_strat",
+	})
+	if !badStratRes.IsError || badStrat["code"] != "invalid_strategy" {
+		t.Fatalf("expected invalid_strategy error, got %+v", badStrat)
+	}
+	conflictRes, conflict := callTool(t, srv, "estimate_recommend", map[string]any{
+		"model":        "Qwen/Qwen3-8B",
+		"joint_search": true,
+		"jointSearch":  false,
+	})
+	if !conflictRes.IsError || conflict["code"] != "invalid_request" {
+		t.Fatalf("expected invalid_request for conflicting joint_search flags, got %+v", conflict)
+	}
+
+	// 4. Unavailable provider with joint_search=true returns isError=true, code="unavailable" with zero fallback.
+	unavailSrv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"estimate"},
+		Estimate: estimate.NewService(estimate.NewUnavailableProvider("http", "", "sidecar down"), st, estimate.ServiceOptions{Mode: "http"}),
+	})
+	unRes, unPayload := callTool(t, unavailSrv, "estimate_recommend", map[string]any{
+		"model":        "Qwen/Qwen3-8B",
+		"joint_search": true,
+	})
+	if !unRes.IsError || unPayload["code"] != "unavailable" || unPayload["field"] != "provider" {
+		t.Fatalf("expected unavailable error on joint_search, got %+v", unPayload)
+	}
+	if _, leaked := unPayload["candidates"]; leaked {
+		t.Fatalf("unexpected fallback candidates in unavailable response: %+v", unPayload)
+	}
+}

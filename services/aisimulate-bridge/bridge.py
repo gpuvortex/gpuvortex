@@ -32,16 +32,23 @@ DEFAULT_ENGINE = "vllm"
 DEFAULT_PRESET = "dynamo-agg"
 DEFAULT_QUANTIZATION = "bf16"
 DEFAULT_BLOCK_SIZE_TOKENS = 16
+DEFAULT_INPUT_TOKENS = 1024
+DEFAULT_OUTPUT_TOKENS = 128
+DEFAULT_CACHED_PREFIX_TOKENS = 0
+DEFAULT_TARGET_CONCURRENCY = 10
+DEFAULT_MAX_TOTAL_GPUS = 32
+DEFAULT_JOINT_OFFLOAD_GIB = 64.0
 DEFAULT_MAX_CANDIDATES = 8
 MAX_ALLOWED_CANDIDATES = 32
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB
 GIB_BYTES = 1024 * 1024 * 1024
+SCORE_SOURCE_AISIMULATE = "aisimulate"
 
 VALID_PRESETS = ("dynamo-agg", "dynamo-kv-router", "dynamo-disagg")
 VALID_ENGINES = ("vllm", "sglang", "trtllm")
 VALID_QUANTIZATIONS = ("fp32", "bf16", "fp16", "fp8", "int8", "int4")
 VALID_OBJECTIVES = ("find_configuration", "find_capacity")
-VALID_STRATEGIES = ("pareto", "min_gpus")
+VALID_STRATEGIES = ("pareto", "min_gpus", "throughput_per_gpu", "e2e_latency", "throughput")
 
 _REDACTED = "[REDACTED]"
 _REDACTED_HF_TOKEN = "[REDACTED_HF_TOKEN]"
@@ -417,7 +424,7 @@ def _normalize_roles(preset: str, flat_replicas: int, flat_tp: int, raw_roles: A
     return {"worker": worker}
 
 
-def _validate_workload(raw: Any, default_concurrency: bool) -> dict[str, Any]:
+def _validate_workload(raw: Any, default_concurrency: bool) -> tuple[dict[str, Any], list[str]]:
     if raw is None:
         wl: dict[str, Any] = {}
     elif isinstance(raw, Mapping):
@@ -433,9 +440,30 @@ def _validate_workload(raw: Any, default_concurrency: bool) -> dict[str, Any]:
             "targetConcurrency and targetRequestRate are mutually exclusive",
         )
 
-    input_tokens = _as_non_negative_int(wl.get("inputTokens"), "workload.inputTokens", "invalid_workload") or 512
-    output_tokens = _as_non_negative_int(wl.get("outputTokens"), "workload.outputTokens", "invalid_workload") or 128
-    cached_prefix = _as_non_negative_int(wl.get("cachedPrefixTokens"), "workload.cachedPrefixTokens", "invalid_workload")
+    defaults_applied: list[str] = []
+    raw_input = _as_non_negative_int(wl.get("inputTokens"), "workload.inputTokens", "invalid_workload")
+    if raw_input == 0:
+        input_tokens = DEFAULT_INPUT_TOKENS
+        defaults_applied.append(f"workload.inputTokens={DEFAULT_INPUT_TOKENS} (synthetic default, not observed traffic)")
+    else:
+        input_tokens = raw_input
+
+    raw_output = _as_non_negative_int(wl.get("outputTokens"), "workload.outputTokens", "invalid_workload")
+    if raw_output == 0:
+        output_tokens = DEFAULT_OUTPUT_TOKENS
+        defaults_applied.append(f"workload.outputTokens={DEFAULT_OUTPUT_TOKENS} (synthetic default, not observed traffic)")
+    else:
+        output_tokens = raw_output
+
+    raw_cached = _as_non_negative_int(wl.get("cachedPrefixTokens"), "workload.cachedPrefixTokens", "invalid_workload")
+    if raw_cached == 0:
+        cached_prefix = DEFAULT_CACHED_PREFIX_TOKENS
+        defaults_applied.append(
+            f"workload.cachedPrefixTokens={DEFAULT_CACHED_PREFIX_TOKENS} (synthetic default, not observed traffic)"
+        )
+    else:
+        cached_prefix = raw_cached
+
     if cached_prefix > input_tokens:
         raise BridgeValidationError("invalid_workload", "cachedPrefixTokens cannot exceed inputTokens")
 
@@ -452,9 +480,8 @@ def _validate_workload(raw: Any, default_concurrency: bool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "inputTokens": input_tokens,
         "outputTokens": output_tokens,
+        "cachedPrefixTokens": cached_prefix,
     }
-    if cached_prefix > 0:
-        out["cachedPrefixTokens"] = cached_prefix
     if random_range_ratio > 0:
         out["randomRangeRatio"] = random_range_ratio
     if wl.get("seed") is not None:
@@ -472,7 +499,631 @@ def _validate_workload(raw: Any, default_concurrency: bool) -> dict[str, Any]:
             raise BridgeValidationError("invalid_workload", "targetRequestRate must be a finite number > 0")
         out["targetRequestRate"] = rate
     elif default_concurrency:
-        out["targetConcurrency"] = 16
+        out["targetConcurrency"] = DEFAULT_TARGET_CONCURRENCY
+        defaults_applied.append(
+            f"workload.targetConcurrency={DEFAULT_TARGET_CONCURRENCY} (synthetic default, not observed traffic)"
+        )
+    return out, defaults_applied
+
+
+def _validate_int_bounds(raw: Any, field_prefix: str) -> dict[str, int]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise BridgeValidationError("invalid_search_space", f"{field_prefix} must be an object")
+    min_val = _as_non_negative_int(raw.get("min"), f"{field_prefix}.min", "invalid_search_space")
+    max_val = _as_non_negative_int(raw.get("max"), f"{field_prefix}.max", "invalid_search_space")
+    if min_val > 0 and max_val > 0 and min_val > max_val:
+        raise BridgeValidationError("invalid_search_space", f"{field_prefix} min cannot exceed max")
+    out: dict[str, int] = {}
+    if min_val > 0:
+        out["min"] = min_val
+    if max_val > 0:
+        out["max"] = max_val
+    return out
+
+
+def _validate_role_search_bounds(raw: Any, role_name: str) -> dict[str, dict[str, int]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise BridgeValidationError("invalid_search_space", f"searchSpace.{role_name} must be an object")
+    out: dict[str, dict[str, int]] = {}
+    for field in (
+        "replicas",
+        "tensorParallelSize",
+        "pipelineParallelSize",
+        "dataParallelSize",
+        "expertParallelSize",
+    ):
+        bounds = _validate_int_bounds(raw.get(field), f"searchSpace.{role_name}.{field}")
+        if bounds:
+            out[field] = bounds
+    return out or None
+
+
+def _validate_search_space(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise BridgeValidationError("invalid_search_space", "searchSpace must be an object")
+    out: dict[str, Any] = {}
+    max_total_gpus = _as_non_negative_int(raw.get("maxTotalGpus"), "searchSpace.maxTotalGpus", "invalid_search_space")
+    gpus_per_node = _as_non_negative_int(raw.get("gpusPerNode"), "searchSpace.gpusPerNode", "invalid_search_space")
+    if max_total_gpus > 0:
+        out["maxTotalGpus"] = max_total_gpus
+    if gpus_per_node > 0:
+        out["gpusPerNode"] = gpus_per_node
+    if raw.get("presets") is not None:
+        if not isinstance(raw["presets"], list):
+            raise BridgeValidationError("invalid_search_space", "searchSpace.presets must be an array")
+        presets = [str(p).strip().lower() for p in raw["presets"] if str(p).strip()]
+        for p in presets:
+            if p not in VALID_PRESETS:
+                raise BridgeValidationError("invalid_preset", f'unsupported preset "{p}" in searchSpace')
+        if presets:
+            out["presets"] = presets
+    if raw.get("engines") is not None:
+        if not isinstance(raw["engines"], list):
+            raise BridgeValidationError("invalid_search_space", "searchSpace.engines must be an array")
+        engines = [str(e).strip().lower() for e in raw["engines"] if str(e).strip()]
+        for eng in engines:
+            if eng not in VALID_ENGINES:
+                raise BridgeValidationError("invalid_engine", f'unsupported engine "{eng}" in searchSpace')
+        if engines:
+            out["engines"] = engines
+    if raw.get("quantizations") is not None:
+        if not isinstance(raw["quantizations"], list):
+            raise BridgeValidationError("invalid_search_space", "searchSpace.quantizations must be an array")
+        quants = [str(q).strip().lower() for q in raw["quantizations"] if str(q).strip()]
+        for q in quants:
+            if q not in VALID_QUANTIZATIONS:
+                raise BridgeValidationError("invalid_search_space", f'unsupported quantization "{q}" in searchSpace')
+        if quants:
+            out["quantizations"] = quants
+    for role_name in ("worker", "prefill", "decode"):
+        role_bounds = _validate_role_search_bounds(raw.get(role_name), role_name)
+        if role_bounds is not None:
+            out[role_name] = role_bounds
+    return out
+
+
+def _has_invalid_metrics(metrics: Mapping[str, Any]) -> bool:
+    for key in (
+        "ttftMs",
+        "tpotMs",
+        "itlMs",
+        "e2eMs",
+        "throughputTokensPerSec",
+        "requestRateRps",
+        "prefixCacheReusedRatio",
+    ):
+        val = metrics.get(key, 0.0)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return True
+        fval = float(val)
+        if math.isnan(fval) or math.isinf(fval):
+            return True
+    return False
+
+
+def _first_violated_sla(metrics: Mapping[str, Any], sla: Mapping[str, float] | None) -> str:
+    if not sla:
+        return "none"
+    for target_key, metric_key in (
+        ("ttftTargetMs", "ttftMs"),
+        ("tpotTargetMs", "tpotMs"),
+        ("itlTargetMs", "itlMs"),
+        ("e2eTargetMs", "e2eMs"),
+    ):
+        target = sla.get(target_key)
+        if target is not None and float(metrics.get(metric_key, 0.0)) > target:
+            return metric_key
+    return "none"
+
+
+def _check_role_bounds(
+    role_name: str,
+    role: Mapping[str, Any] | None,
+    bounds: Mapping[str, Mapping[str, int]] | None,
+    gpus_per_node: int,
+) -> tuple[bool, str]:
+    if not isinstance(role, Mapping):
+        return False, f"missing {role_name} role"
+    replicas = role.get("replicas")
+    tp = role.get("tensorParallelSize")
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
+        return False, f"{role_name}.replicas={replicas} must be >= 1"
+    if isinstance(tp, bool) or not isinstance(tp, int) or tp < 1:
+        return False, f"{role_name}.tensorParallelSize={tp} must be >= 1"
+    pp = role.get("pipelineParallelSize") or 1
+    dp = role.get("dataParallelSize") or 1
+    ep = role.get("expertParallelSize") or 0
+    if pp < 0 or dp < 0 or ep < 0:
+        return False, f"{role_name} parallelism values must be >= 0"
+    if gpus_per_node > 0 and tp > gpus_per_node:
+        return False, f"{role_name}.tensorParallelSize={tp} exceeds gpusPerNode={gpus_per_node}"
+    if bounds:
+        for field, val in (
+            ("replicas", replicas),
+            ("tensorParallelSize", tp),
+            ("pipelineParallelSize", max(int(pp), 1)),
+            ("dataParallelSize", max(int(dp), 1)),
+            ("expertParallelSize", int(ep)),
+        ):
+            fb = bounds.get(field)
+            if not fb:
+                continue
+            min_v = fb.get("min", 0)
+            max_v = fb.get("max", 0)
+            if min_v > 0 and val < min_v:
+                return False, f"{role_name}.{field}={val} is below min={min_v}"
+            if max_v > 0 and val > max_v:
+                return False, f"{role_name}.{field}={val} exceeds max={max_v}"
+    return True, ""
+
+
+def _normalize_candidate_offload(raw: Any) -> tuple[dict[str, Any] | None, str]:
+    if raw is None:
+        return None, ""
+    if not isinstance(raw, Mapping):
+        return None, "offload must be an object"
+    enabled = bool(raw.get("enabled"))
+    prefix_caching = bool(raw.get("prefixCachingEnabled", raw.get("prefix_caching_enabled", False)))
+    cpu_gib_raw = raw.get("cpuKvCacheGiB", raw.get("cpu_kv_cache_gib", 0.0))
+    try:
+        cpu_gib = _as_finite_float(
+            cpu_gib_raw if cpu_gib_raw is not None else 0.0,
+            "offload.cpuKvCacheGiB",
+            status=422,
+            code="invalid_offload_config",
+        )
+    except BridgeValidationError as exc:
+        return None, str(exc)
+    if cpu_gib < 0:
+        return None, "offload.cpuKvCacheGiB must be a finite number >= 0"
+    kv_bpt_raw = raw.get("kvCacheBytesPerToken", raw.get("kv_cache_bytes_per_token"))
+    kv_bpt = 0
+    if kv_bpt_raw is not None:
+        if isinstance(kv_bpt_raw, bool) or not isinstance(kv_bpt_raw, int) or kv_bpt_raw < 0:
+            return None, "offload.kvCacheBytesPerToken must be >= 0"
+        kv_bpt = kv_bpt_raw
+    out: dict[str, Any] = {
+        "enabled": enabled,
+        "prefixCachingEnabled": prefix_caching,
+    }
+    if cpu_gib > 0:
+        out["cpuKvCacheGiB"] = cpu_gib
+    if kv_bpt > 0:
+        out["kvCacheBytesPerToken"] = kv_bpt
+    return out, ""
+
+
+def _validate_candidate_against_search_space(
+    cand: Mapping[str, Any],
+    *,
+    allowed_presets: list[str],
+    allowed_engines: list[str],
+    allowed_quants: list[str],
+    search_space: Mapping[str, Any],
+    max_total_gpus: int,
+    explicit_offload_disabled: bool,
+) -> tuple[bool, str]:
+    preset = str(cand.get("preset") or "").strip().lower()
+    if preset not in VALID_PRESETS:
+        return False, f'invalid preset "{preset}"'
+    if allowed_presets and preset not in allowed_presets:
+        return False, f'preset "{preset}" is outside searchSpace.presets'
+
+    engine = str(cand.get("engine") or "").strip().lower()
+    if engine not in VALID_ENGINES:
+        return False, f'invalid engine "{engine}"'
+    if allowed_engines and engine not in allowed_engines:
+        return False, f'engine "{engine}" is outside searchSpace.engines'
+
+    quant = str(cand.get("quantization") or "").strip().lower()
+    if quant:
+        if quant not in VALID_QUANTIZATIONS:
+            return False, f'invalid quantization "{quant}"'
+        if allowed_quants and quant not in allowed_quants:
+            return False, f'quantization "{quant}" is outside searchSpace.quantizations'
+
+    roles = cand.get("roles")
+    if not isinstance(roles, Mapping):
+        return False, "roles must be an object"
+    gpus_per_node = int(search_space.get("gpusPerNode") or 0)
+    if preset == "dynamo-disagg":
+        if roles.get("worker") is not None or roles.get("prefill") is None or roles.get("decode") is None:
+            return False, "dynamo-disagg requires prefill and decode roles without worker role"
+        ok, reason = _check_role_bounds("prefill", roles.get("prefill"), search_space.get("prefill"), gpus_per_node)
+        if not ok:
+            return False, reason
+        ok, reason = _check_role_bounds("decode", roles.get("decode"), search_space.get("decode"), gpus_per_node)
+        if not ok:
+            return False, reason
+    else:
+        if roles.get("prefill") is not None or roles.get("decode") is not None or roles.get("worker") is None:
+            return False, f"{preset} requires worker role without prefill/decode roles"
+        ok, reason = _check_role_bounds("worker", roles.get("worker"), search_space.get("worker"), gpus_per_node)
+        if not ok:
+            return False, reason
+
+    role_total = _total_gpus_for_roles(roles)
+    total_gpus = max(int(cand.get("totalGpus") or 0), role_total)
+    if total_gpus <= 0:
+        return False, "totalGpus must be > 0"
+    if max_total_gpus > 0 and total_gpus > max_total_gpus:
+        return False, f"totalGpus={total_gpus} exceeds maxTotalGpus={max_total_gpus}"
+
+    offload = cand.get("offload")
+    if offload is not None and offload.get("enabled"):
+        if explicit_offload_disabled:
+            return False, "offload was explicitly disabled in request"
+        if engine != "vllm":
+            return False, f'CPU KV-cache offload requires engine "vllm", got "{engine}"'
+        if not offload.get("prefixCachingEnabled"):
+            return False, "CPU KV-cache offload requires prefixCachingEnabled=true"
+        cpu_gib = float(offload.get("cpuKvCacheGiB") or 0.0)
+        if math.isnan(cpu_gib) or math.isinf(cpu_gib) or cpu_gib <= 0:
+            return False, "CPU KV-cache offload requires cpuKvCacheGiB > 0"
+
+    metrics = cand.get("predictedMetrics")
+    if not isinstance(metrics, Mapping) or _has_invalid_metrics(metrics):
+        return False, "predictedMetrics contains non-finite values"
+    return True, ""
+
+
+def _offload_enabled(cand: Mapping[str, Any]) -> bool:
+    offload = cand.get("offload")
+    return isinstance(offload, Mapping) and bool(offload.get("enabled"))
+
+
+def _derive_established_optimizations(cand: Mapping[str, Any], raw_opts: Iterable[Any] = ()) -> list[str]:
+    preset = str(cand.get("preset") or "").strip().lower()
+    engine = str(cand.get("engine") or "").strip().lower()
+    quant = str(cand.get("quantization") or "").strip().lower()
+    offload = cand.get("offload") if isinstance(cand.get("offload"), Mapping) else None
+    roles = cand.get("roles") if isinstance(cand.get("roles"), Mapping) else {}
+
+    cpu_gib = float(offload.get("cpuKvCacheGiB") or 0.0) if offload else 0.0
+    has_offload = bool(
+        offload
+        and offload.get("enabled")
+        and engine == "vllm"
+        and offload.get("prefixCachingEnabled")
+        and not math.isnan(cpu_gib)
+        and not math.isinf(cpu_gib)
+        and cpu_gib > 0
+    )
+    has_prefix_caching = bool(offload and offload.get("prefixCachingEnabled"))
+
+    found: set[str] = set()
+    if preset == "dynamo-kv-router":
+        found.add("kv_aware_routing")
+    if preset == "dynamo-disagg":
+        found.add("disaggregated_prefill_decode")
+    if has_offload:
+        found.add("prefix_caching")
+        found.add("cpu_kv_offload")
+    elif has_prefix_caching:
+        found.add("prefix_caching")
+    if quant in ("fp8", "int8", "int4"):
+        found.add(f"quantization_{quant}")
+
+    has_ep = False
+    has_dp = False
+    for role_key in ("worker", "prefill", "decode"):
+        role = roles.get(role_key)
+        if not isinstance(role, Mapping):
+            continue
+        if int(role.get("expertParallelSize") or 0) > 1:
+            has_ep = True
+        if int(role.get("dataParallelSize") or 0) > 1:
+            has_dp = True
+    if has_ep:
+        found.add("expert_parallelism")
+    if has_dp:
+        found.add("data_parallelism")
+
+    for item in raw_opts or ():
+        opt = str(item).strip().lower()
+        if not opt:
+            continue
+        if opt == "cpu_kv_offload" and not has_offload:
+            continue
+        if opt == "prefix_caching" and not (has_prefix_caching or has_offload):
+            continue
+        if opt == "disaggregated_prefill_decode" and preset != "dynamo-disagg":
+            continue
+        if opt == "kv_aware_routing" and preset != "dynamo-kv-router":
+            continue
+        if opt == "expert_parallelism" and not has_ep:
+            continue
+        if opt == "data_parallelism" and not has_dp:
+            continue
+        if opt.startswith("quantization_") and opt != f"quantization_{quant}":
+            continue
+        found.add(opt)
+
+    return sorted(found)
+
+
+def _candidate_key(cand: Mapping[str, Any]) -> str:
+    offload = cand.get("offload") if isinstance(cand.get("offload"), Mapping) else None
+    off_tag = f"on:{float(offload.get('cpuKvCacheGiB') or 0.0):.1f}" if offload and offload.get("enabled") else "off"
+    roles = cand.get("roles") if isinstance(cand.get("roles"), Mapping) else {}
+    parts = [
+        str(cand.get("preset") or ""),
+        str(cand.get("engine") or ""),
+        str(cand.get("quantization") or ""),
+        f"offload:{off_tag}",
+    ]
+    for prefix, key in (("w", "worker"), ("p", "prefill"), ("d", "decode")):
+        role = roles.get(key)
+        if isinstance(role, Mapping):
+            parts.append(
+                f"{prefix}:{role.get('replicas', 1)}:{role.get('tensorParallelSize', 1)}:"
+                f"{role.get('pipelineParallelSize', 1)}:{role.get('dataParallelSize', 1)}:"
+                f"{role.get('expertParallelSize', 0)}"
+            )
+    return "|".join(parts)
+
+
+def _round1_tenths(val: float) -> int:
+    """Half-away-from-zero rounding to tenths, matching Go's math.Round(v * 10)."""
+    scaled = val * 10.0
+    if scaled >= 0:
+        return int(math.floor(scaled + 0.5))
+    return -int(math.floor(-scaled + 0.5))
+
+
+def _dominates(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    a_sla = bool(a.get("slaMet"))
+    b_sla = bool(b.get("slaMet"))
+    if a_sla != b_sla:
+        return a_sla and not b_sla
+    a_m = a["predictedMetrics"]
+    b_m = b["predictedMetrics"]
+    a_gpu = int(a["totalGpus"])
+    b_gpu = int(b["totalGpus"])
+    no_worse = (
+        a_gpu <= b_gpu
+        and float(a_m["throughputTokensPerSec"]) >= float(b_m["throughputTokensPerSec"])
+        and float(a_m["e2eMs"]) <= float(b_m["e2eMs"])
+    )
+    strictly_better = (
+        a_gpu < b_gpu
+        or float(a_m["throughputTokensPerSec"]) > float(b_m["throughputTokensPerSec"])
+        or float(a_m["e2eMs"]) < float(b_m["e2eMs"])
+    )
+    return no_worse and strictly_better
+
+
+def _compute_candidate_scores(candidates: list[dict[str, Any]], strategy: str, objective: str) -> None:
+    if not candidates:
+        return
+
+    def _eff_thr(c: Mapping[str, Any]) -> float:
+        if objective == "find_capacity":
+            cap_thr = float((c.get("feasibleCapacity") or {}).get("maxThroughputTokensPerSec") or 0.0)
+            if cap_thr > 0:
+                return cap_thr
+        return float(c["predictedMetrics"]["throughputTokensPerSec"])
+
+    tpg_vals = [_eff_thr(c) / max(float(c["totalGpus"]), 1.0) for c in candidates]
+    thr_vals = [_eff_thr(c) for c in candidates]
+    e2e_vals = [max(float(c["predictedMetrics"]["e2eMs"]), 0.001) for c in candidates]
+    min_tpg, max_tpg = min(tpg_vals), max(tpg_vals)
+    min_thr, max_thr = min(thr_vals), max(thr_vals)
+    min_e2e, max_e2e = min(e2e_vals), max(e2e_vals)
+
+    gpu_levels = sorted({int(c["totalGpus"]) for c in candidates})
+    if len(gpu_levels) == 1:
+        gpu_norm = {gpu_levels[0]: 1.0}
+    else:
+        denom = float(len(gpu_levels) - 1)
+        gpu_norm = {g: 1.0 - float(idx) / denom for idx, g in enumerate(gpu_levels)}
+
+    frontier = [
+        not any(i != j and _dominates(candidates[j], candidates[i]) for j in range(len(candidates)))
+        for i in range(len(candidates))
+    ]
+
+    for i, c in enumerate(candidates):
+        tpg_norm = 1.0 if max_tpg <= min_tpg else (tpg_vals[i] - min_tpg) / (max_tpg - min_tpg)
+        thr_norm = 1.0 if max_thr <= min_thr else (thr_vals[i] - min_thr) / (max_thr - min_thr)
+        lat_norm = 1.0 if max_e2e <= min_e2e else min_e2e / e2e_vals[i]
+        g_norm = gpu_norm[int(c["totalGpus"])]
+
+        if strategy == "min_gpus":
+            raw = g_norm
+        elif strategy == "throughput_per_gpu":
+            raw = tpg_norm
+        elif strategy == "throughput":
+            raw = thr_norm
+        elif strategy == "e2e_latency":
+            raw = lat_norm
+        else:
+            raw = (0.25 if frontier[i] else 0.0) + 0.40 * tpg_norm + 0.20 * lat_norm + 0.15 * g_norm
+        raw = min(1.0, max(0.0, raw))
+        score = 50.0 + 50.0 * raw if c.get("slaMet") else 45.0 * raw
+        c["score"] = round(score, 2)
+        c["scoreSource"] = SCORE_SOURCE_AISIMULATE
+
+
+def _candidate_sort_key(c: Mapping[str, Any]) -> tuple[Any, ...]:
+    metrics = c["predictedMetrics"]
+    opts = c.get("establishedOptimizations") or []
+    return (
+        0 if c.get("slaMet") else 1,
+        -_round1_tenths(float(c.get("score") or 0.0)),
+        -len(opts),
+        int(c["totalGpus"]),
+        -float(metrics["throughputTokensPerSec"]),
+        float(metrics["e2eMs"]),
+        str(c.get("preset") or ""),
+        str(c.get("engine") or ""),
+        str(c.get("quantization") or ""),
+        0 if _offload_enabled(c) else 1,
+        _candidate_key(c),
+    )
+
+
+def _build_selection_reason(ranked: list[dict[str, Any]], strategy: str) -> str:
+    best = ranked[0]
+    m = best["predictedMetrics"]
+    base = (
+        f"top {strategy} candidate (score {float(best['score']):.1f}, {best['totalGpus']} GPU(s), "
+        f"{best['preset']}/{best['engine']}, {float(m['throughputTokensPerSec']):.1f} tok/s, {float(m['e2eMs']):.1f} ms E2E)"
+    )
+    if (
+        len(ranked) > 1
+        and bool(best.get("slaMet")) == bool(ranked[1].get("slaMet"))
+        and _round1_tenths(float(best["score"])) == _round1_tenths(float(ranked[1]["score"]))
+    ):
+        second = ranked[1]
+        b_opts = len(best.get("establishedOptimizations") or [])
+        s_opts = len(second.get("establishedOptimizations") or [])
+        sm = second["predictedMetrics"]
+        if b_opts != s_opts:
+            return (
+                f"{base}; 1-decimal tie-break at {float(best['score']):.1f} favored "
+                f"{b_opts} vs {s_opts} established optimization(s)"
+            )
+        if int(best["totalGpus"]) != int(second["totalGpus"]):
+            return (
+                f"{base}; 1-decimal tie-break at {float(best['score']):.1f} favored "
+                f"fewer GPUs ({best['totalGpus']} vs {second['totalGpus']})"
+            )
+        if float(m["throughputTokensPerSec"]) != float(sm["throughputTokensPerSec"]):
+            return (
+                f"{base}; 1-decimal tie-break at {float(best['score']):.1f} favored "
+                f"higher throughput ({float(m['throughputTokensPerSec']):.1f} vs {float(sm['throughputTokensPerSec']):.1f} tok/s)"
+            )
+        if float(m["e2eMs"]) != float(sm["e2eMs"]):
+            return (
+                f"{base}; 1-decimal tie-break at {float(best['score']):.1f} favored "
+                f"lower E2E latency ({float(m['e2eMs']):.1f} vs {float(sm['e2eMs']):.1f} ms)"
+            )
+        return (
+            f"{base}; 1-decimal tie-break at {float(best['score']):.1f} resolved by deterministic "
+            "preset/engine ordering"
+        )
+    return base
+
+
+def _build_alternative_reason(cand: Mapping[str, Any], best: Mapping[str, Any], strategy: str) -> str:
+    if best.get("slaMet") and not cand.get("slaMet"):
+        return f"does not meet SLA targets satisfied by rank #1 ({best['preset']}/{best['engine']})"
+    if _round1_tenths(float(cand["score"])) == _round1_tenths(float(best["score"])):
+        c_opts = len(cand.get("establishedOptimizations") or [])
+        b_opts = len(best.get("establishedOptimizations") or [])
+        cm = cand["predictedMetrics"]
+        bm = best["predictedMetrics"]
+        if c_opts < b_opts:
+            return (
+                f"tied at 1-decimal score {float(cand['score']):.1f} with rank #1 but has fewer "
+                f"established optimizations ({c_opts} vs {b_opts})"
+            )
+        if int(cand["totalGpus"]) > int(best["totalGpus"]):
+            return (
+                f"tied at 1-decimal score {float(cand['score']):.1f} with rank #1 but requires more GPUs "
+                f"({cand['totalGpus']} vs {best['totalGpus']})"
+            )
+        if float(cm["throughputTokensPerSec"]) < float(bm["throughputTokensPerSec"]):
+            return (
+                f"tied at 1-decimal score {float(cand['score']):.1f} with rank #1 but lower throughput "
+                f"({float(cm['throughputTokensPerSec']):.1f} vs {float(bm['throughputTokensPerSec']):.1f} tok/s)"
+            )
+        if float(cm["e2eMs"]) > float(bm["e2eMs"]):
+            return (
+                f"tied at 1-decimal score {float(cand['score']):.1f} with rank #1 but higher E2E latency "
+                f"({float(cm['e2eMs']):.1f} vs {float(bm['e2eMs']):.1f} ms)"
+            )
+        return (
+            f"tied at 1-decimal score {float(cand['score']):.1f} with rank #1; ordered after "
+            f"{best['preset']}/{best['engine']} by deterministic tie-breaker"
+        )
+    cm = cand["predictedMetrics"]
+    return (
+        f"lower {strategy} score ({float(cand['score']):.1f} vs {float(best['score']):.1f}); "
+        f"{cand['totalGpus']} GPU(s), {float(cm['throughputTokensPerSec']):.1f} tok/s, {float(cm['e2eMs']):.1f} ms E2E"
+    )
+
+
+def _finalize_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    strategy: str,
+    max_candidates: int,
+    joint_search: bool,
+) -> list[dict[str, Any]]:
+    if not candidates:
+        return []
+    ranked = sorted(candidates, key=_candidate_sort_key)
+    if max_candidates > 0 and len(ranked) > max_candidates:
+        if strategy == "pareto" and max_candidates >= 2:
+            selected = list(ranked[:max_candidates])
+            desired_presets = sorted({str(c["preset"]) for c in ranked})
+            has_any_offload = joint_search and any(_offload_enabled(c) for c in ranked)
+
+            def _count_preset(p: str) -> int:
+                return sum(1 for c in selected if c["preset"] == p)
+
+            def _count_offload() -> int:
+                return sum(1 for c in selected if _offload_enabled(c))
+
+            def _can_replace(idx: int, keep_offload: bool) -> bool:
+                victim = selected[idx]
+                if _count_preset(str(victim["preset"])) <= 1:
+                    return False
+                if keep_offload and _offload_enabled(victim) and _count_offload() <= 1:
+                    return False
+                return True
+
+            for preset in desired_presets:
+                if _count_preset(preset) > 0:
+                    continue
+                repl = next((c for c in ranked[max_candidates:] if c["preset"] == preset), None)
+                if repl is None:
+                    continue
+                for slot in range(max_candidates - 1, 0, -1):
+                    if _can_replace(slot, has_any_offload):
+                        selected[slot] = repl
+                        break
+            if has_any_offload and _count_offload() == 0:
+                repl = next((c for c in ranked[max_candidates:] if _offload_enabled(c)), None)
+                if repl is not None:
+                    for slot in range(max_candidates - 1, 0, -1):
+                        if _can_replace(slot, False):
+                            selected[slot] = repl
+                            break
+            ranked = sorted(selected, key=_candidate_sort_key)
+        else:
+            ranked = ranked[:max_candidates]
+
+    best = ranked[0]
+    for idx, cand in enumerate(ranked, start=1):
+        cand["rank"] = idx
+        cand["scoreSource"] = SCORE_SOURCE_AISIMULATE
+        if idx == 1:
+            cand["selectionReason"] = _build_selection_reason(ranked, strategy)
+            cand.pop("alternativeReason", None)
+        else:
+            cand.pop("selectionReason", None)
+            cand["alternativeReason"] = _build_alternative_reason(cand, best, strategy)
+    return ranked
+
+
+def _dedupe_strings(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        trimmed = str(item).strip()
+        if not trimmed or trimmed in seen:
+            continue
+        seen.add(trimmed)
+        out.append(trimmed)
     return out
 
 
@@ -823,7 +1474,7 @@ class AISimulateBridge:
                 f'unsupported quantization "{quantization}" (supported: fp32, bf16, fp16, fp8, int8, int4)',
             )
 
-        workload = _validate_workload(payload.get("workload"), default_concurrency=True)
+        workload, _ = _validate_workload(payload.get("workload"), default_concurrency=True)
         flat_replicas = _as_non_negative_int(payload.get("replicas"), "replicas")
         flat_tp = _as_non_negative_int(payload.get("tensorParallelSize"), "tensorParallelSize")
         roles = _normalize_roles(preset, flat_replicas, flat_tp, payload.get("roles"))
@@ -912,6 +1563,66 @@ class AISimulateBridge:
             out["offload"] = resolved_offload
         return out
 
+    def _run_single_replay(
+        self,
+        sdk: SDKBundle,
+        *,
+        model: str,
+        model_config: Any,
+        gpu_sku: str,
+        gpu_mem: float,
+        preset: str,
+        engine: str,
+        engine_version: str,
+        quantization: str,
+        roles: dict[str, Any],
+        workload: dict[str, Any],
+        host_offload_cfg: Any,
+        num_host_blocks: int,
+        resolved_offload: dict[str, Any] | None,
+    ) -> Any:
+        spec = _call_compatible(
+            sdk.ReplaySpec,
+            {
+                "model": model,
+                "model_path": model,
+                "model_config": model_config,
+                "gpu_sku": gpu_sku,
+                "system": gpu_sku,
+                "gpu_memory_gib": gpu_mem if gpu_mem > 0 else None,
+                "preset": preset,
+                "topology": preset,
+                "engine": engine,
+                "backend": engine,
+                "engine_version": engine_version or None,
+                "quantization": quantization,
+                "roles": roles,
+                "workload": workload,
+                "host_offload": host_offload_cfg,
+                "num_host_blocks": num_host_blocks if num_host_blocks > 0 else None,
+                "prefix_caching_enabled": bool(resolved_offload and resolved_offload.get("prefixCachingEnabled")),
+                "determinism": DEFAULT_DETERMINISM,
+            },
+        )
+        runner_factory = _call_compatible(
+            sdk.EngineReplayRunnerFactory,
+            {"determinism": DEFAULT_DETERMINISM},
+        )
+        runner = None
+        if runner_factory is not None:
+            if hasattr(runner_factory, "create") and callable(runner_factory.create):
+                runner = runner_factory.create(spec)
+            elif hasattr(runner_factory, "build") and callable(runner_factory.build):
+                runner = runner_factory.build(spec)
+            elif callable(runner_factory):
+                runner = runner_factory(spec)
+        if runner is None:
+            runner = _call_compatible(sdk.EngineReplayRunner, {"spec": spec})
+
+        if not hasattr(runner, "run") or not callable(runner.run):
+            raise RuntimeError("EngineReplayRunner instance does not expose a callable run() method")
+        return _invoke_with_optional_arg(runner.run, spec)
+
     def recommend(self, raw_payload: Any) -> dict[str, Any]:
         payload = _as_dict(raw_payload)
         model = _as_str(payload.get("model"))
@@ -934,7 +1645,7 @@ class AISimulateBridge:
         if strategy not in VALID_STRATEGIES:
             raise BridgeValidationError(
                 "invalid_strategy",
-                f'unsupported strategy "{strategy}" (supported: pareto, min_gpus)',
+                f'unsupported strategy "{strategy}" (supported: {", ".join(VALID_STRATEGIES)})',
             )
 
         preset = _as_str(payload.get("preset")).lower()
@@ -957,48 +1668,46 @@ class AISimulateBridge:
                 f'unsupported quantization "{quantization}" (supported: fp32, bf16, fp16, fp8, int8, int4)',
             )
 
-        workload = _validate_workload(
+        joint_search = bool(payload.get("jointSearch", False))
+        validate_adaptations = bool(payload.get("validateAdaptations", False))
+
+        workload, defaults_applied = _validate_workload(
             payload.get("workload"),
-            default_concurrency=(objective == "find_configuration"),
+            default_concurrency=True,
         )
         sla = _validate_sla(payload.get("sla"))
+        search_space = _validate_search_space(payload.get("searchSpace"))
 
-        search_space = payload.get("searchSpace")
-        if search_space is not None and not isinstance(search_space, Mapping):
-            raise BridgeValidationError("invalid_search_space", "searchSpace must be an object")
-
-        if search_space and search_space.get("engines"):
-            engines = [str(e).strip().lower() for e in search_space["engines"] if str(e).strip()]
-            for eng in engines:
-                if eng not in VALID_ENGINES:
-                    raise BridgeValidationError("invalid_engine", f'unsupported engine "{eng}" in searchSpace')
+        if search_space.get("engines"):
+            engines = list(search_space["engines"])
         elif engine:
             engines = [engine]
         else:
             engines = [DEFAULT_ENGINE]
 
-        if search_space and search_space.get("presets"):
-            presets = [str(p).strip().lower() for p in search_space["presets"] if str(p).strip()]
-            for p in presets:
-                if p not in VALID_PRESETS:
-                    raise BridgeValidationError("invalid_preset", f'unsupported preset "{p}" in searchSpace')
+        if search_space.get("presets"):
+            presets = list(search_space["presets"])
+        elif joint_search:
+            presets = list(VALID_PRESETS)
         elif preset:
             presets = [preset]
         else:
             presets = list(VALID_PRESETS)
 
-        if search_space and search_space.get("quantizations"):
-            quantizations = [str(q).strip().lower() for q in search_space["quantizations"] if str(q).strip()]
-            for q in quantizations:
-                if q not in VALID_QUANTIZATIONS:
-                    raise BridgeValidationError(
-                        "invalid_search_space",
-                        f'unsupported quantization "{q}" in searchSpace',
-                    )
+        if search_space.get("quantizations"):
+            quantizations = list(search_space["quantizations"])
         elif quantization:
             quantizations = [quantization]
         else:
             quantizations = [DEFAULT_QUANTIZATION]
+
+        max_total_gpus = int(search_space.get("maxTotalGpus") or 0)
+        if max_total_gpus <= 0:
+            max_total_gpus = DEFAULT_MAX_TOTAL_GPUS
+            search_space["maxTotalGpus"] = max_total_gpus
+            defaults_applied.append(
+                f"searchSpace.maxTotalGpus={DEFAULT_MAX_TOTAL_GPUS} (synthetic default, not observed cluster capacity)"
+            )
 
         raw_max_candidates = payload.get("maxCandidates")
         if raw_max_candidates is None:
@@ -1006,6 +1715,9 @@ class AISimulateBridge:
         else:
             max_candidates = _as_non_negative_int(raw_max_candidates, "maxCandidates") or DEFAULT_MAX_CANDIDATES
         max_candidates = min(max_candidates, MAX_ALLOWED_CANDIDATES)
+
+        raw_offload = payload.get("offload")
+        explicit_offload_disabled = isinstance(raw_offload, Mapping) and raw_offload.get("enabled") is False
 
         sdk = self._get_sdk()
         model_config = self._load_model_config(sdk, model, allow_fallback_none=False)
@@ -1016,145 +1728,367 @@ class AISimulateBridge:
             engines=engines,
             quantization=quantizations[0],
             tp_size=1,
-            offload=payload.get("offload"),
+            offload=raw_offload,
         )
 
-        search_cfg = _call_compatible(
-            sdk.SmartSearchConfig,
-            {
-                "model": model,
-                "model_path": model,
-                "model_config": model_config,
-                "gpu_sku": gpu_sku,
-                "system": gpu_sku,
-                "gpu_memory_gib": gpu_mem if gpu_mem > 0 else None,
-                "objective": objective,
-                "strategy": strategy,
-                "presets": presets,
-                "engines": engines,
-                "engine_version": engine_version or None,
-                "quantizations": quantizations,
-                "search_space": dict(search_space) if search_space else None,
-                "workload": workload,
-                "sla": sla,
-                "ttft_target_ms": sla.get("ttftTargetMs") if sla else None,
-                "tpot_target_ms": sla.get("tpotTargetMs") if sla else None,
-                "itl_target_ms": sla.get("itlTargetMs") if sla else None,
-                "e2e_target_ms": sla.get("e2eTargetMs") if sla else None,
-                "host_offload": host_offload_cfg,
-                "max_candidates": max_candidates,
-            },
-        )
+        # Build joint evaluation passes: baseline + optional vLLM CPU KV Offload when jointSearch is enabled.
+        search_passes: list[tuple[list[str], Any, dict[str, Any] | None]] = []
+        if joint_search:
+            if resolved_offload and resolved_offload.get("enabled"):
+                search_passes.append((engines, None, None))
+                search_passes.append((["vllm"], host_offload_cfg, resolved_offload))
+            elif not explicit_offload_disabled and "vllm" in engines:
+                search_passes.append((engines, None, None))
+                joint_offload_cfg, joint_resolved_offload, _ = self._build_host_offload(
+                    sdk,
+                    model=model,
+                    model_config=model_config,
+                    engines=["vllm"],
+                    quantization=quantizations[0],
+                    tp_size=1,
+                    offload={
+                        "enabled": True,
+                        "cpuKvCacheGiB": DEFAULT_JOINT_OFFLOAD_GIB,
+                        "prefixCachingEnabled": True,
+                    },
+                )
+                search_passes.append((["vllm"], joint_offload_cfg, joint_resolved_offload))
+            else:
+                search_passes.append((engines, host_offload_cfg, resolved_offload))
+        else:
+            search_passes.append((engines, host_offload_cfg, resolved_offload))
 
         runner_factory = _call_compatible(
             sdk.EngineReplayRunnerFactory,
             {"determinism": DEFAULT_DETERMINISM},
         )
-        sweeper = _call_compatible(
-            sdk.Sweeper,
-            {"runner_factory": runner_factory, "config": search_cfg},
-        )
-        if hasattr(sweeper, "run") and callable(sweeper.run):
-            raw_result = _invoke_with_optional_arg(sweeper.run, search_cfg)
-        elif hasattr(sweeper, "search") and callable(sweeper.search):
-            raw_result = _invoke_with_optional_arg(sweeper.search, search_cfg)
-        else:
-            raise RuntimeError("Sweeper instance does not expose a callable run() or search() method")
 
-        if isinstance(raw_result, Mapping):
-            raw_candidates = list(_get_field(raw_result, "candidates", default=[]) or [])
-            warnings = _extract_warnings(raw_result)
-        elif hasattr(raw_result, "candidates"):
-            raw_candidates = list(getattr(raw_result, "candidates") or [])
-            warnings = _extract_warnings(raw_result)
-        elif isinstance(raw_result, list):
-            raw_candidates = raw_result
-            warnings = []
-        else:
-            raw_candidates = []
-            warnings = []
+        excluded_candidates: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        valid_candidates: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
 
-        candidates: list[dict[str, Any]] = []
-        for idx, item in enumerate(raw_candidates[:max_candidates], start=1):
-            c_preset = str(_get_field(item, "preset", "topology", default=presets[0])).lower()
-            if c_preset not in VALID_PRESETS:
-                c_preset = "dynamo-disagg" if _get_field(item, "prefill", default=None) else "dynamo-agg"
-            c_engine = str(_get_field(item, "engine", "backend", default=engines[0])).lower()
-            c_version = str(_get_field(item, "engineVersion", "engine_version", default=engine_version))
-            c_quant = str(_get_field(item, "quantization", default=quantizations[0])).lower()
-
-            raw_roles = _get_field(item, "roles", default=None)
-            c_cfg = _get_field(item, "config", default=None)
-            if raw_roles is None and isinstance(c_cfg, Mapping):
-                raw_roles = c_cfg.get("roles")
-            c_replicas = int(_get_field(item, "replicas", default=_get_field(c_cfg, "replicas", default=1)))
-            c_tp = int(
-                _get_field(
-                    item,
-                    "tensorParallelSize",
-                    "tensor_parallel_size",
-                    default=_get_field(c_cfg, "tensorParallelSize", "tensor_parallel_size", default=1),
-                )
+        for pass_engines, pass_host_offload, pass_resolved_offload in search_passes:
+            search_cfg = _call_compatible(
+                sdk.SmartSearchConfig,
+                {
+                    "model": model,
+                    "model_path": model,
+                    "model_config": model_config,
+                    "gpu_sku": gpu_sku,
+                    "system": gpu_sku,
+                    "gpu_memory_gib": gpu_mem if gpu_mem > 0 else None,
+                    "objective": objective,
+                    "strategy": strategy,
+                    "joint_search": joint_search,
+                    "presets": presets,
+                    "engines": pass_engines,
+                    "engine_version": engine_version or None,
+                    "quantizations": quantizations,
+                    "search_space": dict(search_space),
+                    "workload": workload,
+                    "sla": sla,
+                    "ttft_target_ms": sla.get("ttftTargetMs") if sla else None,
+                    "tpot_target_ms": sla.get("tpotTargetMs") if sla else None,
+                    "itl_target_ms": sla.get("itlTargetMs") if sla else None,
+                    "e2e_target_ms": sla.get("e2eTargetMs") if sla else None,
+                    "host_offload": pass_host_offload,
+                    "max_candidates": max_candidates,
+                },
             )
-            roles = _normalize_roles(c_preset, c_replicas, c_tp, raw_roles)
-            total_gpus = int(
-                _get_field(item, "totalGpus", "total_gpus", "used_gpus", default=_total_gpus_for_roles(roles))
+            sweeper = _call_compatible(
+                sdk.Sweeper,
+                {"runner_factory": runner_factory, "config": search_cfg},
             )
-            metrics = _extract_metrics(item)
-            raw_sla_met = _get_field(item, "slaMet", "sla_met", default=None)
-            sla_met = bool(raw_sla_met) if raw_sla_met is not None else _evaluate_sla(metrics, sla)
+            if hasattr(sweeper, "run") and callable(sweeper.run):
+                raw_result = _invoke_with_optional_arg(sweeper.run, search_cfg)
+            elif hasattr(sweeper, "search") and callable(sweeper.search):
+                raw_result = _invoke_with_optional_arg(sweeper.search, search_cfg)
+            else:
+                raise RuntimeError("Sweeper instance does not expose a callable run() or search() method")
 
-            cap_src = _get_field(item, "feasibleCapacity", "feasible_capacity", default={}) or {}
-            feasible_cap = {
-                "maxConcurrency": int(
-                    _get_field(cap_src, "maxConcurrency", "max_concurrency", default=workload.get("targetConcurrency", 1))
-                ),
-                "maxRequestRateRps": float(
-                    _get_field(cap_src, "maxRequestRateRps", "max_request_rate_rps", default=metrics["requestRateRps"])
-                ),
-                "maxThroughputTokensPerSec": float(
+            if isinstance(raw_result, Mapping):
+                raw_candidates = list(_get_field(raw_result, "candidates", default=[]) or [])
+                warnings.extend(_extract_warnings(raw_result))
+            elif hasattr(raw_result, "candidates"):
+                raw_candidates = list(getattr(raw_result, "candidates") or [])
+                warnings.extend(_extract_warnings(raw_result))
+            elif isinstance(raw_result, list):
+                raw_candidates = raw_result
+            else:
+                raw_candidates = []
+
+            for item in raw_candidates:
+                c_preset = str(_get_field(item, "preset", "topology", default=presets[0])).strip().lower()
+                c_engine = str(_get_field(item, "engine", "backend", default=pass_engines[0])).strip().lower()
+                c_version = str(_get_field(item, "engineVersion", "engine_version", default=engine_version)).strip()
+                c_quant = str(_get_field(item, "quantization", default=quantizations[0])).strip().lower()
+                c_cfg = _get_field(item, "config", default=None)
+                raw_roles = _get_field(item, "roles", default=None)
+                if raw_roles is None and isinstance(c_cfg, Mapping):
+                    raw_roles = c_cfg.get("roles")
+                c_replicas = int(_get_field(item, "replicas", default=_get_field(c_cfg, "replicas", default=1)))
+                c_tp = int(
                     _get_field(
-                        cap_src,
-                        "maxThroughputTokensPerSec",
-                        "max_throughput_tokens_per_sec",
-                        default=metrics["throughputTokensPerSec"],
+                        item,
+                        "tensorParallelSize",
+                        "tensor_parallel_size",
+                        default=_get_field(c_cfg, "tensorParallelSize", "tensor_parallel_size", default=1),
                     )
-                ),
-                "limitingMetric": str(_get_field(cap_src, "limitingMetric", "limiting_metric", default="none")),
-            }
+                )
+                raw_total_gpus = int(_get_field(item, "totalGpus", "total_gpus", "used_gpus", default=0))
 
-            notes_raw = _get_field(item, "notes", default=[])
-            notes = [str(n) for n in notes_raw] if notes_raw else []
-            if resolved_offload and resolved_offload.get("enabled"):
-                note = f"CPU KV-cache offload enabled ({resolved_offload.get('cpuKvCacheGiB', 0)} GiB)"
-                if note not in notes:
-                    notes.append(note)
+                if c_preset not in VALID_PRESETS:
+                    excluded_candidates.append(
+                        {
+                            "preset": c_preset,
+                            "engine": c_engine,
+                            "totalGpus": raw_total_gpus,
+                            "reason": f'invalid preset "{c_preset}"',
+                        }
+                    )
+                    continue
 
-            candidate_out: dict[str, Any] = {
-                "rank": idx,
-                "preset": c_preset,
-                "engine": c_engine,
-                "engineVersion": c_version,
-                "quantization": c_quant,
-                "roles": roles,
-                "totalGpus": total_gpus,
-                "predictedMetrics": metrics,
-                "slaMet": sla_met,
-                "feasibleCapacity": feasible_cap,
-            }
-            if notes:
-                candidate_out["notes"] = notes
-            candidates.append(candidate_out)
+                try:
+                    roles = _normalize_roles(c_preset, c_replicas, c_tp, raw_roles)
+                except BridgeValidationError as exc:
+                    excluded_candidates.append(
+                        {
+                            "preset": c_preset,
+                            "engine": c_engine,
+                            "totalGpus": raw_total_gpus,
+                            "reason": str(exc),
+                        }
+                    )
+                    continue
 
-        return {
+                total_gpus = raw_total_gpus if raw_total_gpus > 0 else _total_gpus_for_roles(roles)
+                metrics = _extract_metrics(item)
+                raw_sla_met = _get_field(item, "slaMet", "sla_met", default=None)
+                sla_met = bool(raw_sla_met) if raw_sla_met is not None else _evaluate_sla(metrics, sla)
+
+                item_raw_offload = _get_field(item, "offload", default=None)
+                if item_raw_offload is not None:
+                    cand_offload, off_err = _normalize_candidate_offload(item_raw_offload)
+                    if off_err:
+                        excluded_candidates.append(
+                            {
+                                "preset": c_preset,
+                                "engine": c_engine,
+                                "totalGpus": total_gpus,
+                                "reason": off_err,
+                            }
+                        )
+                        continue
+                elif pass_resolved_offload is not None:
+                    cand_offload = dict(pass_resolved_offload)
+                else:
+                    cand_offload = None
+
+                cap_src = _get_field(item, "feasibleCapacity", "feasible_capacity", default={}) or {}
+                feasible_cap = {
+                    "maxConcurrency": int(
+                        _get_field(
+                            cap_src,
+                            "maxConcurrency",
+                            "max_concurrency",
+                            default=workload.get("targetConcurrency", 1),
+                        )
+                    ),
+                    "maxRequestRateRps": float(
+                        _get_field(cap_src, "maxRequestRateRps", "max_request_rate_rps", default=metrics["requestRateRps"])
+                    ),
+                    "maxThroughputTokensPerSec": float(
+                        _get_field(
+                            cap_src,
+                            "maxThroughputTokensPerSec",
+                            "max_throughput_tokens_per_sec",
+                            default=metrics["throughputTokensPerSec"],
+                        )
+                    ),
+                    "limitingMetric": str(_get_field(cap_src, "limitingMetric", "limiting_metric", default="none")),
+                }
+
+                notes_raw = _get_field(item, "notes", default=[])
+                notes = [str(n) for n in notes_raw] if notes_raw else []
+                if cand_offload and cand_offload.get("enabled"):
+                    note = f"CPU KV-cache offload enabled ({cand_offload.get('cpuKvCacheGiB', 0)} GiB)"
+                    if note not in notes:
+                        notes.append(note)
+
+                raw_score = _get_field(item, "score", default=None)
+                score_val = 0.0
+                if raw_score is not None and not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)):
+                    parsed_score = float(raw_score)
+                    if not math.isnan(parsed_score) and not math.isinf(parsed_score) and parsed_score > 0:
+                        score_val = parsed_score
+
+                raw_opts = _get_field(item, "establishedOptimizations", "established_optimizations", default=[]) or []
+                capacity_adapted = bool(_get_field(item, "capacityAdapted", "capacity_adapted", default=False))
+
+                candidate_out: dict[str, Any] = {
+                    "preset": c_preset,
+                    "engine": c_engine,
+                    "engineVersion": c_version,
+                    "quantization": c_quant,
+                    "roles": roles,
+                    "totalGpus": total_gpus,
+                    "predictedMetrics": metrics,
+                    "slaMet": sla_met,
+                    "feasibleCapacity": feasible_cap,
+                    "score": score_val,
+                    "scoreSource": SCORE_SOURCE_AISIMULATE,
+                }
+                if cand_offload is not None:
+                    candidate_out["offload"] = cand_offload
+                if capacity_adapted:
+                    candidate_out["capacityAdapted"] = True
+                if notes:
+                    candidate_out["notes"] = notes
+
+                ok, reason = _validate_candidate_against_search_space(
+                    candidate_out,
+                    allowed_presets=presets,
+                    allowed_engines=engines,
+                    allowed_quants=quantizations,
+                    search_space=search_space,
+                    max_total_gpus=max_total_gpus,
+                    explicit_offload_disabled=explicit_offload_disabled,
+                )
+                if not ok:
+                    excluded_candidates.append(
+                        {
+                            "preset": c_preset,
+                            "engine": c_engine,
+                            "totalGpus": total_gpus,
+                            "reason": reason,
+                        }
+                    )
+                    continue
+
+                ckey = _candidate_key(candidate_out)
+                if ckey in seen_keys:
+                    continue
+                seen_keys.add(ckey)
+
+                if validate_adaptations and capacity_adapted:
+                    replay_host_offload = None
+                    replay_blocks = 0
+                    replay_resolved_offload = cand_offload
+                    if cand_offload and cand_offload.get("enabled"):
+                        replay_host_offload, replay_resolved_offload, replay_blocks = self._build_host_offload(
+                            sdk,
+                            model=model,
+                            model_config=model_config,
+                            engines=[c_engine],
+                            quantization=c_quant or DEFAULT_QUANTIZATION,
+                            tp_size=_first_tp_size(roles),
+                            offload=cand_offload,
+                        )
+                    try:
+                        report = self._run_single_replay(
+                            sdk,
+                            model=model,
+                            model_config=model_config,
+                            gpu_sku=gpu_sku,
+                            gpu_mem=gpu_mem,
+                            preset=c_preset,
+                            engine=c_engine,
+                            engine_version=c_version,
+                            quantization=c_quant or DEFAULT_QUANTIZATION,
+                            roles=roles,
+                            workload=workload,
+                            host_offload_cfg=replay_host_offload,
+                            num_host_blocks=replay_blocks,
+                            resolved_offload=replay_resolved_offload,
+                        )
+                    except SDKUnavailableError:
+                        raise
+                    except Exception as exc:
+                        excluded_candidates.append(
+                            {
+                                "preset": c_preset,
+                                "engine": c_engine,
+                                "totalGpus": total_gpus,
+                                "reason": f"adaptation replay validation failed: {self._sanitize(str(exc))}",
+                            }
+                        )
+                        continue
+
+                    replayed_metrics = _extract_metrics(report)
+                    if _has_invalid_metrics(replayed_metrics):
+                        excluded_candidates.append(
+                            {
+                                "preset": c_preset,
+                                "engine": c_engine,
+                                "totalGpus": total_gpus,
+                                "reason": "adaptation replay returned non-finite metrics",
+                            }
+                        )
+                        continue
+                    replayed_gpus = int(_get_field(report, "totalGpus", "total_gpus", default=total_gpus)) or total_gpus
+                    if max_total_gpus > 0 and replayed_gpus > max_total_gpus:
+                        excluded_candidates.append(
+                            {
+                                "preset": c_preset,
+                                "engine": c_engine,
+                                "totalGpus": replayed_gpus,
+                                "reason": f"adaptation replay totalGpus={replayed_gpus} exceeds maxTotalGpus={max_total_gpus}",
+                            }
+                        )
+                        continue
+                    replayed_sla = _evaluate_sla(replayed_metrics, sla)
+                    if sla and not replayed_sla:
+                        excluded_candidates.append(
+                            {
+                                "preset": c_preset,
+                                "engine": c_engine,
+                                "totalGpus": replayed_gpus,
+                                "reason": f"adaptation replay violated SLA ({_first_violated_sla(replayed_metrics, sla)})",
+                            }
+                        )
+                        continue
+                    candidate_out["predictedMetrics"] = replayed_metrics
+                    candidate_out["totalGpus"] = replayed_gpus
+                    candidate_out["slaMet"] = replayed_sla
+                    candidate_out["score"] = 0.0
+                    candidate_notes = list(candidate_out.get("notes") or [])
+                    candidate_notes.append("replay-verified adapted topology")
+                    candidate_out["notes"] = candidate_notes
+
+                opts = _derive_established_optimizations(candidate_out, raw_opts)
+                if opts:
+                    candidate_out["establishedOptimizations"] = opts
+                valid_candidates.append(candidate_out)
+
+        if valid_candidates and any(float(c.get("score") or 0.0) <= 0.0 for c in valid_candidates):
+            _compute_candidate_scores(valid_candidates, strategy, objective)
+
+        candidates = _finalize_candidates(
+            valid_candidates,
+            strategy=strategy,
+            max_candidates=max_candidates,
+            joint_search=joint_search,
+        )
+        if not candidates:
+            warnings.append(
+                "zero candidates satisfied the requested search space and constraints; no synthetic fallback or draft was fabricated"
+            )
+
+        out: dict[str, Any] = {
             "runtimeProfile": RUNTIME_PROFILE,
             "model": model,
             "gpuSku": gpu_sku,
             "objective": objective,
             "strategy": strategy,
             "candidates": candidates,
-            "warnings": warnings,
+            "warnings": _dedupe_strings(warnings),
         }
+        if excluded_candidates:
+            out["excludedCandidates"] = excluded_candidates
+        if defaults_applied:
+            out["defaultsApplied"] = _dedupe_strings(defaults_applied)
+        return out
 
 
 def make_http_server(
