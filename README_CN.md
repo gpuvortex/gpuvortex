@@ -10,13 +10,13 @@
 
 **原生面向 NVIDIA Dynamo 分布式推理的云原生 Go 控制面**
 
-[English](README.md) | [简体中文](README_CN.md) · [官方网站](https://gpuvortex.ai/zh/) · [技术文档](https://gpuvortex.ai/zh/docs/) · [企业服务](https://gpuvortex.ai/zh/enterprise/)
+[English](README.md) | [简体中文](README_CN.md) · [官方网站](https://gpuvortex.ai/zh/) · [技术文档](https://gpuvortex.ai/zh/docs/) · [MCP 指南](docs/mcp.md) · [企业服务](https://gpuvortex.ai/zh/enterprise/)
 
+[![Release v0.2.0](https://img.shields.io/badge/Release-v0.2.0-593582.svg)](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.2.0)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-593582.svg)](LICENSE)
 [![Go 1.23](https://img.shields.io/badge/Go-1.23-00ADD8.svg)](go.mod)
 [![React 19](https://img.shields.io/badge/UI-React_19_+_Signal_UI-1E8E8E.svg)](docs/design/signal-ui.md)
-[![Website](https://img.shields.io/badge/Web-gpuvortex.ai-176448.svg)](https://gpuvortex.ai/zh/)
-[![Docs](https://img.shields.io/badge/Docs-gpuvortex.ai%2Fzh%2Fdocs-245A85.svg)](https://gpuvortex.ai/zh/docs/)
+[![MCP Server](https://img.shields.io/badge/MCP-26_tools_/_4_profiles-176448.svg)](docs/mcp.md)
 
 </div>
 
@@ -24,38 +24,72 @@
 
 **GPUVortex** 是一个使用 **Go 1.23**（标准库 `net/http`）与 **React 19 + TypeScript**（`web/`）从零打造的开源 Kubernetes 控制面，原生面向 **NVIDIA Dynamo**（`nvidia.com/v1beta1` `DynamoGraphDeployment`）分布式大模型推理工作负载。
 
-它摒弃了臃肿的多租户消费门户、重型 Python 守护进程和外部包装 CLI，最终编译为**单一静态 Go 二进制**（`< 50 MB`，内置完整 `k8s.io/client-go` 与纯 Go SQLite 后约 `~45 MB`）并内置 **Signal UI** 管理员控制台——帮助基础设施团队在一处完成集群纳管、**vLLM / SGLang / TensorRT-LLM** 拓扑清单预览与下发、模型权重缓存管理以及集群遥测监控。
+它摒弃了臃肿的多租户消费门户、重型 Python 守护进程和外部包装 CLI，最终编译为**单一静态 Go 二进制**（约 `46–48 MiB` / `48.4–49.8 MB`，`< 50 MB`，内置完整 `k8s.io/client-go`、纯 Go SQLite schema v7、确定性根因诊断引擎与无状态 MCP Server）并搭配浅色优先的 **Signal UI** 管理员控制台——覆盖集群纳管与预检、**AISimulate `0.13.0`** 性能预估、**vLLM / SGLang / TensorRT-LLM** P/D 分离编排、**AIPerf `0.14.0`** 压测评估与 SLO 拐点分析，以及真实 `batch/v1` 模型缓存 Job。
 
-| Signal UI — 浅色模式（`#F7F7F2`）· Dynamo 推理部署 | Signal UI — 暗黑模式（`#16151A`）· 集群与 GPU 资产 |
+| Signal UI — 浅色模式（`#F7F7F2`）· 遥测概览 | Signal UI — 暗黑模式（`#16151A`）· 集群与节点诊断 |
 | :---: | :---: |
-| ![GPUVortex Signal UI 浅色模式 — NVIDIA Dynamo 推理部署](docs/assets/console-light.png) | ![GPUVortex Signal UI 暗黑模式 — Kubernetes 集群与 GPU 资产](docs/assets/console-dark.png) |
+| ![GPUVortex Signal UI 浅色模式 — 遥测概览](docs/assets/console-light.png) | ![GPUVortex Signal UI 暗黑模式 — 集群与节点诊断](docs/assets/console-dark.png) |
+
+| Signal UI — Estimator · AISimulate 拓扑推荐 | Signal UI — Evaluations · 运行后取证与时延拆解 |
+| :---: | :---: |
+| ![GPUVortex Signal UI — AISimulate 拓扑推荐](docs/assets/estimator-light.png) | ![GPUVortex Signal UI — Evaluations 运行后分析工作台](docs/assets/evaluations-light.png) |
 
 ---
 
 ## 目录
 
-- [核心特性](#核心特性)
+- [核心特性（`v0.2.0`）](#核心特性v020)
+- [适用范围与诚实边界](#适用范围与诚实边界)
 - [系统架构与领域边界](#系统架构与领域边界)
 - [支持的 Dynamo 拓扑与运行镜像](#支持的-dynamo-拓扑与运行镜像)
-- [60 秒快速上手](#60-秒快速上手)
-- [部署方式（本地热更新 / Docker / Kubernetes）](#部署方式本地热更新--docker--kubernetes)
-- [环境变量配置参考（`GPUVORTEX_*`）](#环境变量配置参考gpuvortex_)
-- [REST API 接口列表与调用示例](#rest-api-接口列表与调用示例)
+- [快速上手（`v0.2.0`）](#快速上手v020)
+- [内置 MCP Server](#内置-mcp-server)
+- [部署方式（本地热更新 / Docker / Compose / Kubernetes）](#部署方式本地热更新--docker--compose--kubernetes)
+- [环境变量与 CLI 参数参考（`GPUVORTEX_*`）](#环境变量与-cli-参数参考gpuvortex_)
+- [REST API 接口参考](#rest-api-接口参考)
 - [Signal UI 设计系统](#signal-ui-设计系统)
-- [测试与端到端验证（`make test` / `make test-e2e`）](#测试与端到端验证make-test--make-test-e2e)
+- [测试与端到端验证](#测试与端到端验证)
 - [目录结构](#目录结构)
 - [路线图、企业支持与开源协议](#路线图企业支持与开源协议)
 
 ---
 
-## 核心特性
+## 核心特性（`v0.2.0`）
 
-- **聚焦管理员控制面**：全部操作员统一以管理员身份通过 HMAC-SHA256 Bearer Token 登录（`internal/auth`），结构清晰、零多租户冗余。
-- **原生 NVIDIA Dynamo 拓扑编排**：服务端渲染器（`internal/deployment/render.go`）确定性生成 `nvidia.com/v1beta1` `DynamoGraphDeployment`，原生支持 `dynamo-agg`、`dynamo-kv-router` 与 `dynamo-disagg`。
-- **三大推理引擎统一体验**：一套界面与 REST API 无缝支持 **vLLM**、**SGLang** 与 **TensorRT-LLM**，部署前可随时实时预览完整清单。
-- **严格的命名空间与存储隔离**：推理部署运行在隔离的 `gpuvortex-run-*` 命名空间，持久化存储卷（`local-disk` / `nfs` / `pvc`）与 HuggingFace 缓存驻留在 `gpuvortex-storage`；删除或回收推理实例绝不误删模型权重。
-- **零 GPU 本地开发与 Playwright 全栈 E2E**：内置确定性 `StubClient`（`internal/k8s/client.go`）和 Playwright 无头浏览器 E2E 套件（`make test-e2e`），在 macOS 或无卡 Linux 上即可完整验证前后端全链路。
-- **Signal UI 工程控制台**：默认暖纸白浅色画布（`#F7F7F2`），顶栏一键切换深邃暗黑模式（`#16151A`），全指标等宽数字对齐，所有状态标签均采用“语义色 + 图标 + 明确文本”。
+- **生产级 Kubernetes 与分角色 Dynamo 编排（PR `#1`–`#5`）**
+  - **节点预检与安全容忍**：探测节点压力状态、静态 vs 条件污点与 `RuntimeClass`，在 `403` RBAC 受限时优雅降级，并自动注入安全的静态污点容忍（Toleration）。
+  - **独立 P/D 角色、容量门禁与冻结计划**：支持 `roles.worker` 或独立 `roles.prefill` / `roles.decode` 配置（副本数、TP、PP、DP、EP、`maxModelLen`、`gpuMemoryUtilization`、`engineArgs`），服务端校验显存/KV 容量，提供重名锁与评估态自动扩缩容门禁（默认关闭），并支持 30 分钟有效期的冻结部署计划（`planId` / `planDigest`）。
+  - **运行时配置 Diff 补丁与脱敏诊断**：在线补丁前默认 `dry_run: true` 输出统一 JSON diff，并保护 `valueFrom` Secret 环境变量（如 `HF_TOKEN`）；提供分类 Pod/Event/Log 诊断与自动凭据脱敏（`internal/redact`）。
+  - **真实 `batch/v1` 模型缓存 Job 与扫描对账**：在 `gpuvortex-storage` 下发下载/删除 Job，支持共享源引用计数、路径穿越/软链拒绝，以及扫描对账（`nfs` 可将 `failed` 自愈为 `ready`；`local-disk` 严格按全节点一致性判定，绝不自愈）。
+  - **Lease 命名空间池、孤儿保护与监控探测**：支持 `dynamic`（`gpuvortex-run-*`）或基于 Kubernetes `Lease` 的 `pool` 命名空间池（`gpuvortex-run-pool-*`）；孤儿清理严格保护活跃部署与 `gpuvortex-storage`；删除支持超时异步回执（`202 deleting`）；真实探测 `prometheus`、`dcgm-exporter`、`grafana` 及可选 Prometheus PromQL 连通性。
+- **AISimulate `0.13.0` Estimator 工作台（PR `#8`、`#11`、`#13`）**
+  - 独立的 Python 标准库桥接服务（`services/aisimulate-bridge/`，Python `>=3.10,<3.14`，`aisimulate==0.13.0`），支持 `http` sidecar（`127.0.0.1:8090`）、`subprocess`（`--stdio`）与本地 `stub` 模式。
+  - Signal UI Estimator 提供支持性检查、固定配置回放（严格限制 CPU KV Offload 仅在 `vllm` + prefix caching 开启时可用）、拓扑推荐、SQLite 历史记录，以及一键 **Apply to Dynamo Deploy** 带参跳转。
+  - **零启发式兜底**：外部 AISimulate 未配置或不可达时诚实返回 `503 estimate_provider_unavailable`（MCP `unavailable`），绝不伪造估算数值。
+- **AIPerf `0.14.0` Evaluations 与纯 Go 确定性取证（PR `#7`、`#10`、`#12`、`#14`）**
+  - 支持 `incluster` 临时 AIPerf `0.14.0` runner Pod 与本地 `stub` 模式，内置 4 组确定性流量轨迹（`chat-short-1k`、`rag-shared-prefix-4k`、`code-gen-8k`、`long-context-16k`），拒绝在开启自动扩缩容的部署上发起评估（`422 autoscaling_disabled_for_evaluation`）。
+  - 采集实时与运行后 Prometheus/DCGM 指标，内置时钟偏移守卫、按角色硬件归因以及 DRA `ResourceClaim`/`ResourceSlice` 状态展示。
+  - 纯 Go 零 LLM 确定性取证引擎计算四阶段时延拆解（Queue / Prefill / KV Transfer / Decode）并排序 8 类瓶颈发现，严格隔离全图非可加尾延迟百分位与角色级指标。
+  - 支持 1–20 次运行全图 SLO 拐点对比与 Goodput 计算，并导出带严格 CSP（`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`）的离线自包含 HTML 报告。
+- **内置纯 Go 无状态 MCP Server（PR `#6`、`#9`、`#15`）**
+  - 通过 Streamable HTTP（`POST /api/mcp`）与本地 stdio（`gpuvortex mcp`）暴露 **4 个 Profile 共 26 个工具**，支持管理员会话或可吊销的 SHA-256 哈希 `gv-tok-*` API Token 鉴权。
+  - 内置 7 层安全护栏（Profile 门控、local-disk 路径白名单、精确 CORS Origin 白名单、明文凭据拒收、输出脱敏、`untrustedText` 隔离包装以及领域安全门禁）。详见 [`docs/mcp.md`](docs/mcp.md)。
+- **零 GPU 本地开发与全栈 E2E 验证**
+  - 内置确定性 `StubClient`、stub AISimulate 与 stub AIPerf runner，配套 235 个 Go 单元/集成测试、6 个 Python bridge 测试与 7 个 Playwright Chromium E2E 测试（`make test-e2e`）。
+
+---
+
+## 适用范围与诚实边界
+
+| 维度 | `v0.2.0` 实际能力边界 |
+| --- | --- |
+| **认证模型** | 单管理员控制面（24 小时 HMAC-SHA256 会话 Token + 仅限交互会话管理的可吊销 `gv-tok-*` API Token）。暂不支持多租户 RBAC、OIDC 或 SSO。 |
+| **持久化与高可用** | `MemoryStore`（默认）或纯 Go `SQLiteStore`（`modernc.org/sqlite`，WAL 模式，`MaxOpenConns(1)`，**schema v7**）。仅支持单节点控制面（`replicas: 1`、`Recreate`、`ReadWriteOnce` PVC），暂不含 PostgreSQL（`pgx`）或多副本 HA。 |
+| **跨命名空间存储** | `gpuvortex-storage` 承载存储卷记录与 `batch/v1` 模型缓存 Job。指定 `modelCacheVolumeId` 时，`RenderDynamoGraph` 会设置 `HF_HOME` 与注解 `gpuvortex.ai/model-cache-volume` / `gpuvortex.ai/model-cache-namespace: gpuvortex-storage`；`local-disk` 挂载 `hostPath`（`DirectoryOrCreate`），`pvc`/`nfs` 在 `gpuvortex-run-*` Worker PodSpec 中渲染 `persistentVolumeClaim: { claimName: <vol.Name>, readOnly: true }`。`KubeClient.ApplyManifest` **不会**自动跨命名空间镜像/创建 PVC；因 K8s PVC 受限于命名空间作用域，使用 `pvc`/`nfs` 挂载时需自行在工作负载命名空间准备同名 PVC（或使用 `local-disk`）。 |
+| **AISimulate（`0.13.0`）** | 外部真实估算需 Python `>=3.10,<3.14` 与 `aisimulate==0.13.0`（`services/aisimulate-bridge/` 的 `http` 或 `subprocess` 模式）。未配置/不可达时返回 `unavailable`（零启发式兜底）；本地默认 `stub` 模式。 |
+| **AIPerf（`0.14.0`）** | `incluster` 模式会在目标命名空间拉起 `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` Pod，需真实集群与镜像拉取权限；分角色 DCGM 硬件指标与时钟偏移检查需配置 `GPUVORTEX_PROMETHEUS_URL`。本地默认 `stub` 模式。 |
+| **打包发布** | `deploy/k8s/` 提供 6 份原生 YAML 清单（含可选 `05-aisimulate-sidecar.yaml`）。目前**尚无 Helm Chart**，也**未发布公开 GHCR 容器镜像**——需通过 `Dockerfile` 与 `services/aisimulate-bridge/Dockerfile` 本地构建镜像。 |
+| **前端资源嵌入** | 独立 Go 二进制默认**不内嵌** `web/dist`（仅离线 HTML 报告模板使用 `//go:embed`）。使用预编译二进制时需搭配 `gpuvortex-v0.2.0-web-dist.tar.gz` 与 `GPUVORTEX_STATIC_DIR=web/dist`，或直接使用内置 `/srv/web` 的多阶段 `Dockerfile`。 |
 
 ---
 
@@ -64,18 +98,19 @@
 ```mermaid
 flowchart LR
     UI["Signal UI 控制台\n(React 19 + Tailwind v4)"] -->|REST JSON + Bearer Token| API["Go 控制面 (:8080)\ncmd/gpuvortex + internal/server"]
-    API --> AUTH["internal/auth\nHMAC 管理员认证"]
-    API --> CLS["internal/cluster\n集群纳管与 Dynamo 探测"]
-    API --> DEP["internal/deployment\nDynamoGraphDeployment 渲染"]
-    API --> STG["internal/storage\ngpuvortex-storage 与模型缓存"]
-    API --> TEL["internal/telemetry\n集群概览与监控栈"]
-    CLS --> STORE["internal/store\nStore 接口\n(MemoryStore / SQLiteStore)"]
-    DEP --> STORE
-    STG --> STORE
-    TEL --> STORE
-    CLS --> K8S["internal/k8s\nClusterClient 接口\n(StubClient / KubeClient)"]
-    DEP --> K8S
-    STG --> K8S
+    AGENT["MCP 客户端\n(Claude Code / Codex / Cursor / opencode)"] -->|POST /api/mcp\n(gv-tok-* / Session)| MCP["internal/mcp\n26 tools · 4 profiles"]
+    AGENT -->|stdio: gpuvortex mcp| MCP
+    API --> MCP
+    API --> AUTH["internal/auth\nHMAC 会话 + gv-tok-*"]
+    API --> CLS["internal/cluster\n集群、节点与预检"]
+    API --> DEP["internal/deployment\nP/D 角色、计划、Diff 与诊断"]
+    API --> STG["internal/storage\nbatch/v1 缓存 Job 与扫描"]
+    API --> EST["internal/estimate\nAISimulate 0.13.0 契约"]
+    API --> SIM["internal/simulation & evaluation\nAIPerf 0.14.0、取证与 SLO"]
+    API --> TEL["internal/telemetry\n概览、监控发现与 Prometheus/DCGM"]
+    EST -->|HTTP sidecar / stdio| BRIDGE["services/aisimulate-bridge\nPython stdlib + aisimulate==0.13.0"]
+    CLS & DEP & STG & EST & SIM & AUTH --> STORE["internal/store\nMemoryStore / SQLiteStore v7"]
+    CLS & DEP & STG & SIM & TEL --> K8S["internal/k8s\nStubClient / KubeClient + Lease 池"]
     K8S -->|gpuvortex-run-* & gpuvortex-storage| CLUSTER["Kubernetes + NVIDIA Dynamo"]
 ```
 
@@ -83,27 +118,33 @@ flowchart LR
 
 | 包路径 | 核心职责 |
 | --- | --- |
-| `cmd/gpuvortex` | 进程入口、`slog` 结构化日志以及优雅退出 |
-| `internal/config` | 读取 `GPUVORTEX_*` 环境变量与 CLI 参数，提供安全默认值 |
-| `internal/auth` | 管理员凭据校验与 HMAC Bearer Token 签发/鉴权中间件 |
-| `internal/cluster` | 集群注册、GPU 分组发现与 Dynamo 平台就绪度查询 |
-| `internal/deployment` | `DynamoGraphDeployment` 参数校验、清单渲染预览、状态查询与命名空间生命周期 |
-| `internal/storage` | `gpuvortex-storage` 存储卷/PVC 管理及 HuggingFace 模型预热追踪 |
-| `internal/telemetry` | 汇总集群、GPU、部署、存储卷数量及监控组件健康状态 |
-| `internal/k8s` | `ClusterClient` 接口隔离 K8s 操作，支持 `StubClient` 与真实 `client-go` `KubeClient` |
-| `internal/store` | `Store` 持久化接口，支持默认 `MemoryStore` 与纯 Go `SQLiteStore`（`modernc.org/sqlite`） |
-| `internal/httpx` | 统一 JSON 响应与结构化错误返回工具 |
-| `internal/server` | `http.NewServeMux()` 路由根、CORS 中间件与静态前端托管 |
+| `cmd/gpuvortex` | HTTP 服务与 `gpuvortex mcp` stdio 入口、`slog` 日志及优雅退出 |
+| `internal/config` | `GPUVORTEX_*` 环境变量与 CLI 参数加载与校验 |
+| `internal/auth` | 单管理员 HMAC-SHA256 会话 Token 与可吊销 SHA-256 哈希 `gv-tok-*` API Token |
+| `internal/cluster` | 集群注册、GPU 发现、节点诊断、`403` 降级与调度预检 |
+| `internal/deployment` | 分角色 P/D `DynamoGraphDeployment` 渲染、容量估算、30m 冻结计划、运行时 diff 补丁、诊断与孤儿清理 |
+| `internal/storage` | `gpuvortex-storage` 存储卷、`batch/v1` 模型缓存 Job、共享源引用计数与扫描对账 |
+| `internal/estimate` | AISimulate `0.13.0` 提供方契约（`stub` / `http` / `subprocess` / `unavailable`）与并发/超时准入 |
+| `internal/simulation` | AIPerf `0.14.0` 运行编排（`stub`/`incluster`）、4 组轨迹、实时/运行后遥测、纯 Go 取证与离线 HTML 报告 |
+| `internal/evaluation` | 全图 1–20 次运行对比、SLO 检查、Goodput 与拐点定位 |
+| `internal/telemetry` | 集群概览 KPI、监控组件探测、Prometheus PromQL 客户端与 DRA 归因 |
+| `internal/mcp` | 纯 Go 无状态 MCP JSON-RPC 2.0 服务端（4 个 Profile、26 个工具、HTTP/stdio 与安全护栏） |
+| `internal/redact` | 日志、事件、错误与 MCP 输出的幂等凭据脱敏 |
+| `internal/k8s` | `ClusterClient` 接口（`StubClient` 与真实 `client-go` `KubeClient`）、Lease 命名空间池与产物解包 |
+| `internal/store` | `Store` 持久化接口，`MemoryStore` 与纯 Go `SQLiteStore`（`modernc.org/sqlite`，schema v7） |
+| `internal/httpx` | 统一 JSON 解码、响应与错误返回工具 |
+| `internal/server` | `http.NewServeMux()` 组合根、精确 Origin CORS、`/api/mcp` 与可选 SPA 静态托管 |
 
 ### 命名空间与 Secret 约定
 
 | 资源类型 | 命名约定 | 设计目的 |
 | --- | --- | --- |
-| 推理负载命名空间 | `gpuvortex-run-<slug>` | 每个部署独占隔离命名空间（最长 63 字符），删除时安全回收 |
-| 存储与缓存命名空间 | `gpuvortex-storage` | 持久化 PVC、NFS 与模型权重独立保存域，与工作负载生命周期解耦 |
-| 模型拉取密钥 | `gpuvortex-hf-token` | 负载命名空间中按约定向 Worker 注入的可选 Secret（`key: HF_TOKEN`） |
-| 受管资源标签 | `app.kubernetes.io/managed-by: gpuvortex` | 配合 `gpuvortex.ai/preset` 与 `gpuvortex.ai/engine` 标识来源 |
-| 集群内服务地址 | `http://dynamo-frontend.<ns>.svc.cluster.local:8000` | Dynamo Frontend 对外/集群内部暴露端口 |
+| 动态推理命名空间 | `gpuvortex-run-<slug>` | 每个部署独占隔离命名空间（最长 63 字符），删除时回收 |
+| 池化推理命名空间 | `gpuvortex-run-pool-*` | 通过 Kubernetes `Lease` 认领与归还的复用命名空间 |
+| 存储与缓存命名空间 | `gpuvortex-storage` | 存储卷记录、PVC 与 `batch/v1` 下载/删除 Job 专属域 |
+| 模型拉取密钥 | `gpuvortex-hf-token` | Worker Pod 与缓存 Job 通过 `valueFrom` 引用的可选 Secret（`key: HF_TOKEN`） |
+| 受管资源标签 | `app.kubernetes.io/managed-by: gpuvortex` | 配合 `gpuvortex.ai/preset`、`gpuvortex.ai/engine` 与可选 `gpuvortex.ai/autoscaling` |
+| 集群内服务地址 | `http://dynamo-frontend.<ns>.svc.cluster.local:8000` | Dynamo Frontend 暴露的集群内 HTTP 入口 |
 
 ---
 
@@ -113,11 +154,11 @@ flowchart LR
 
 | 预设标识 | 渲染组件 | 路由特性 | 适用场景 |
 | --- | --- | --- | --- |
-| `dynamo-agg` | `Frontend` + `worker`（副本数 × TP） | 标准前端转发 | 8B–32B 常规模型，配置简洁 |
-| `dynamo-kv-router` | `Frontend` + `worker`（副本数 × TP） | 注入 `DYN_ROUTER_MODE=kv` | 多轮 Agent、RAG 与共享前缀场景，减少重复 Prefill |
-| `dynamo-disagg` | `Frontend` + `prefill`（TP） + `decode`（副本数 × TP） | Prefill / Decode 分离池 | 70B+ 长上下文高并发，严控 TTFT 与 ITL 尾延迟 |
+| `dynamo-agg` | `Frontend` + `worker`（副本数 × TP×PP×DP） | 标准前端转发 | 8B–32B 常规模型，配置简洁 |
+| `dynamo-kv-router` | `Frontend` + `worker`（副本数 × TP×PP×DP） | 注入 `DYN_ROUTER_MODE=kv` | 多轮 Agent、RAG 与共享前缀场景 |
+| `dynamo-disagg` | `Frontend` + `prefill` + `decode`（独立角色） | Prefill / Decode 分离池 | 70B+ 长上下文高并发，严控 TTFT 与 ITL 尾延迟 |
 
-### 默认运行镜像（`v0.3.2`）
+### 默认运行镜像
 
 | 组件 / 引擎 | 默认镜像地址 |
 | --- | --- |
@@ -125,57 +166,59 @@ flowchart LR
 | `vllm` | `nvcr.io/nvidia/ai-dynamo/vllm-runtime:0.3.2` |
 | `sglang` | `nvcr.io/nvidia/ai-dynamo/sglang-runtime:0.3.2` |
 | `trtllm` | `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:0.3.2` |
+| AIPerf Runner (`--aiperf-image`) | `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` |
 
 ---
 
-## 60 秒快速上手
+## 快速上手（`v0.2.0`）
 
-### 方式一：下载 `v0.1.0` 预编译静态二进制（`< 50 MB`）
+### 方式一：下载 `v0.2.0` 预编译静态二进制 + Signal UI 资源包（`< 50 MB`）
 
-[`v0.1.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.1.0) 提供了 `linux/amd64`、`linux/arm64` 与 `darwin/arm64` 的 `CGO_ENABLED=0` 单静态二进制（约 `44–45 MiB`，`< 50 MB`，附 `SHA256SUMS`）：
+[`v0.2.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.2.0) 提供了 `linux/amd64`、`linux/arm64`、`darwin/arm64` 的 `CGO_ENABLED=0` 静态单二进制（约 `46–48 MiB` / `48.4–49.8 MB`，`< 50 MB`），以及 `gpuvortex-v0.2.0-web-dist.tar.gz`（约 `129 KB`）与 `SHA256SUMS`：
 
 ```bash
 # 以 linux/amd64 为例（可按需替换为 linux-arm64 或 darwin-arm64）
-curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.1.0/gpuvortex-v0.1.0-linux-amd64
-chmod +x gpuvortex-v0.1.0-linux-amd64
+curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.2.0/gpuvortex-v0.2.0-linux-amd64
+curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.2.0/gpuvortex-v0.2.0-web-dist.tar.gz
+curl -fLO https://github.com/gpuvortex/gpuvortex/releases/download/v0.2.0/SHA256SUMS
 
-# 以默认 StubClient 本地演示模式启动（--k8s-mode=stub）
-GPUVORTEX_ADMIN_PASSWORD=admin ./gpuvortex-v0.1.0-linux-amd64 --k8s-mode=stub
+# 校验哈希（macOS 请使用 shasum -a 256 -c SHA256SUMS）
+grep -E 'linux-amd64|web-dist' SHA256SUMS | sha256sum -c -
+
+chmod +x gpuvortex-v0.2.0-linux-amd64
+tar -xzf gpuvortex-v0.2.0-web-dist.tar.gz
+
+# 启动完整 Signal UI + 默认本地 stub 后端（无需 GPU、Go 或 Node）
+GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist \
+  ./gpuvortex-v0.2.0-linux-amd64 --k8s-mode=stub
 ```
 
-> **关于独立二进制的 `GPUVORTEX_STATIC_DIR` 说明**：独立 Go 二进制默认**不内嵌**前端静态资源。不设置 `GPUVORTEX_STATIC_DIR`（或 `--static-dir`）时，二进制仅提供无头 REST API（`/api/v1/*`）。若需通过独立二进制直接托管 Signal UI 控制台，请先构建前端产物 `web/dist`（见方式三）并传入 `GPUVORTEX_STATIC_DIR=web/dist`，或直接使用已内置 `/srv/web` 的 Docker 镜像（见方式二）。
+> **提示**：不传入 `GPUVORTEX_STATIC_DIR`（或 `--static-dir`）时，二进制仅提供无头 REST API（`/api/v1/*`）与 MCP 端点（`POST /api/mcp`）。
 
 ### 方式二：使用多阶段 `Dockerfile` 运行（内置 Signal UI）
 
-多阶段 [`Dockerfile`](Dockerfile) 已自动编译前端产物至 `/srv/web` 并预置 `ENV GPUVORTEX_STATIC_DIR=/srv/web`，启动后访问 `http://localhost:8080/` 即可直接使用 Signal UI 控制台，无需手动指定 `GPUVORTEX_STATIC_DIR`：
+目前尚未发布公开 GHCR 镜像，可通过多阶段 [`Dockerfile`](Dockerfile) 本地构建并运行（自动将 `web/dist` 打包至 `/srv/web` 并预置 `ENV GPUVORTEX_STATIC_DIR=/srv/web`）：
 
 ```bash
-docker build -t gpuvortex:v0.1.0 .
+docker build -t gpuvortex:v0.2.0 .
 docker run --rm -p 8080:8080 \
   -e GPUVORTEX_ADMIN_PASSWORD=admin \
-  gpuvortex:v0.1.0
+  gpuvortex:v0.2.0
 ```
 
 ### 方式三：从源码编译（`Go 1.23+` & `Node.js 20+`）
 
 ```bash
-# 1. 克隆仓库
 git clone https://github.com/gpuvortex/gpuvortex.git
 cd gpuvortex
 
-# 2. 安装前端依赖并编译前后端产物（web/dist + < 50 MB 的 bin/gpuvortex）
 npm --prefix web ci
 make build
 
-# 3. 启动单二进制控制面并托管 Signal UI 控制台（:8080，默认 StubClient）
 GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex --k8s-mode=stub
 ```
 
-浏览器打开 **`http://localhost:8080/`**，使用管理员账号登录：
-- **用户名**：`admin`
-- **密码**：`admin`（或你设置的 `GPUVORTEX_ADMIN_PASSWORD`）
-
-检查健康状态：
+浏览器访问 **`http://localhost:8080/`**，使用 `admin` / `admin`（或你的 `GPUVORTEX_ADMIN_PASSWORD`）登录，或校验健康探针：
 
 ```bash
 curl -s http://localhost:8080/api/v1/health
@@ -184,14 +227,51 @@ curl -s http://localhost:8080/api/v1/health
 
 ---
 
-## 部署方式（本地热更新 / Docker / Kubernetes）
+## 内置 MCP Server
 
-### 1. 本地开发（Vite 热更新）
+GPUVortex 内置无状态、进程内直连领域服务的 **MCP Server**，共提供 **4 个 Profile、26 个工具**（默认 `core` 13 个、`storage` 5 个、`estimate` 3 个、`simulation` 5 个），支持协议版本协商：`2025-06-18`、`2025-03-26`（默认）与 `2024-11-05`。
 
-在两个终端中分别启动后端与前端（`web/vite.config.ts` 自动将 `/api` 代理至 `http://localhost:8080`）：
+**本地 stdio 快速测试**（日志严格输出至 `stderr`，`stdout` 保持纯净 JSON-RPC 2.0）：
 
 ```bash
-# 终端 1：Go API 服务 (:8080)
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+| GPUVORTEX_MCP_PROFILES=core,storage,estimate,simulation \
+  ./gpuvortex-v0.2.0-linux-amd64 mcp --k8s-mode=stub --store-mode=sqlite --sqlite-path=./gpuvortex.db
+```
+
+**Streamable HTTP 快速测试**（`POST /api/mcp`）：
+
+```bash
+# 1. 使用交互管理员会话 Token 签发可吊销的 gv-tok-* API Token
+SESSION_TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin"}' | jq -r '.token')
+API_TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/tokens \
+  -H "Authorization: Bearer ${SESSION_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"mcp-operator","expiresInDays":30}' | jq -r '.token')
+
+# 2. 调用 server_info 工具
+curl -fsS -X POST http://127.0.0.1:8080/api/mcp \
+  -H "Authorization: Bearer ${API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_info","arguments":{}}}'
+```
+
+完整 26 个工具清单、7 层安全护栏与 **Claude Code / Codex CLI / Cursor / opencode / MCP Inspector** 配置示例请参见 [`docs/mcp.md`](docs/mcp.md)。
+
+---
+
+## 部署方式（本地热更新 / Docker / Compose / Kubernetes）
+
+### 1. 本地热更新开发
+
+`web/vite.config.ts` 默认将 `/api` 代理至 `http://localhost:8080`：
+
+```bash
+# 终端 1：Go 控制面 (:8080)
 GPUVORTEX_ADMIN_PASSWORD=admin make dev-api
 
 # 终端 2：Vite React 前端 (:5173)
@@ -201,104 +281,119 @@ make dev-web
 ### 2. 多阶段 Docker 镜像（`Dockerfile`）
 
 ```bash
-docker build -t gpuvortex:dev .
+docker build -t gpuvortex:v0.2.0 .
 docker run --rm -p 8080:8080 \
   -e GPUVORTEX_ADMIN_PASSWORD="change-me" \
   -e GPUVORTEX_SESSION_SECRET="$(openssl rand -hex 32)" \
-  gpuvortex:dev
+  -e GPUVORTEX_STORE_MODE=sqlite \
+  -e GPUVORTEX_SQLITE_PATH=/var/lib/gpuvortex/gpuvortex.db \
+  -v gpuvortex-data:/var/lib/gpuvortex \
+  gpuvortex:v0.2.0
 ```
-
-最终基于 `alpine:3.21` 的轻量镜像将静态二进制置于 `/usr/local/bin/gpuvortex`，并将前端资源打包到 `/srv/web`。
 
 ### 3. Docker Compose（`docker-compose.yaml`）
 
-一键启动 GPUVortex（`:8080`）与 PostgreSQL 16（`:5432`）：
+启动 GPUVortex（`:8080`）并使用挂载卷 `gpuvortex-data` 持久化 **SQLite** 状态（`/var/lib/gpuvortex/gpuvortex.db`）：
 
 ```bash
 export GPUVORTEX_ADMIN_PASSWORD="strong-operator-password"
 docker compose up -d --build
 ```
 
-### 4. Kubernetes 原生部署（`deploy/k8s/`）
+### 4. Kubernetes 原生清单（`deploy/k8s/`）
 
-将控制面部署到集群的 `gpuvortex-system` 命名空间，包含最小权限 RBAC（`ServiceAccount`、`ClusterRole`、`ClusterRoleBinding`）、SQLite 状态 PVC（`gpuvortex-state`）、`GPUVORTEX_K8S_MODE=kube` 以及 `/api/v1/health` 探针：
+部署到 `gpuvortex-system` 与 `gpuvortex-storage` 命名空间，包含最小权限 RBAC（`ServiceAccount`、`ClusterRole`、`ClusterRoleBinding`）、`1Gi` `ReadWriteOnce` PVC（`gpuvortex-state`）、`GPUVORTEX_K8S_MODE=kube` 及 `/api/v1/health` 探针。由于目前**尚无 Helm Chart 与公开 GHCR 镜像**，请先构建并推送 `gpuvortex:v0.2.0`（以及可选的 `services/aisimulate-bridge/Dockerfile`）至私有仓库并替换 `03-deployment.yaml` 与 `05-aisimulate-sidecar.yaml` 中的 `image:` 字段：
 
 ```bash
 kubectl apply -f deploy/k8s/00-namespace.yaml
 kubectl -n gpuvortex-system create secret generic gpuvortex-admin \
   --from-literal=password='replace-with-strong-password' \
   --from-literal=session-secret="$(openssl rand -hex 32)"
-kubectl apply -f deploy/k8s/
+kubectl apply -f deploy/k8s/01-rbac.yaml -f deploy/k8s/02-pvc.yaml -f deploy/k8s/03-deployment.yaml -f deploy/k8s/04-service.yaml
+
+# 可选：挂载 AISimulate 0.13.0 回环 sidecar（127.0.0.1:8090）
+kubectl patch deployment gpuvortex -n gpuvortex-system \
+  --patch-file deploy/k8s/05-aisimulate-sidecar.yaml
 ```
+
+> **跨命名空间 PVC 提示**：`deploy/k8s/` 将 PVC 与模型缓存 Job 作用域限定在 `gpuvortex-storage`。`RenderDynamoGraph` 会针对 `pvc`/`nfs` 卷在 `gpuvortex-run-*` Worker 模板中渲染 `persistentVolumeClaim` 引用，但不会自动跨命名空间镜像创建 PVC；生产环境请确保工作负载命名空间内存在同名 PVC，或改用 `local-disk`。
 
 ---
 
-## 配置参考（`GPUVORTEX_*` 与命令行参数）
+## 环境变量与 CLI 参数参考（`GPUVORTEX_*`）
 
 定义位于 [`internal/config/config.go`](internal/config/config.go)，命令行参数优先级高于环境变量：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `GPUVORTEX_ADDR` | `--addr` | `:8080` | HTTP 监听地址与端口 |
-| `GPUVORTEX_ADMIN_USERNAME` | `--admin-username` | `admin` | `POST /api/v1/auth/login` 管理员用户名 |
-| `GPUVORTEX_ADMIN_PASSWORD` | `--admin-password` | `admin` | 管理员密码（使用开发默认值时启动日志会输出警告） |
-| `GPUVORTEX_SESSION_SECRET` | *(仅环境变量)* | 随机 32 字节 hex | Bearer Token HMAC 签名密钥（生产环境建议固定设置以免重启失效） |
-| `GPUVORTEX_K8S_MODE` | `--k8s-mode` | `stub` | Kubernetes 客户端模式：`stub`（本地演示）或 `kube`（真实 `client-go` typed + dynamic 客户端） |
-| `GPUVORTEX_KUBECONFIG` / `KUBECONFIG` | `--kubeconfig` | *(空)* | `kube` 模式默认 kubeconfig 路径（留空时回退至 `~/.kube/config` 或 In-Cluster 配置） |
-| `GPUVORTEX_STORE_MODE` | `--store-mode` | `memory` | 持久化后端：`memory` 或 `sqlite`（设置 `GPUVORTEX_SQLITE_PATH` 时自动启用 `sqlite`） |
-| `GPUVORTEX_SQLITE_PATH` | `--sqlite-path` | `gpuvortex.db` *(sqlite 时)* | 纯 Go SQLite 数据库文件路径（兼容 `CGO_ENABLED=0`） |
-| `GPUVORTEX_NAMESPACE_PREFIX` | `--namespace-prefix` | `gpuvortex-run-` | 推理工作负载隔离命名空间前缀 |
-| `GPUVORTEX_STORAGE_NAMESPACE` | `--storage-namespace` | `gpuvortex-storage` | 存储卷、PVC 与模型权重缓存所在命名空间 |
-| `GPUVORTEX_STATIC_DIR` | `--static-dir` | *(空)* | 托管 Signal UI 构建产物的路径（如 `web/dist` 或 `/srv/web`） |
+| `GPUVORTEX_ADMIN_USERNAME` | `--admin-username` | `admin` | 管理员用户名 |
+| `GPUVORTEX_ADMIN_PASSWORD` | `--admin-password` | `admin` | 管理员密码（使用默认值时启动会输出警告） |
+| `GPUVORTEX_SESSION_SECRET` | *(仅环境变量)* | 随机 32 字节 hex | 24h 会话 Token HMAC 签名密钥 |
+| `GPUVORTEX_K8S_MODE` | `--k8s-mode` | `stub` | Kubernetes 客户端模式：`stub` 或 `kube`（`client-go`） |
+| `GPUVORTEX_KUBECONFIG` / `KUBECONFIG` | `--kubeconfig` | *(空)* | `kube` 模式 kubeconfig 路径 |
+| `GPUVORTEX_STORE_MODE` | `--store-mode` | `memory` | 持久化后端：`memory` 或 `sqlite`（设置路径时自动启用） |
+| `GPUVORTEX_SQLITE_PATH` | `--sqlite-path` | `gpuvortex.db` *(sqlite)* | 纯 Go SQLite 数据库文件路径（`CGO_ENABLED=0`，schema v7） |
+| `GPUVORTEX_NAMESPACE_PREFIX` | `--namespace-prefix` | `gpuvortex-run-` | 动态推理命名空间前缀 |
+| `GPUVORTEX_NAMESPACE_POOL_MODE` | `--namespace-pool-mode` | `dynamic` | 命名空间模式：`dynamic` 或 `pool`（`Lease` 池） |
+| `GPUVORTEX_NAMESPACE_POOL_PREFIX` | `--namespace-pool-prefix` | `gpuvortex-run-pool-` | 预置池化命名空间前缀 |
+| `GPUVORTEX_INSTANCE_ID` | `--instance-id` | Hostname / `gpuvortex-local` | 命名空间 `Lease` 持有者实例标识 |
+| `GPUVORTEX_DELETE_SYNC_TIMEOUT_SECONDS` | `--delete-sync-timeout-seconds` | `45` | `DELETE` 同步等待超时时间（超时返回 `202 deleting`） |
+| `GPUVORTEX_STORAGE_NAMESPACE` | `--storage-namespace` | `gpuvortex-storage` | 存储卷、PVC 与模型缓存 Job 命名空间 |
+| `GPUVORTEX_PROMETHEUS_URL` | `--prometheus-url` | *(空)* | 可选 Prometheus 地址，用于实时遥测、DCGM 与时钟偏移检查 |
+| `GPUVORTEX_STATIC_DIR` | `--static-dir` | *(空)* | Signal UI 静态产物目录（如 `web/dist` 或 `/srv/web`） |
+| `GPUVORTEX_AISIMULATE_MODE` | `--aisimulate-mode` | `stub` | AISimulate 模式：`stub`、`http` 或 `subprocess` |
+| `GPUVORTEX_AISIMULATE_URL` | `--aisimulate-url` | *(空)* | AISimulate HTTP 桥接地址（如 `http://127.0.0.1:8090`） |
+| `GPUVORTEX_AISIMULATE_TOKEN` | `--aisimulate-token` | *(空)* | AISimulate HTTP 桥接可选 Bearer Token |
+| `GPUVORTEX_AISIMULATE_BIN` | `--aisimulate-bin` | *(空)* | AISimulate subprocess 可执行路径 |
+| `GPUVORTEX_AISIMULATE_MAX_CONCURRENCY` | `--aisimulate-max-concurrency` | `2` | AISimulate 最大并发数 |
+| `GPUVORTEX_AISIMULATE_TIMEOUT_SECONDS` | `--aisimulate-timeout-seconds` | `120` | AISimulate 硬超时秒数（最小 `5`） |
+| `GPUVORTEX_SIMULATION_MODE` | `--simulation-mode` | `stub` | 评估运行器模式：`stub` 或 `incluster` |
+| `GPUVORTEX_SIMULATION_STARTUP_TIMEOUT_SECONDS` | `--simulation-startup-timeout-seconds` | `600` | AIPerf runner 容器进入 `Running` 等待超时（最小 `5`） |
+| `GPUVORTEX_AIPERF_IMAGE` | `--aiperf-image` | `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` | `incluster` 评估使用的 AIPerf 镜像 |
+| `GPUVORTEX_SIMULATION_DATA_DIR` | `--simulation-data-dir` | `./data/simulations` | AIPerf 产物复制受限本地目录 |
+| `GPUVORTEX_MCP_PROFILES` | `--mcp-profiles` | `core` | 逗号分隔的 MCP Profile：`core`、`storage`、`estimate`、`simulation` |
+| `GPUVORTEX_MCP_STORAGE_PATH_PREFIXES` | `--mcp-storage-path-prefixes` | *(空)* | MCP 允许创建 `local-disk` 卷的绝对路径前缀白名单 |
+| `GPUVORTEX_CORS_ORIGINS` | `--cors-origins` | *(空)* | 精确 `http://`/`https://` Origin 白名单（拒绝通配符 `*`） |
 
 ---
 
-## REST API 接口列表与调用示例
+## REST API 接口参考
 
 路由定义位于 [`internal/server/router.go`](internal/server/router.go)：
 
-| 方法 | 路径 | 鉴权 | 说明 |
+| 领域 | 方法与路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/health` | Public | 存活/就绪探针（`{"status":"ok","product":"gpuvortex"}`） |
-| `POST` | `/api/v1/auth/login` | Public | 管理员账号密码登录获取 HMAC Bearer Token |
-| `GET` | `/api/v1/auth/session` | Admin Bearer | 校验当前会话并返回管理员主体 |
-| `GET` | `/api/v1/clusters` | Admin Bearer | 列出纳管 Kubernetes 集群及 GPU 汇总 |
-| `POST` | `/api/v1/clusters` | Admin Bearer | 注册新集群并执行连通性与 GPU 发现 |
-| `GET` | `/api/v1/clusters/{id}` | Admin Bearer | 获取单个集群详情 |
-| `DELETE` | `/api/v1/clusters/{id}` | Admin Bearer | 移除集群注册 |
-| `GET` | `/api/v1/clusters/{id}/dynamo` | Admin Bearer | 探测集群内 NVIDIA Dynamo 平台就绪态（`dynamo-system`、Grove、Kai） |
-| `GET` | `/api/v1/deployments` | Admin Bearer | 列出受管 `DynamoGraphDeployment` 实例 |
-| `POST` | `/api/v1/deployments/preview` | Admin Bearer | 预览生成的 `DynamoGraphDeployment` JSON 清单（不下发） |
-| `POST` | `/api/v1/deployments` | Admin Bearer | 渲染并在 `gpuvortex-run-*` 中部署推理图 |
-| `GET` | `/api/v1/deployments/{id}/status` | Admin Bearer | 读取 `DynamoGraphDeployment` CR 实时阶段与就绪状态 |
-| `DELETE` | `/api/v1/deployments/{id}` | Admin Bearer | 删除部署实例并安全回收对应 `gpuvortex-run-*` 命名空间 |
-| `GET` | `/api/v1/storage/volumes` | Admin Bearer | 列出存储卷 |
-| `POST` | `/api/v1/storage/volumes` | Admin Bearer | 在 `gpuvortex-storage` 注册 `local-disk` / `nfs` / `pvc` 卷 |
-| `DELETE` | `/api/v1/storage/volumes/{id}` | Admin Bearer | 删除存储卷记录 |
-| `GET` | `/api/v1/storage/models` | Admin Bearer | 列出已缓存的 HuggingFace 模型记录 |
-| `POST` | `/api/v1/storage/models` | Admin Bearer | 创建指定 `repoId@revision` 的模型预热任务 |
-| `GET` | `/api/v1/telemetry/overview` | Admin Bearer | 获取集群、GPU、部署、存储卷汇总及监控组件状态 |
-
-### `curl` 快速调测示例
-
-```bash
-# 1. 登录获取管理员 Token
-TOKEN=$(curl -fsS -X POST http://localhost:8080/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"admin"}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token)")
-
-# 2. 注册集群（默认 StubClient）
-curl -fsS -X POST http://localhost:8080/api/v1/clusters \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"prod-h100","description":"NVIDIA Dynamo cluster"}'
-
-# 3. 预览 PD 分离 DynamoGraphDeployment 清单
-curl -fsS -X POST http://localhost:8080/api/v1/deployments/preview \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"qwen3-32b","model":"Qwen/Qwen3-32B","preset":"dynamo-disagg","engine":"vllm","replicas":2,"tensorParallelSize":4}'
-```
+| **系统** | `GET /api/v1/health` | Public | 存活/就绪探针（`{"status":"ok","product":"gpuvortex"}`） |
+| **认证** | `POST /api/v1/auth/login` | Public | 管理员凭据登录换取 24h HMAC Bearer Token |
+| | `GET /api/v1/auth/session` | Admin Bearer | 查看当前会话或 API Token 主体信息 |
+| | `GET / POST /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/{id}` | Session Only | 列表、签发或吊销 `gv-tok-*` 管理员 API Token |
+| **集群** | `GET / POST /api/v1/clusters`, `GET / DELETE /api/v1/clusters/{id}` | Admin Bearer | 集群纳管、列表、详情与移除 |
+| | `GET /api/v1/clusters/{id}/dynamo` | Admin Bearer | 探测 NVIDIA Dynamo 平台就绪状态 |
+| | `GET /api/v1/clusters/{id}/nodes` | Admin Bearer | 节点健康、压力、静态/条件污点、`RuntimeClass` 与 RBAC 降级状态 |
+| | `POST /api/v1/clusters/{id}/placement-probe` | Admin Bearer | 三态调度预检（`fits_now`、`auto_tolerations`） |
+| **部署** | `POST /api/v1/capacity/estimate` | Admin Bearer | 服务端分角色显存/KV 容量估算 |
+| | `GET / POST /api/v1/deployments`, `DELETE /api/v1/deployments/{id}` | Admin Bearer | 列表、创建（含容量/预检/计划门禁）或异步删除部署 |
+| | `POST /api/v1/deployments/preview`, `POST /api/v1/deployments/plan` | Admin Bearer | 清单预览或生成 30m 冻结部署计划（`planId`/`planDigest`） |
+| | `GET /api/v1/deployments/orphans`, `POST /api/v1/deployments/orphans/clean` | Admin Bearer | 检查并安全清理孤儿命名空间 |
+| | `GET /api/v1/deployments/{id}/status` | Admin Bearer | 读取 `DynamoGraphDeployment` 实时阶段 |
+| | `GET / PATCH /api/v1/deployments/{id}/runtime-config` | Admin Bearer | 查询或在线 diff/补丁运行时配置（默认 `dry_run`，保护 Secret env） |
+| | `GET /api/v1/deployments/{id}/diagnose`, `GET /api/v1/deployments/{id}/logs` | Admin Bearer | 分类 Pod/Event 诊断与受限脱敏 Pod 日志 |
+| **存储** | `GET / POST /api/v1/storage/volumes`, `DELETE /api/v1/storage/volumes/{id}` | Admin Bearer | 管理 `gpuvortex-storage` 存储卷 |
+| | `POST /api/v1/storage/volumes/{id}/scan` | Admin Bearer | 扫描卷并对账模型缓存状态 |
+| | `GET / POST /api/v1/storage/models`, `DELETE /api/v1/storage/models/{id}` | Admin Bearer | 列表、下发 `batch/v1` 下载 Job 或安全删除缓存记录 |
+| **预估** | `GET /api/v1/estimate/status` | Admin Bearer | AISimulate 运行模式、可用性、并发与超时状态 |
+| | `POST /api/v1/estimate/support`, `replay`, `recommend` | Admin Bearer | 支持性检查、固定配置回放与 SLA 拓扑推荐 |
+| | `GET /api/v1/estimate/runs`, `GET /api/v1/estimate/runs/{id}` | Admin Bearer | 查询已持久化的预估历史记录 |
+| **评估** | `GET /api/v1/traces` | Admin Bearer | 列出 4 组内置确定性负载轨迹 |
+| | `POST / GET /api/v1/simulations`, `GET / DELETE /api/v1/simulations/{id}` | Admin Bearer | 发起、列表、详情与删除 AIPerf 评估任务 |
+| | `POST /api/v1/simulations/{id}/stop` | Admin Bearer | 停止运行中的评估任务 |
+| | `GET /api/v1/simulations/{id}/telemetry/live`, `telemetry/post` | Admin Bearer | 实时/运行后 Prometheus 与 DCGM 指标（含时钟偏移检查） |
+| | `GET /api/v1/simulations/{id}/forensics` | Admin Bearer | 纯 Go 确定性四阶段时延拆解与排序瓶颈诊断 |
+| | `GET /api/v1/simulations/{id}/report.html` | Admin Bearer | 导出带严格 CSP 的自包含离线 HTML 报告 |
+| | `POST /api/v1/evaluations/compare` | Admin Bearer | 1–20 次运行全图 SLO 拐点对比 |
+| **遥测** | `GET /api/v1/telemetry/overview` | Admin Bearer | 集群概览 KPI、监控栈发现与 Prometheus 探针 |
+| **MCP** | `POST /api/mcp` | Admin Bearer / `gv-tok-*` | 无状态 Streamable HTTP MCP JSON-RPC 2.0 端点（[`docs/mcp.md`](docs/mcp.md)） |
 
 ---
 
@@ -315,19 +410,20 @@ curl -fsS -X POST http://localhost:8080/api/v1/deployments/preview \
 | 警告 / 错误 | `#855100` / `#A12F3F` | `#E8C17F` / `#FFABAE` |
 
 - 首次访问默认呈现暖纸白浅色画布，切换偏好保存在 `localStorage['gpuvortex-theme']`，通过首屏内联脚本消除闪烁。
-- 全部 `StatusBadge` 同时结合语义色、图标与清晰文字标签。
+- 全部 `StatusBadge` 同时结合语义色、图标与明确文本标签。
 
 ---
 
-## 测试与端到端验证（`make test` / `make test-e2e`）
+## 测试与端到端验证
 
 | 命令 | 验证范围 |
 | --- | --- |
 | `make vet` | 对全部 Go 包运行 `go vet ./...` |
-| `make test` | 运行 Go 单元测试与 HTTP 集成测试（`internal/auth`、`internal/config`、`internal/deployment`、`internal/k8s`、`internal/server`、`internal/store`）+ 前端 `tsc --noEmit` |
-| `make test-e2e` | 构建 `web/dist` 与 `bin/gpuvortex`，在隔离端口 `127.0.0.1:18099` 拉起服务并运行 Playwright Chromium 端到端测试（`web/e2e/control-plane.spec.ts`），覆盖登录、主题持久化、集群、预览、部署、存储缓存、Telemetry KPI 与删除清理 |
-| `make build` | 构建前端产物 `web/dist` 与静态二进制 `bin/gpuvortex`（`CGO_ENABLED=0`，`< 50 MB` / 约 `~45 MB`） |
-| `make release` | 执行 `vet`、`test`、`build`，交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64` 静态二进制、生成 `dist/SHA256SUMS` 并校验 `< 50 MB` 体积预算 |
+| `make test` | 运行 Go 单元测试与 HTTP 集成测试（16 个包共 235 个测试）+ 前端 `tsc --noEmit` |
+| `make test-e2e` | 构建 `web/dist` 与 `bin/gpuvortex`，在 `127.0.0.1:18099` 拉起隔离实例并运行全部 7 项 Playwright Chromium E2E 测试（`web/e2e/control-plane.spec.ts`），覆盖登录、主题持久化、集群与节点诊断、P/D 容量与冻结计划、运行时配置 diff 与诊断抽屉、存储 Job 与扫描、AISimulate 估算与部署跳转，以及 AIPerf 评估、取证、对比与离线 HTML 报告 |
+| `pytest services/aisimulate-bridge/tests/test_bridge.py` | 验证 Python 标准库 AISimulate 桥接 HTTP/stdio 契约、参数校验与凭据脱敏（6 项测试） |
+| `make build` | 构建 `web/dist` 与静态 `bin/gpuvortex`（`CGO_ENABLED=0`，`< 50 MB`） |
+| `make release` | 执行 `vet`、`test`、`build`，交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64`，生成 `dist/SHA256SUMS` 并校验 `MAX_BINARY_MB`（`50`） |
 
 ---
 
@@ -335,44 +431,42 @@ curl -fsS -X POST http://localhost:8080/api/v1/deployments/preview \
 
 ```text
 gpuvortex/
-├── cmd/gpuvortex/
-│   └── main.go                  # 服务入口、配置加载与优雅退出
+├── cmd/gpuvortex/               # HTTP 服务与 `gpuvortex mcp` stdio 入口及测试
 ├── internal/
-│   ├── auth/                    # 管理员认证、HMAC Token 鉴权与测试
-│   ├── cluster/                 # 集群纳管、GPU 发现与 Dynamo 状态接口
-│   ├── config/                  # GPUVORTEX_* 环境变量配置
-│   ├── deployment/              # DynamoGraphDeployment 渲染器与生命周期接口
+│   ├── auth/                    # 单管理员 HMAC 会话与可吊销 gv-tok-* API Token
+│   ├── cluster/                 # 集群纳管、节点诊断与调度预检
+│   ├── config/                  # GPUVORTEX_* 环境变量与 CLI 参数
+│   ├── deployment/              # P/D DynamoGraphDeployment 渲染、容量、计划、diff 与孤儿清理
+│   ├── estimate/                # AISimulate 0.13.0 提供方契约（stub/http/subprocess）
+│   ├── evaluation/              # 1–20 次运行 SLO 拐点对比与 Goodput 计算
 │   ├── httpx/                   # HTTP JSON 响应与错误封装
-│   ├── k8s/                     # ClusterClient 接口、StubClient 与真实 client-go KubeClient
-│   ├── server/                  # HTTP ServeMux 组合根、CORS 与 SPA 静态托管
-│   ├── storage/                 # gpuvortex-storage 存储卷、PVC 与模型缓存接口
-│   ├── store/                   # Store 接口、MemoryStore 与纯 Go SQLiteStore
-│   └── telemetry/               # 遥测概览与监控组件接口
+│   ├── k8s/                     # ClusterClient、StubClient、client-go KubeClient 与 Lease 池
+│   ├── mcp/                     # 纯 Go 无状态 MCP Server（26 个工具、4 个 Profile、安全护栏）
+│   ├── redact/                  # 幂等凭据脱敏
+│   ├── server/                  # HTTP ServeMux 组合根、CORS、/api/mcp 与 SPA 托管
+│   ├── simulation/              # AIPerf 0.14.0 运行器、轨迹、确定性取证与内嵌 HTML 报告
+│   ├── storage/                 # gpuvortex-storage 存储卷、batch/v1 缓存 Job 与扫描
+│   ├── store/                   # Store 接口、MemoryStore 与纯 Go SQLiteStore（schema v7）
+│   └── telemetry/               # 遥测概览、监控栈探测、Prometheus 与 DRA
+├── services/aisimulate-bridge/  # 独立 Python 标准库桥接（aisimulate==0.13.0）与测试
 ├── web/
-│   ├── public/
-│   │   └── favicon.svg          # gpuvortex.ai 标准 SVG 图标
+│   ├── public/favicon.svg       # gpuvortex.ai 标准 SVG 图标
 │   ├── src/
 │   │   ├── api/client.ts        # 强类型 API 客户端
 │   │   ├── components/          # 可折叠 AdminShell 与顶部应用栏
-│   │   ├── features/            # Auth、Telemetry、Clusters、Deployments、Storage 视图
+│   │   ├── features/            # Auth、Telemetry、Clusters、Estimator、Deployments、Evaluations、Storage
 │   │   ├── styles/index.css     # Tailwind CSS v4 + Signal UI Token
 │   │   └── ui/                  # Signal UI 基础组件库
-│   ├── e2e/control-plane.spec.ts# Playwright 全栈浏览器 E2E 测试
-│   ├── playwright.config.ts     # 隔离端口 E2E 配置
-│   └── package.json             # React 19、Vite 6、Tailwind v4、TypeScript
-├── deploy/k8s/                  # Kubernetes Namespace、RBAC、PVC、Deployment 与 Service 清单
+│   └── e2e/control-plane.spec.ts# Playwright 全栈浏览器 E2E 测试（7 组用例）
+├── deploy/k8s/                  # 原生 K8s 清单（00-namespace..04-service + 05-aisimulate-sidecar）
 ├── docs/
-│   ├── assets/
-│   │   ├── logo-light.svg       # 标准品牌组合标识（浅色模式）
-│   │   ├── logo-dark.svg        # 标准品牌组合标识（暗黑模式）
-│   │   ├── logo-mark.svg        # 标准漩涡图形标识
-│   │   ├── console-light.png    # Signal UI 浅色模式截图
-│   │   └── console-dark.png     # Signal UI 暗黑模式截图
+│   ├── assets/                  # 品牌标识与 console/estimator/evaluations 截图
 │   ├── architecture.md          # 核心架构说明
-│   └── design/signal-ui.md      # Signal UI 视觉规范
-├── Dockerfile                   # 多阶段 Alpine 镜像构建文件
-├── docker-compose.yaml          # GPUVortex + PostgreSQL 16 编排
-├── Makefile                     # dev-api / dev-web / build / test / test-e2e / vet / clean
+│   ├── design/signal-ui.md      # Signal UI 视觉规范
+│   └── mcp.md                   # MCP Server 完整文档、26 工具清单与多客户端配置
+├── Dockerfile                   # 多阶段 Alpine 镜像（内置 /srv/web）
+├── docker-compose.yaml          # GPUVortex + SQLite 持久化本地栈
+├── Makefile                     # dev-api / dev-web / build / test / test-e2e / vet / release / clean
 └── LICENSE                      # Apache License 2.0
 ```
 
@@ -381,14 +475,16 @@ gpuvortex/
 ## 路线图、企业支持与开源协议
 
 ### 路线图
-- ~~为 `k8s.ClusterClient` 提供基于真实 `client-go` 的生产实现（与 `StubClient` 并存）~~（已在 `v0.1.0` 实现）
-- ~~基于纯 Go SQLite（`modernc.org/sqlite`）的单二进制零依赖持久化~~（已在 `v0.1.0` 实现）
-- 为 `internal/store` 增加可选 PostgreSQL 持久化驱动（`pgx`）
-- 在 Telemetry 与 Deployments 页面接入实时 Prometheus / DCGM 时序图表与日志流
+- ~~真实 `client-go` K8s 客户端与纯 Go SQLite 持久化~~（已在 `v0.1.0` 实现）
+- ~~分角色 P/D 编排、容量/计划门禁、运行时 diff、脱敏诊断、真实 `batch/v1` 缓存 Job、Lease 命名空间池、AISimulate `0.13.0` Estimator、AIPerf `0.14.0` Evaluations 与零 LLM 取证、内置 26 工具 MCP Server~~（已在 `v0.2.0` 实现）
+- 发布多架构公开 GHCR 镜像与 Helm Chart
+- 支持 `gpuvortex-storage` → `gpuvortex-run-*` 自动跨命名空间 PVC 镜像 / CSI 克隆
+- 增加可选 PostgreSQL（`pgx`）持久化驱动与多副本控制面 HA
 
 ### 官网、文档与企业支持
 - **官方网站**：[https://gpuvortex.ai/zh/](https://gpuvortex.ai/zh/)（[English](https://gpuvortex.ai/)）
 - **在线文档**：[https://gpuvortex.ai/zh/docs/](https://gpuvortex.ai/zh/docs/)（[English Docs](https://gpuvortex.ai/docs/)）
+- **MCP 指南**：[`docs/mcp.md`](docs/mcp.md)
 - **企业版与技术支持**：[https://gpuvortex.ai/zh/enterprise/](https://gpuvortex.ai/zh/enterprise/) 或邮件联系 **support@gpuvortex.ai**
 
 ### 开源协议

@@ -1,6 +1,6 @@
 BINARY := bin/gpuvortex
 DIST_DIR := dist
-VERSION ?= v0.1.0
+VERSION ?= v0.2.0
 LDFLAGS := -s -w
 MAX_BINARY_MB ?= 50
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
@@ -73,7 +73,7 @@ check-size: ## Report release binary sizes and enforce < 50 MB (MAX_BINARY_MB) b
 		fi; \
 	done
 
-release: vet test build release-build release-checksums check-size ## Run full checks and build v0.1.0 release artifacts
+release: vet test build release-build release-checksums check-size ## Run full checks and build v0.2.0 release artifacts
 
 clean: ## Remove build artifacts
 	rm -rf bin $(DIST_DIR) web/dist
