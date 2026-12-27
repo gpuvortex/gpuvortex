@@ -84,3 +84,106 @@ jobs:
       - run: make check-size
       - run: make build-api
       - run: make check-mcp-stdio
+
+  helm-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --no-cache-dir pyyaml
+      - run: helm lint charts/gpuvortex --strict
+      - name: Validate default helm template output
+        run: |
+          rendered=$(mktemp)
+          trap 'rm -f "$rendered"' EXIT
+          helm template gpuvortex charts/gpuvortex > "$rendered"
+          python3 - "$rendered" <<'PY'
+          import sys
+          import yaml
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d is not None]
+
+          assert len(docs) >= 5, f"expected >= 5 manifests, got {len(docs)}"
+          by_kind = {}
+          for doc in docs:
+              by_kind.setdefault(doc["kind"], []).append(doc)
+
+          for kind in (
+              "ServiceAccount",
+              "ClusterRole",
+              "ClusterRoleBinding",
+              "Secret",
+              "PersistentVolumeClaim",
+              "Deployment",
+              "Service",
+          ):
+              assert len(by_kind.get(kind, [])) == 1, f"expected 1 {kind}, got {len(by_kind.get(kind, []))}"
+
+          cr = by_kind["ClusterRole"][0]
+          assert len(cr.get("rules", [])) == 13, f"expected 13 ClusterRole rules, got {len(cr.get('rules', []))}"
+
+          secret = by_kind["Secret"][0]
+          assert secret.get("data", {}).get("admin-password"), "expected non-empty admin-password in Secret"
+
+          dep = by_kind["Deployment"][0]
+          assert dep["spec"]["strategy"]["type"] == "Recreate", "expected Recreate strategy"
+          containers = dep["spec"]["template"]["spec"]["containers"]
+          assert [c["name"] for c in containers] == ["gpuvortex"], f"unexpected containers: {[c['name'] for c in containers]}"
+          pod_sc = dep["spec"]["template"]["spec"]["securityContext"]
+          assert pod_sc.get("runAsNonRoot") is True and pod_sc.get("runAsUser") == 65532 and pod_sc.get("runAsGroup") == 65532
+          sc = containers[0]["securityContext"]
+          assert sc.get("runAsNonRoot") is True and sc.get("runAsUser") == 65532 and sc.get("runAsGroup") == 65532
+          print(f"default helm template OK ({len(docs)} manifests)")
+          PY
+      - name: Validate full-feature helm template output
+        run: |
+          rendered=$(mktemp)
+          trap 'rm -f "$rendered"' EXIT
+          helm template gpuvortex charts/gpuvortex \
+            --set auth.existingSecret=my-admin \
+            --set aisimulateSidecar.enabled=true \
+            --set 'config.mcpProfiles=core\,storage\,estimate\,simulation' \
+            --set config.prometheusUrl=http://prometheus.monitoring:9090 \
+            > "$rendered"
+          python3 - "$rendered" <<'PY'
+          import sys
+          import yaml
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d is not None]
+
+          by_kind = {}
+          for doc in docs:
+              by_kind.setdefault(doc["kind"], []).append(doc)
+
+          assert "Secret" not in by_kind, "expected no Secret when auth.existingSecret is set"
+
+          dep = by_kind["Deployment"][0]
+          containers = dep["spec"]["template"]["spec"]["containers"]
+          names = [c["name"] for c in containers]
+          assert names == ["gpuvortex", "aisimulate-bridge"], f"unexpected containers: {names}"
+
+          main_env = {e["name"]: e for e in containers[0]["env"]}
+          expected_env = {
+              "GPUVORTEX_AISIMULATE_MODE": "http",
+              "GPUVORTEX_AISIMULATE_URL": "http://127.0.0.1:8090",
+              "GPUVORTEX_MCP_PROFILES": "core,storage,estimate,simulation",
+              "GPUVORTEX_PROMETHEUS_URL": "http://prometheus.monitoring:9090",
+          }
+          for key, expected in expected_env.items():
+              actual = main_env.get(key, {}).get("value")
+              assert actual == expected, f"{key}: expected {expected!r}, got {actual!r}"
+
+          pw_ref = main_env["GPUVORTEX_ADMIN_PASSWORD"]["valueFrom"]["secretKeyRef"]
+          assert pw_ref["name"] == "my-admin", f"unexpected secretKeyRef name: {pw_ref}"
+
+          sidecar = containers[1]
+          sc = sidecar["securityContext"]
+          assert sc.get("runAsNonRoot") is True and sc.get("runAsUser") == 65532 and sc.get("runAsGroup") == 65532
+          assert "readinessProbe" in sidecar and "livenessProbe" in sidecar
+          print(f"full-feature helm template OK ({len(docs)} manifests)")
+          PY

@@ -1,0 +1,149 @@
+# Default values for gpuvortex.
+# This is a YAML-formatted file.
+
+replicaCount: 1
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/gpuvortex/gpuvortex
+  # Overrides the default image tag, which is v<Chart.AppVersion> (v0.2.0).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  # Specifies whether a ServiceAccount should be created.
+  create: true
+  # Overrides the generated ServiceAccount name if set.
+  name: ""
+  annotations: {}
+
+rbac:
+  # Specifies whether ClusterRole and ClusterRoleBinding should be created.
+  create: true
+
+auth:
+  adminUsername: "admin"
+  # Ignored when existingSecret is set.
+  # When both existingSecret and adminPassword are empty, a random 24-character
+  # password is generated on install and preserved across upgrades via lookup.
+  # For production and GitOps workflows, prefer existingSecret.
+  adminPassword: ""
+  # Optional session signing secret. When empty and the chart creates the Secret,
+  # a random 48-character value is generated on install and preserved via lookup.
+  sessionSecret: ""
+  # Name of an existing Secret containing admin credentials.
+  # When set, the chart does not create a Secret resource.
+  existingSecret: ""
+  # Key in the Secret holding the admin password.
+  existingSecretKey: "admin-password"
+  # Optional key in the Secret holding the session secret.
+  existingSessionSecretKey: "session-secret"
+
+persistence:
+  enabled: true
+  size: 1Gi
+  # Set to "-" to explicitly disable dynamic provisioning (storageClassName: "").
+  # Leave empty to omit storageClassName and use the cluster default.
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  # Name of an existing PersistentVolumeClaim to reuse.
+  existingClaim: ""
+  mountPath: "/var/lib/gpuvortex"
+
+aisimulateSidecar:
+  enabled: false
+  image:
+    repository: ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge
+    # Overrides the default image tag, which is v<Chart.AppVersion> (v0.2.0).
+    tag: ""
+    pullPolicy: IfNotPresent
+  port: 8090
+  tokenSecret:
+    # Optional Secret name containing the shared Bearer token for the sidecar.
+    name: ""
+    key: "token"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+
+config:
+  k8sMode: "kube"
+  namespacePrefix: "gpuvortex-run-"
+  namespacePoolMode: "dynamic"
+  namespacePoolPrefix: ""
+  storageNamespace: "gpuvortex-storage"
+  # Comma-separated MCP profiles: core,storage,estimate,simulation
+  mcpProfiles: "core"
+  # Optional comma-separated absolute path prefixes allowed for local-disk volumes via MCP.
+  mcpStoragePathPrefixes: ""
+  # Optional Prometheus base URL for live telemetry probing.
+  prometheusUrl: ""
+  # Optional comma-separated exact CORS origin allowlist.
+  corsOrigins: ""
+  # Optional simulation runner mode: stub or incluster.
+  simulationMode: ""
+  # Optional AIPerf image override for in-cluster simulations.
+  aiperfImage: ""
+  # AISimulate provider mode when aisimulateSidecar.enabled is false (stub, http, or subprocess).
+  # Automatically set to "http" when aisimulateSidecar.enabled is true.
+  aisimulateMode: "stub"
+  # External AISimulate URL when aisimulateSidecar.enabled is false.
+  # Automatically set to "http://127.0.0.1:<aisimulateSidecar.port>" when enabled.
+  aisimulateUrl: ""
+
+# Additional environment variables appended to the gpuvortex container.
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 8080
+  # nodePort: 30080
+  annotations: {}
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"
+  limits:
+    cpu: "1"
+    memory: "512Mi"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+podAnnotations: {}
+
+nodeSelector: {}
+
+tolerations: []
+
+affinity: {}
