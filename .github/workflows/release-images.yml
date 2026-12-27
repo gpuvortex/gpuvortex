@@ -1,0 +1,103 @@
+# Multi-arch (linux/amd64, linux/arm64) GHCR container image release workflow.
+# Note: After the first package push to ghcr.io/gpuvortex/*, an organization owner
+# should verify package visibility is set to Public in GitHub Packages settings
+# (GitHub orgs may default newly created container packages to private).
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional explicit image tag (e.g. v0.2.0)"
+        required: false
+        type: string
+        default: ""
+      push:
+        description: "Push built multi-arch images to GHCR"
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - services/aisimulate-bridge/Dockerfile
+      - .github/workflows/release-images.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Container Image (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gpuvortex
+            image: ghcr.io/gpuvortex/gpuvortex
+            context: .
+            file: Dockerfile
+          - name: aisimulate-bridge
+            image: ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge
+            context: services/aisimulate-bridge
+            file: services/aisimulate-bridge/Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ matrix.image }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{raw}}
+            type=raw,value=${{ inputs.tag || 'manual' }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v') && !contains(inputs.tag, '-') }}
+            type=ref,event=pr
+            type=sha,prefix=sha-,enable=${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.tag == '' && !startsWith(github.ref, 'refs/tags/')) }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/gpuvortex/gpuvortex
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push) }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
