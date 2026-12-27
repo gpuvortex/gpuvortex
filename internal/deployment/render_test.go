@@ -436,3 +436,322 @@ func TestValidationAndPlanDigest(t *testing.T) {
 		t.Fatalf("expected digest to change when replicas change: d1=%q d2=%q err=%v", d1, d2, err)
 	}
 }
+
+func TestReadOnlyModelCacheHardeningAllPresets(t *testing.T) {
+	pvcVol := &store.VolumeRecord{
+		ID:        "vol-ro-cache",
+		Name:      "weights-ro-pvc",
+		Namespace: "gpuvortex-storage",
+		Kind:      "pvc",
+		Path:      "/cache/models",
+	}
+	presets := []string{PresetAggregated, PresetKVRouter, PresetDisaggregated, PresetWideEP}
+
+	for _, preset := range presets {
+		t.Run(preset, func(t *testing.T) {
+			res, err := RenderDynamoGraph(CreateDeploymentRequest{
+				Name:               "cache-" + preset,
+				Model:              "mistralai/Mixtral-8x7B-Instruct-v0.1",
+				Preset:             preset,
+				Engine:             EngineVLLM,
+				Replicas:           1,
+				TensorParallelSize: 2,
+				ModelCacheVolumeID: pvcVol.ID,
+				ModelCacheVolume:   pvcVol,
+			}, "gpuvortex-run-")
+			if err != nil {
+				t.Fatalf("render %s: %v", preset, err)
+			}
+
+			var doc struct {
+				Spec struct {
+					Components []struct {
+						Name        string `json:"name"`
+						Type        string `json:"type"`
+						PodTemplate struct {
+							Spec struct {
+								Volumes []struct {
+									Name     string         `json:"name"`
+									EmptyDir map[string]any `json:"emptyDir"`
+								} `json:"volumes"`
+								Containers []struct {
+									Env []struct {
+										Name      string         `json:"name"`
+										Value     string         `json:"value"`
+										ValueFrom map[string]any `json:"valueFrom"`
+									} `json:"env"`
+									VolumeMounts []struct {
+										Name      string `json:"name"`
+										MountPath string `json:"mountPath"`
+										ReadOnly  bool   `json:"readOnly"`
+									} `json:"volumeMounts"`
+								} `json:"containers"`
+							} `json:"spec"`
+						} `json:"podTemplate"`
+					} `json:"components"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal([]byte(res.Manifest), &doc); err != nil {
+				t.Fatalf("unmarshal manifest: %v", err)
+			}
+			roleCount := 0
+			for _, comp := range doc.Spec.Components {
+				if comp.Type == "frontend" {
+					continue
+				}
+				roleCount++
+				ctr := comp.PodTemplate.Spec.Containers[0]
+				envMap := make(map[string]string, len(ctr.Env))
+				hasHFTokenSecret := false
+				for _, e := range ctr.Env {
+					if e.Name == "HF_TOKEN" && e.ValueFrom != nil {
+						hasHFTokenSecret = true
+					} else {
+						envMap[e.Name] = e.Value
+					}
+				}
+				if !hasHFTokenSecret {
+					t.Fatalf("%s/%s missing preserved HF_TOKEN valueFrom secret", preset, comp.Name)
+				}
+				wantEnv := map[string]string{
+					"HF_HOME":              "/cache/models",
+					"HF_HUB_CACHE":         "/cache/models/hub",
+					"HF_HUB_OFFLINE":       "1",
+					"TRANSFORMERS_OFFLINE": "1",
+					"HF_MODULES_CACHE":     "/tmp/hf-modules",
+				}
+				for k, wantV := range wantEnv {
+					if envMap[k] != wantV {
+						t.Fatalf("%s/%s env %s = %q, want %q", preset, comp.Name, k, envMap[k], wantV)
+					}
+				}
+
+				foundCacheMount, foundScratchMount := false, false
+				for _, m := range ctr.VolumeMounts {
+					if m.Name == "model-cache" && m.MountPath == "/cache/models" && m.ReadOnly {
+						foundCacheMount = true
+					}
+					if m.Name == "hf-modules-scratch" && m.MountPath == "/tmp/hf-modules" && !m.ReadOnly {
+						foundScratchMount = true
+					}
+				}
+				if !foundCacheMount || !foundScratchMount {
+					t.Fatalf("%s/%s missing expected mounts: cache=%v scratch=%v mounts=%+v", preset, comp.Name, foundCacheMount, foundScratchMount, ctr.VolumeMounts)
+				}
+
+				foundScratchVol := false
+				for _, v := range comp.PodTemplate.Spec.Volumes {
+					if v.Name == "hf-modules-scratch" && v.EmptyDir != nil {
+						foundScratchVol = true
+					}
+				}
+				if !foundScratchVol {
+					t.Fatalf("%s/%s missing hf-modules-scratch emptyDir volume: %+v", preset, comp.Name, comp.PodTemplate.Spec.Volumes)
+				}
+			}
+			if roleCount == 0 {
+				t.Fatalf("expected at least one worker role for %s", preset)
+			}
+		})
+	}
+}
+
+func TestRenderDynamoGraphWideEPAllEngines(t *testing.T) {
+	cases := []struct {
+		name         string
+		engine       string
+		backend      string
+		wantArgs     []string
+		forbidArgs   []string
+		wantEnv      map[string]string
+	}{
+		{
+			name:    "vllm deepep",
+			engine:  EngineVLLM,
+			backend: "deepep",
+			wantArgs: []string{
+				"--enable-expert-parallel",
+				"--data-parallel-size 2",
+				"--enable-dp-attention",
+				"--all2all-backend deepep_high_throughput",
+			},
+			wantEnv: map[string]string{
+				"DYN_EXPERT_PARALLEL_SIZE": "4",
+				"DYN_WIDE_EP_BACKEND":      "deepep",
+				"DYN_WIDE_EP_NUM_SLOTS":    "16",
+			},
+		},
+		{
+			name:    "vllm nccl",
+			engine:  EngineVLLM,
+			backend: "nccl",
+			wantArgs: []string{
+				"--enable-expert-parallel",
+				"--data-parallel-size 2",
+				"--enable-dp-attention",
+				"--all2all-backend allgather_reducescatter",
+			},
+			wantEnv: map[string]string{
+				"DYN_EXPERT_PARALLEL_SIZE": "4",
+				"DYN_WIDE_EP_BACKEND":      "nccl",
+				"DYN_WIDE_EP_NUM_SLOTS":    "16",
+			},
+		},
+		{
+			name:    "sglang deepep",
+			engine:  EngineSGLang,
+			backend: "deepep",
+			wantArgs: []string{
+				"--ep-size 4",
+				"--dp-size 2",
+				"--enable-dp-attention",
+				"--moe-a2a-backend deepep",
+			},
+			forbidArgs: []string{"--data-parallel-size"},
+			wantEnv: map[string]string{
+				"DYN_EXPERT_PARALLEL_SIZE": "4",
+				"DYN_WIDE_EP_BACKEND":      "deepep",
+				"DYN_WIDE_EP_NUM_SLOTS":    "16",
+			},
+		},
+		{
+			name:    "trtllm nccl",
+			engine:  EngineTRTLLM,
+			backend: "nccl",
+			wantArgs: []string{
+				"--enable-expert-parallel",
+				"--moe_ep_size 4",
+			},
+			wantEnv: map[string]string{
+				"DYN_DP_ATTENTION":      "1",
+				"DYN_WIDE_EP_BACKEND":   "nccl",
+				"DYN_WIDE_EP_NUM_SLOTS": "16",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := RenderDynamoGraph(CreateDeploymentRequest{
+				Name:   "wideep-" + tc.engine,
+				Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+				Preset: PresetWideEP,
+				Engine: tc.engine,
+				Roles: &DeploymentRoles{
+					Worker: &RoleConfig{
+						Replicas:           1,
+						TensorParallelSize: 2,
+						DataParallelSize:   2,
+						ExpertParallelSize: 4,
+						DPAttention:        true,
+						WideEPBackend:      tc.backend,
+						WideEPNumSlots:     16,
+					},
+				},
+			}, "gpuvortex-run-")
+			if err != nil {
+				t.Fatalf("render %s: %v", tc.name, err)
+			}
+			if !strings.Contains(res.Manifest, `"gpuvortex.ai/preset": "dynamo-wide-ep"`) {
+				t.Fatalf("missing dynamo-wide-ep label:\n%s", res.Manifest)
+			}
+
+			var doc struct {
+				Spec struct {
+					Components []struct {
+						Type        string `json:"type"`
+						PodTemplate struct {
+							Spec struct {
+								Containers []struct {
+									Args []string `json:"args"`
+									Env  []struct {
+										Name  string `json:"name"`
+										Value string `json:"value"`
+									} `json:"env"`
+								} `json:"containers"`
+							} `json:"spec"`
+						} `json:"podTemplate"`
+					} `json:"components"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal([]byte(res.Manifest), &doc); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			worker := doc.Spec.Components[1].PodTemplate.Spec.Containers[0]
+			joinedArgs := strings.Join(worker.Args, " ")
+			for _, want := range tc.wantArgs {
+				if !strings.Contains(joinedArgs, want) {
+					t.Fatalf("%s args missing %q: %s", tc.name, want, joinedArgs)
+				}
+			}
+			for _, forbid := range tc.forbidArgs {
+				if strings.Contains(joinedArgs, forbid) {
+					t.Fatalf("%s args must not contain %q: %s", tc.name, forbid, joinedArgs)
+				}
+			}
+			envMap := make(map[string]string, len(worker.Env))
+			for _, e := range worker.Env {
+				envMap[e.Name] = e.Value
+			}
+			for k, wantV := range tc.wantEnv {
+				if envMap[k] != wantV {
+					t.Fatalf("%s env %s = %q, want %q", tc.name, k, envMap[k], wantV)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderDynamoGraphWideEPValidation(t *testing.T) {
+	// Omitted preset defaults strictly to dynamo-agg, never dynamo-wide-ep.
+	defaultRes, err := RenderDynamoGraph(CreateDeploymentRequest{
+		Name:  "default-preset",
+		Model: "Qwen/Qwen3-8B",
+	}, "gpuvortex-run-")
+	if err != nil {
+		t.Fatalf("default render: %v", err)
+	}
+	if !strings.Contains(defaultRes.Manifest, `"gpuvortex.ai/preset": "dynamo-agg"`) {
+		t.Fatalf("expected default preset dynamo-agg, got:\n%s", defaultRes.Manifest)
+	}
+
+	// Unknown wideEpBackend -> 422.
+	_, err = RenderDynamoGraph(CreateDeploymentRequest{
+		Name:   "bad-backend",
+		Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset: PresetWideEP,
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, WideEPBackend: "invalid"},
+		},
+	}, "gpuvortex-run-")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity || apiErr.Code != "invalid_wide_ep_backend" {
+		t.Fatalf("expected 422 invalid_wide_ep_backend, got %v", err)
+	}
+
+	// Negative wideEpNumSlots -> 422.
+	_, err = RenderDynamoGraph(CreateDeploymentRequest{
+		Name:   "bad-slots",
+		Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset: PresetWideEP,
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, WideEPNumSlots: -1},
+		},
+	}, "gpuvortex-run-")
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity || apiErr.Code != "invalid_wide_ep_num_slots" {
+		t.Fatalf("expected 422 invalid_wide_ep_num_slots, got %v", err)
+	}
+
+	// Invalid EP divisibility -> 422.
+	_, err = RenderDynamoGraph(CreateDeploymentRequest{
+		Name:   "bad-ep-div",
+		Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset: PresetWideEP,
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, DataParallelSize: 2, ExpertParallelSize: 3},
+		},
+	}, "gpuvortex-run-")
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity || apiErr.Code != "invalid_ep_divisibility" {
+		t.Fatalf("expected 422 invalid_ep_divisibility, got %v", err)
+	}
+}

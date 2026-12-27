@@ -144,7 +144,7 @@ func (p *StubProvider) Support(ctx context.Context, req SupportRequest) (Support
 	}
 
 	supportedEngines := []string{EngineVLLM, EngineSGLang, EngineTRTLLM}
-	supportedTopologies := []string{PresetAggregated, PresetDisaggregated, PresetKVRouter}
+	supportedTopologies := []string{PresetAggregated, PresetDisaggregated, PresetKVRouter, PresetWideEP}
 
 	ep, ok := engineProfiles[engine]
 	if !ok {
@@ -157,7 +157,7 @@ func (p *StubProvider) Support(ctx context.Context, req SupportRequest) (Support
 			RuntimeProfile:      RuntimeProfileEngineReplayV1,
 		}, nil
 	}
-	if preset != "" && preset != PresetAggregated && preset != PresetDisaggregated && preset != PresetKVRouter {
+	if preset != "" && preset != PresetAggregated && preset != PresetDisaggregated && preset != PresetKVRouter && preset != PresetWideEP {
 		return SupportResponse{
 			Supported:           false,
 			Reason:              fmt.Sprintf("unsupported topology preset %q", req.Preset),
@@ -387,6 +387,8 @@ func (p *StubProvider) Recommend(ctx context.Context, req RecommendRequest) (Rec
 								notes = append(notes, "disaggregated prefill/decode pool isolates TTFT and decode TPOT")
 							} else if preset == PresetKVRouter {
 								notes = append(notes, "KV-aware routing improves shared prefix cache hit rate")
+							} else if preset == PresetWideEP {
+								notes = append(notes, "Wide-EP worker pool shards MoE experts across TP*DP devices")
 							} else {
 								notes = append(notes, "aggregated worker pool minimizes inter-role KV transfer overhead")
 							}
@@ -495,9 +497,11 @@ func normalizeReplayDefaults(req ReplayRequest) (ReplayRequest, error) {
 				Decode:  &RoleConfig{Replicas: replicas, TensorParallelSize: tp, PipelineParallelSize: 1, DataParallelSize: 1},
 			}
 		} else {
-			req.Roles = &DeploymentRoles{
-				Worker: &RoleConfig{Replicas: replicas, TensorParallelSize: tp, PipelineParallelSize: 1, DataParallelSize: 1},
+			worker := &RoleConfig{Replicas: replicas, TensorParallelSize: tp, PipelineParallelSize: 1, DataParallelSize: 1}
+			if req.Preset == PresetWideEP {
+				worker.ExpertParallelSize = tp
 			}
+			req.Roles = &DeploymentRoles{Worker: worker}
 		}
 	}
 	return req, nil
@@ -598,6 +602,21 @@ func simulateTopology(
 
 	weightBytes := paramsB * 1e9 * qp.bytesPerParam
 	bytesPerGPU := weightBytes / decodeTP
+	if preset == PresetWideEP && roles.Worker != nil {
+		wEP := roles.Worker.ExpertParallelSize
+		if wEP == 0 {
+			wEP = maxInt(roles.Worker.TensorParallelSize, 1) * maxInt(roles.Worker.DataParallelSize, 1)
+		}
+		if wEP > 1 {
+			lowerModel := strings.ToLower(strings.TrimSpace(model))
+			expertFrac := 0.85
+			if strings.Contains(lowerModel, "deepseek-r1") || strings.Contains(lowerModel, "deepseek-v3") {
+				expertFrac = 0.92
+			}
+			pp := float64(maxInt(roles.Worker.PipelineParallelSize, 1))
+			bytesPerGPU = (weightBytes*(1.0-expertFrac))/decodeTP + (weightBytes*expertFrac)/(float64(wEP)*pp)
+		}
+	}
 	weightGiBPerGPU := bytesPerGPU / gibBytes
 	warnings := make([]string, 0)
 	if weightGiBPerGPU > sku.memoryGiB*0.85 {

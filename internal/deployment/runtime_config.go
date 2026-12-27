@@ -467,6 +467,9 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			}
 		}
 
+		compObj, _ := rawComps[idx].(map[string]any)
+		readOnlyCache := hasReadOnlyModelCacheMount(compObj)
+
 		// Validate protected env immutability on unsetEnv and env.
 		for _, u := range patch.UnsetEnv {
 			key := strings.TrimSpace(u)
@@ -480,6 +483,15 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 					Field:   "components." + compKey + ".unset_env." + key,
 					Message: fmt.Sprintf("environment variable %q on component %q is Secret-backed (valueFrom) and cannot be unset", key, compKey),
 					Hint:    "Secret-backed valueFrom env vars are preserved and immutable via runtime-config patches.",
+				}
+			}
+			if readOnlyCache && isReadOnlyModelCacheEnvKey(key) {
+				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
+					Status:  http.StatusUnprocessableEntity,
+					Code:    "protected_env_immutable",
+					Field:   "components." + compKey + ".unset_env." + key,
+					Message: fmt.Sprintf("environment variable %q on component %q is required for read-only model-cache serving and cannot be unset", key, compKey),
+					Hint:    "Read-only model-cache HF_* env vars are preserved across runtime-config patches.",
 				}
 			}
 		}
@@ -504,6 +516,15 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 					Hint:    "Secret-backed valueFrom env vars are preserved and immutable via runtime-config patches.",
 				}
 			}
+			if readOnlyCache && key == "HF_MODULES_CACHE" && strings.TrimSpace(v) == "" {
+				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
+					Status:  http.StatusUnprocessableEntity,
+					Code:    "protected_env_immutable",
+					Field:   "components." + compKey + ".env." + key,
+					Message: fmt.Sprintf("environment variable %q on component %q is required for read-only model-cache serving and cannot be cleared", key, compKey),
+					Hint:    "Keep HF_MODULES_CACHE pointed at the writable hf-modules-scratch emptyDir mount.",
+				}
+			}
 			if redact.ContainsPlaintextSecret(v) || redact.ContainsPlaintextSecret(key+"="+v) || (v != "" && redact.IsSensitiveEnvKey(key)) {
 				return RuntimeConfigPatchResponse{}, nil, nil, &APIError{
 					Status:  http.StatusUnprocessableEntity,
@@ -523,7 +544,6 @@ func applyRuntimeConfigPatch(manifest, engine string, req RuntimeConfigPatchRequ
 			}
 		}
 
-		compObj, _ := rawComps[idx].(map[string]any)
 		ctr := ensurePrimaryContainer(compObj)
 
 		// Apply replicas.
@@ -918,6 +938,39 @@ func upsertPlainEnv(entries []map[string]any, key, value string) ([]map[string]a
 		"name":  key,
 		"value": value,
 	}), true
+}
+
+func hasReadOnlyModelCacheMount(comp map[string]any) bool {
+	ctr := getPrimaryContainer(comp)
+	if ctr == nil {
+		return false
+	}
+	mounts, ok := ctr["volumeMounts"].([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range mounts {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(asString(m["name"])) != "model-cache" {
+			continue
+		}
+		if ro, ok := m["readOnly"].(bool); ok && ro {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlyModelCacheEnvKey(key string) bool {
+	switch strings.TrimSpace(key) {
+	case "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_MODULES_CACHE":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasValueFrom(entry map[string]any) bool {

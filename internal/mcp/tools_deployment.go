@@ -64,6 +64,12 @@ type roleConfigArg struct {
 	DPCamel              int      `json:"dataParallelSize"`
 	EPSnake              int      `json:"expert_parallel_size"`
 	EPCamel              int      `json:"expertParallelSize"`
+	DPAttentionSnake     bool     `json:"dp_attention"`
+	DPAttentionCamel     bool     `json:"dpAttention"`
+	WideEPBackendSnake   string   `json:"wide_ep_backend"`
+	WideEPBackendCamel   string   `json:"wideEpBackend"`
+	WideEPNumSlotsSnake  int      `json:"wide_ep_num_slots"`
+	WideEPNumSlotsCamel  int      `json:"wideEpNumSlots"`
 	MaxModelLenSnake     int      `json:"max_model_len"`
 	MaxModelLenCamel     int      `json:"maxModelLen"`
 	GPUMemUtilSnake      float64  `json:"gpu_memory_utilization"`
@@ -104,12 +110,19 @@ func (r *roleConfigArg) toRoleConfig() *deployment.RoleConfig {
 	if len(args) == 0 {
 		args = r.EngineArgsCamel
 	}
+	numSlots := r.WideEPNumSlotsSnake
+	if numSlots == 0 {
+		numSlots = r.WideEPNumSlotsCamel
+	}
 	return &deployment.RoleConfig{
 		Replicas:             r.Replicas,
 		TensorParallelSize:   tp,
 		PipelineParallelSize: pp,
 		DataParallelSize:     dp,
 		ExpertParallelSize:   ep,
+		DPAttention:          r.DPAttentionSnake || r.DPAttentionCamel,
+		WideEPBackend:        firstNonEmpty(r.WideEPBackendSnake, r.WideEPBackendCamel),
+		WideEPNumSlots:       numSlots,
 		MaxModelLen:          ml,
 		GPUMemoryUtilization: gu,
 		EngineArgs:           args,
@@ -256,6 +269,12 @@ func deploymentSchemaProperties(includePlan bool) map[string]any {
 			"dataParallelSize":       map[string]any{"type": "integer", "minimum": 0},
 			"expert_parallel_size":   map[string]any{"type": "integer", "minimum": 0},
 			"expertParallelSize":     map[string]any{"type": "integer", "minimum": 0},
+			"dp_attention":           map[string]any{"type": "boolean"},
+			"dpAttention":            map[string]any{"type": "boolean"},
+			"wide_ep_backend":        map[string]any{"type": "string", "enum": []string{"", "deepep", "nccl"}},
+			"wideEpBackend":          map[string]any{"type": "string", "enum": []string{"", "deepep", "nccl"}},
+			"wide_ep_num_slots":      map[string]any{"type": "integer", "minimum": 0},
+			"wideEpNumSlots":         map[string]any{"type": "integer", "minimum": 0},
 			"max_model_len":          map[string]any{"type": "integer", "minimum": 0},
 			"maxModelLen":            map[string]any{"type": "integer", "minimum": 0},
 			"gpu_memory_utilization": map[string]any{"type": "number"},
@@ -269,7 +288,7 @@ func deploymentSchemaProperties(includePlan bool) map[string]any {
 		"cluster_id":            map[string]any{"type": "string"},
 		"clusterId":             map[string]any{"type": "string"},
 		"model":                 map[string]any{"type": "string"},
-		"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"}},
+		"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg", "dynamo-wide-ep"}},
 		"engine":                map[string]any{"type": "string", "enum": []string{"vllm", "sglang", "trtllm"}},
 		"replicas":              map[string]any{"type": "integer", "minimum": 0},
 		"tensor_parallel_size":  map[string]any{"type": "integer", "minimum": 0},
@@ -409,7 +428,7 @@ func (s *Server) registerDeploymentTools() {
 		Profile: ProfileCore,
 		Spec: ToolSpec{
 			Name:        "deployment_create",
-			Description: "Create a DynamoGraphDeployment. Requires frozen plan_id and expected_digest for dynamo-disagg, enforces duplicate-name locking with conflict_state, capacity, evaluation autoscaling, and placement preflight gates.",
+			Description: "Create a DynamoGraphDeployment. Requires frozen plan_id and expected_digest for dynamo-disagg and dynamo-wide-ep, enforces duplicate-name locking with conflict_state, capacity, evaluation autoscaling, and placement preflight gates.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           deploymentSchemaProperties(true),

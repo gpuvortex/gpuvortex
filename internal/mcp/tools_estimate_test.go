@@ -498,3 +498,74 @@ func TestEstimateRecommendJointSearchSchemaDefaultsAndErrors(t *testing.T) {
 		t.Fatalf("unexpected fallback candidates in unavailable response: %+v", unPayload)
 	}
 }
+
+func TestEstimateToolsWideEPSchemaAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	srv := NewServer(Options{
+		Store:    st,
+		Profiles: []string{"core", "storage", "estimate", "simulation"},
+		Estimate: estimate.NewService(estimate.NewStubProvider(), st, estimate.ServiceOptions{Mode: "stub"}),
+	})
+	list := srv.HandleRequest(ctx, Request{
+		JSONRPC: JSONRPCVersion,
+		ID:      json.RawMessage(`99`),
+		Method:  "tools/list",
+	}).Result.(ListToolsResult)
+	if len(list.Tools) != 29 {
+		t.Fatalf("expected 29 total tools, got %d", len(list.Tools))
+	}
+
+	byName := make(map[string]ToolSpec, len(list.Tools))
+	for _, spec := range list.Tools {
+		byName[spec.Name] = spec
+	}
+	for _, toolName := range []string{"deployment_plan", "deployment_create", "estimate_support", "estimate_replay", "estimate_recommend"} {
+		props := byName[toolName].InputSchema["properties"].(map[string]any)
+		presetSchema := props["preset"].(map[string]any)
+		enumVals := presetSchema["enum"].([]string)
+		found := false
+		for _, v := range enumVals {
+			if v == "dynamo-wide-ep" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("tool %s preset enum missing dynamo-wide-ep: %v", toolName, enumVals)
+		}
+	}
+
+	supRes, sup := callTool(t, srv, "estimate_support", map[string]any{
+		"model":  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		"preset": "dynamo-wide-ep",
+		"engine": "vllm",
+	})
+	if supRes.IsError || sup["supported"] != true {
+		t.Fatalf("estimate_support dynamo-wide-ep failed: %+v", sup)
+	}
+
+	repRes, rep := callTool(t, srv, "estimate_replay", map[string]any{
+		"model":  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		"preset": "dynamo-wide-ep",
+		"engine": "vllm",
+		"roles": map[string]any{
+			"worker": map[string]any{
+				"replicas":             1,
+				"tensor_parallel_size": 2,
+				"data_parallel_size":   2,
+				"expert_parallel_size": 4,
+				"dp_attention":         true,
+				"wide_ep_backend":      "deepep",
+				"wide_ep_num_slots":    16,
+			},
+		},
+		"workload": map[string]any{
+			"input_tokens":       512,
+			"output_tokens":      128,
+			"target_concurrency": 8,
+		},
+	})
+	if repRes.IsError || rep["preset"] != "dynamo-wide-ep" {
+		t.Fatalf("estimate_replay dynamo-wide-ep failed: %+v", rep)
+	}
+}

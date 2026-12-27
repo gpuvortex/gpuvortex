@@ -300,6 +300,12 @@ func estimateRoleSchema() map[string]any {
 			"dataParallelSize":       map[string]any{"type": "integer", "minimum": 0},
 			"expert_parallel_size":   map[string]any{"type": "integer", "minimum": 0},
 			"expertParallelSize":     map[string]any{"type": "integer", "minimum": 0},
+			"dp_attention":           map[string]any{"type": "boolean"},
+			"dpAttention":            map[string]any{"type": "boolean"},
+			"wide_ep_backend":        map[string]any{"type": "string", "enum": []string{"", "deepep", "nccl"}},
+			"wideEpBackend":          map[string]any{"type": "string", "enum": []string{"", "deepep", "nccl"}},
+			"wide_ep_num_slots":      map[string]any{"type": "integer", "minimum": 0},
+			"wideEpNumSlots":         map[string]any{"type": "integer", "minimum": 0},
 			"max_model_len":          map[string]any{"type": "integer", "minimum": 0},
 			"maxModelLen":            map[string]any{"type": "integer", "minimum": 0},
 			"gpu_memory_utilization": map[string]any{"type": "number"},
@@ -355,7 +361,7 @@ func (s *Server) registerEstimateTools() {
 					"engine_version": map[string]any{"type": "string"},
 					"engineVersion":  map[string]any{"type": "string"},
 					"quantization":   map[string]any{"type": "string"},
-					"preset":         map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"}},
+					"preset":         map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg", "dynamo-wide-ep"}},
 				},
 				"required":             []string{"model"},
 				"additionalProperties": false,
@@ -389,7 +395,7 @@ func (s *Server) registerEstimateTools() {
 					"gpuMemoryGiB":          map[string]any{"type": "number", "minimum": 0},
 					"model_params_billions": map[string]any{"type": "number", "minimum": 0},
 					"modelParamsBillions":   map[string]any{"type": "number", "minimum": 0},
-					"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"}},
+					"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg", "dynamo-wide-ep"}},
 					"engine":                map[string]any{"type": "string", "enum": []string{"vllm", "sglang", "trtllm"}},
 					"engine_version":        map[string]any{"type": "string"},
 					"engineVersion":         map[string]any{"type": "string"},
@@ -439,7 +445,7 @@ func (s *Server) registerEstimateTools() {
 					"modelParamsBillions":   map[string]any{"type": "number", "minimum": 0},
 					"objective":             map[string]any{"type": "string", "enum": []string{"find_configuration", "find_capacity"}},
 					"strategy":              map[string]any{"type": "string", "enum": []string{"pareto", "min_gpus", "throughput_per_gpu", "e2e_latency", "throughput"}},
-					"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"}},
+					"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg", "dynamo-wide-ep"}},
 					"engine":                map[string]any{"type": "string", "enum": []string{"vllm", "sglang", "trtllm"}},
 					"engine_version":        map[string]any{"type": "string"},
 					"engineVersion":         map[string]any{"type": "string"},
@@ -758,11 +764,11 @@ func estimateErrorFieldAndHint(code, msg string) (string, string) {
 	case "invalid_offload_config":
 		return "offload", "CPU KV-cache offload requires engine=vllm, offload.prefix_caching_enabled=true, and offload.cpu_kv_cache_gib > 0."
 	case "invalid_preset":
-		return "preset", "Use one of: dynamo-agg, dynamo-kv-router, dynamo-disagg."
+		return "preset", "Use one of: dynamo-agg, dynamo-kv-router, dynamo-disagg, dynamo-wide-ep."
 	case "invalid_engine":
 		return "engine", "Use one of: vllm, sglang, trtllm."
 	case "invalid_roles":
-		return "roles", "Use roles.prefill and roles.decode for dynamo-disagg, or roles.worker for dynamo-agg and dynamo-kv-router."
+		return "roles", "Use roles.prefill and roles.decode for dynamo-disagg, or roles.worker for dynamo-agg, dynamo-kv-router, and dynamo-wide-ep."
 	case "invalid_objective":
 		return "objective", "Use one of: find_configuration, find_capacity."
 	case "invalid_strategy":

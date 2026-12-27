@@ -17,6 +17,13 @@ import (
 	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
+const (
+	hfModulesCachePath     = "/tmp/hf-modules"
+	hfModulesScratchVolume = "hf-modules-scratch"
+	wideEPBackendDeepEP    = "deepep"
+	wideEPBackendNCCL      = "nccl"
+)
+
 var nonDNSChars = regexp.MustCompile(`[^a-z0-9-]+`)
 
 var runtimeImages = map[string]string{
@@ -113,6 +120,10 @@ func roleGPUsPerReplica(r RoleConfig) int {
 	return tp * pp * dp
 }
 
+func isValidPreset(preset string) bool {
+	return preset == PresetAggregated || preset == PresetKVRouter || preset == PresetDisaggregated || preset == PresetWideEP
+}
+
 func normalizeRoleConfig(roleName string, rc RoleConfig) (RoleConfig, error) {
 	if rc.Replicas <= 0 {
 		return RoleConfig{}, fmt.Errorf("%s replicas must be >= 1", roleName)
@@ -128,6 +139,25 @@ func normalizeRoleConfig(roleName string, rc RoleConfig) (RoleConfig, error) {
 	}
 	if rc.ExpertParallelSize < 0 {
 		return RoleConfig{}, fmt.Errorf("%s expertParallelSize must be >= 0", roleName)
+	}
+	backend := strings.ToLower(strings.TrimSpace(rc.WideEPBackend))
+	if backend != "" && backend != wideEPBackendDeepEP && backend != wideEPBackendNCCL {
+		return RoleConfig{}, &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "invalid_wide_ep_backend",
+			Field:   roleName + ".wideEpBackend",
+			Message: fmt.Sprintf("%s wideEpBackend %q is unsupported (allowed: deepep, nccl)", roleName, rc.WideEPBackend),
+			Hint:    "Use deepep, nccl, or leave wideEpBackend empty.",
+		}
+	}
+	if rc.WideEPNumSlots < 0 {
+		return RoleConfig{}, &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "invalid_wide_ep_num_slots",
+			Field:   roleName + ".wideEpNumSlots",
+			Message: fmt.Sprintf("%s wideEpNumSlots must be >= 0", roleName),
+			Hint:    "Provide a non-negative integer for wideEpNumSlots.",
+		}
 	}
 	if rc.MaxModelLen < 0 {
 		return RoleConfig{}, fmt.Errorf("%s maxModelLen must be >= 0", roleName)
@@ -156,10 +186,49 @@ func normalizeRoleConfig(roleName string, rc RoleConfig) (RoleConfig, error) {
 		PipelineParallelSize: pp,
 		DataParallelSize:     dp,
 		ExpertParallelSize:   rc.ExpertParallelSize,
+		DPAttention:          rc.DPAttention,
+		WideEPBackend:        backend,
+		WideEPNumSlots:       rc.WideEPNumSlots,
 		MaxModelLen:          rc.MaxModelLen,
 		GPUMemoryUtilization: rc.GPUMemoryUtilization,
 		EngineArgs:           args,
 	}, nil
+}
+
+func validateRolesEPDivisibility(roles DeploymentRoles) error {
+	checks := []struct {
+		name string
+		role *RoleConfig
+	}{
+		{"worker", roles.Worker},
+		{"prefill", roles.Prefill},
+		{"decode", roles.Decode},
+	}
+	for _, c := range checks {
+		if c.role == nil || c.role.ExpertParallelSize <= 0 {
+			continue
+		}
+		tp := c.role.TensorParallelSize
+		if tp < 1 {
+			tp = 1
+		}
+		dp := c.role.DataParallelSize
+		if dp < 1 {
+			dp = 1
+		}
+		ep := c.role.ExpertParallelSize
+		epDomain := tp * dp
+		if ep > epDomain || epDomain%ep != 0 {
+			return &APIError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    "invalid_ep_divisibility",
+				Field:   "roles." + c.name + ".expertParallelSize",
+				Message: fmt.Sprintf("%s expertParallelSize (%d) must divide tensorParallelSize * dataParallelSize (%d * %d = %d)", c.name, ep, tp, dp, epDomain),
+				Hint:    fmt.Sprintf("Set %s expertParallelSize to a divisor of %d (tp=%d * dp=%d).", c.name, epDomain, tp, dp),
+			}
+		}
+	}
+	return nil
 }
 
 func resolveRoles(preset string, flatReplicas, flatTP int, input *DeploymentRoles) (DeploymentRoles, error) {
@@ -170,8 +239,12 @@ func resolveRoles(preset string, flatReplicas, flatTP int, input *DeploymentRole
 				Decode:  &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
 			}, nil
 		}
+		worker := RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1}
+		if preset == PresetWideEP {
+			worker.ExpertParallelSize = worker.TensorParallelSize * worker.DataParallelSize
+		}
 		return DeploymentRoles{
-			Worker: &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
+			Worker: &worker,
 		}, nil
 	}
 
@@ -208,6 +281,9 @@ func resolveRoles(preset string, flatReplicas, flatTP int, input *DeploymentRole
 		if err != nil {
 			return DeploymentRoles{}, err
 		}
+	}
+	if preset == PresetWideEP && worker.ExpertParallelSize == 0 {
+		worker.ExpertParallelSize = worker.TensorParallelSize * worker.DataParallelSize
 	}
 	return DeploymentRoles{Worker: &worker}, nil
 }
@@ -258,7 +334,7 @@ func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployme
 	if preset == "" {
 		preset = PresetAggregated
 	}
-	if preset != PresetAggregated && preset != PresetKVRouter && preset != PresetDisaggregated {
+	if !isValidPreset(preset) {
 		return normalizedDeployment{}, fmt.Errorf("unsupported preset %q", preset)
 	}
 
@@ -293,6 +369,9 @@ func normalizeDeploymentRequest(req CreateDeploymentRequest) (normalizedDeployme
 
 	roles, err := resolveRoles(preset, flatReplicas, flatTP, req.Roles)
 	if err != nil {
+		return normalizedDeployment{}, err
+	}
+	if err := validateRolesEPDivisibility(roles); err != nil {
 		return normalizedDeployment{}, err
 	}
 
@@ -438,11 +517,11 @@ func renderDynamoGraphNormalized(req CreateDeploymentRequest, norm normalizedDep
 	}
 	if norm.preset == PresetDisaggregated {
 		components = append(components,
-			workerComponent("prefill", "prefill", norm.engine, norm.image, norm.model, *norm.roles.Prefill, norm.runtimeClassName, tolerations, volMount),
-			workerComponent("decode", "decode", norm.engine, norm.image, norm.model, *norm.roles.Decode, norm.runtimeClassName, tolerations, volMount),
+			workerComponent(norm.preset, "prefill", "prefill", norm.engine, norm.image, norm.model, *norm.roles.Prefill, norm.runtimeClassName, tolerations, volMount),
+			workerComponent(norm.preset, "decode", "decode", norm.engine, norm.image, norm.model, *norm.roles.Decode, norm.runtimeClassName, tolerations, volMount),
 		)
 	} else {
-		components = append(components, workerComponent("worker", "worker", norm.engine, norm.image, norm.model, *norm.roles.Worker, norm.runtimeClassName, tolerations, volMount))
+		components = append(components, workerComponent(norm.preset, "worker", "worker", norm.engine, norm.image, norm.model, *norm.roles.Worker, norm.runtimeClassName, tolerations, volMount))
 	}
 
 	labels := map[string]string{
@@ -553,7 +632,7 @@ func frontendComponent(preset string, tolerations []map[string]any) map[string]a
 	}
 }
 
-func buildRoleArgsAndEnv(engine, model string, role RoleConfig) ([]string, []map[string]any) {
+func buildRoleArgsAndEnv(preset, engine, model string, role RoleConfig) ([]string, []map[string]any) {
 	args := []string{
 		"--model", model,
 		"--tensor-parallel-size", strconv.Itoa(role.TensorParallelSize),
@@ -573,27 +652,85 @@ func buildRoleArgsAndEnv(engine, model string, role RoleConfig) ([]string, []map
 	if role.PipelineParallelSize > 1 {
 		args = append(args, "--pipeline-parallel-size", strconv.Itoa(role.PipelineParallelSize))
 	}
-	if role.DataParallelSize > 1 {
-		args = append(args, "--data-parallel-size", strconv.Itoa(role.DataParallelSize))
-	}
-	if role.ExpertParallelSize > 0 {
+	if preset == PresetWideEP {
+		dp := role.DataParallelSize
+		if dp < 1 {
+			dp = 1
+		}
+		ep := role.ExpertParallelSize
+		if ep < 1 {
+			tp := role.TensorParallelSize
+			if tp < 1 {
+				tp = 1
+			}
+			ep = tp * dp
+		}
 		switch engine {
 		case EngineSGLang:
-			args = append(args, "--ep-size", strconv.Itoa(role.ExpertParallelSize))
-			if role.ExpertParallelSize == 1 {
-				args = append(args, "--enable-expert-parallel")
-			} else {
-				env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+			args = append(args, "--dp-size", strconv.Itoa(dp))
+			args = append(args, "--ep-size", strconv.Itoa(ep))
+			if role.DPAttention {
+				args = append(args, "--enable-dp-attention")
+			}
+			env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(ep)})
+			if role.WideEPBackend == wideEPBackendDeepEP {
+				args = append(args, "--moe-a2a-backend", wideEPBackendDeepEP)
+				env = append(env, map[string]any{"name": "DYN_WIDE_EP_BACKEND", "value": wideEPBackendDeepEP})
+			} else if role.WideEPBackend == wideEPBackendNCCL {
+				env = append(env, map[string]any{"name": "DYN_WIDE_EP_BACKEND", "value": wideEPBackendNCCL})
 			}
 		case EngineTRTLLM:
-			args = append(args, "--enable-expert-parallel")
-			if role.ExpertParallelSize > 1 {
-				args = append(args, "--moe_ep_size", strconv.Itoa(role.ExpertParallelSize))
+			if dp > 1 {
+				args = append(args, "--data-parallel-size", strconv.Itoa(dp))
+			}
+			args = append(args, "--enable-expert-parallel", "--moe_ep_size", strconv.Itoa(ep))
+			if role.DPAttention {
+				env = append(env, map[string]any{"name": "DYN_DP_ATTENTION", "value": "1"})
+			}
+			if role.WideEPBackend != "" {
+				env = append(env, map[string]any{"name": "DYN_WIDE_EP_BACKEND", "value": role.WideEPBackend})
 			}
 		default:
+			args = append(args, "--data-parallel-size", strconv.Itoa(dp))
 			args = append(args, "--enable-expert-parallel")
-			if role.ExpertParallelSize > 1 {
-				env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+			if role.DPAttention {
+				args = append(args, "--enable-dp-attention")
+			}
+			env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(ep)})
+			if role.WideEPBackend == wideEPBackendDeepEP {
+				args = append(args, "--all2all-backend", "deepep_high_throughput")
+				env = append(env, map[string]any{"name": "DYN_WIDE_EP_BACKEND", "value": wideEPBackendDeepEP})
+			} else if role.WideEPBackend == wideEPBackendNCCL {
+				args = append(args, "--all2all-backend", "allgather_reducescatter")
+				env = append(env, map[string]any{"name": "DYN_WIDE_EP_BACKEND", "value": wideEPBackendNCCL})
+			}
+		}
+		if role.WideEPNumSlots > 0 {
+			env = append(env, map[string]any{"name": "DYN_WIDE_EP_NUM_SLOTS", "value": strconv.Itoa(role.WideEPNumSlots)})
+		}
+	} else {
+		if role.DataParallelSize > 1 {
+			args = append(args, "--data-parallel-size", strconv.Itoa(role.DataParallelSize))
+		}
+		if role.ExpertParallelSize > 0 {
+			switch engine {
+			case EngineSGLang:
+				args = append(args, "--ep-size", strconv.Itoa(role.ExpertParallelSize))
+				if role.ExpertParallelSize == 1 {
+					args = append(args, "--enable-expert-parallel")
+				} else {
+					env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+				}
+			case EngineTRTLLM:
+				args = append(args, "--enable-expert-parallel")
+				if role.ExpertParallelSize > 1 {
+					args = append(args, "--moe_ep_size", strconv.Itoa(role.ExpertParallelSize))
+				}
+			default:
+				args = append(args, "--enable-expert-parallel")
+				if role.ExpertParallelSize > 1 {
+					env = append(env, map[string]any{"name": "DYN_EXPERT_PARALLEL_SIZE", "value": strconv.Itoa(role.ExpertParallelSize)})
+				}
 			}
 		}
 	}
@@ -624,9 +761,9 @@ func buildRoleArgsAndEnv(engine, model string, role RoleConfig) ([]string, []map
 	return args, env
 }
 
-func workerComponent(name, compType, engine, image, model string, role RoleConfig, runtimeClassName string, tolerations []map[string]any, volMount *modelCacheMount) map[string]any {
+func workerComponent(preset, name, compType, engine, image, model string, role RoleConfig, runtimeClassName string, tolerations []map[string]any, volMount *modelCacheMount) map[string]any {
 	gpusPerReplica := strconv.Itoa(roleGPUsPerReplica(role))
-	args, env := buildRoleArgsAndEnv(engine, model, role)
+	args, env := buildRoleArgsAndEnv(preset, engine, model, role)
 	container := map[string]any{
 		"name":  "main",
 		"image": image,
@@ -646,24 +783,48 @@ func workerComponent(name, compType, engine, image, model string, role RoleConfi
 		"containers": []map[string]any{container},
 	}
 	if volMount != nil {
-		env = append(env, map[string]any{"name": "HF_HOME", "value": volMount.mountPath})
+		mountPath := strings.TrimSpace(volMount.mountPath)
+		if mountPath == "" {
+			mountPath = "/models"
+		}
+		hubCachePath := strings.TrimRight(mountPath, "/") + "/hub"
+		if mountPath == "/" {
+			hubCachePath = "/hub"
+		}
+		env = append(env,
+			map[string]any{"name": "HF_HOME", "value": mountPath},
+			map[string]any{"name": "HF_HUB_CACHE", "value": hubCachePath},
+			map[string]any{"name": "HF_HUB_OFFLINE", "value": "1"},
+			map[string]any{"name": "TRANSFORMERS_OFFLINE", "value": "1"},
+			map[string]any{"name": "HF_MODULES_CACHE", "value": hfModulesCachePath},
+		)
 		container["env"] = env
 		container["volumeMounts"] = []map[string]any{
 			{
 				"name":      "model-cache",
-				"mountPath": volMount.mountPath,
+				"mountPath": mountPath,
 				"readOnly":  true,
 			},
+			{
+				"name":      hfModulesScratchVolume,
+				"mountPath": hfModulesCachePath,
+				"readOnly":  false,
+			},
 		}
-		if volMount.kind == "local-disk" && volMount.mountPath != "" {
+		scratchVol := map[string]any{
+			"name":     hfModulesScratchVolume,
+			"emptyDir": map[string]any{},
+		}
+		if volMount.kind == "local-disk" && mountPath != "" {
 			podSpec["volumes"] = []map[string]any{
 				{
 					"name": "model-cache",
 					"hostPath": map[string]any{
-						"path": volMount.mountPath,
+						"path": mountPath,
 						"type": "DirectoryOrCreate",
 					},
 				},
+				scratchVol,
 			}
 		} else {
 			podSpec["volumes"] = []map[string]any{
@@ -674,6 +835,7 @@ func workerComponent(name, compType, engine, image, model string, role RoleConfi
 						"readOnly":  true,
 					},
 				},
+				scratchVol,
 			}
 		}
 	}

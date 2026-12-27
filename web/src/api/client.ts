@@ -109,6 +109,9 @@ export interface RoleConfig {
   pipelineParallelSize?: number;
   dataParallelSize?: number;
   expertParallelSize?: number;
+  dpAttention?: boolean;
+  wideEpBackend?: '' | 'deepep' | 'nccl';
+  wideEpNumSlots?: number;
   maxModelLen?: number;
   gpuMemoryUtilization?: number;
   engineArgs?: string[];
@@ -136,6 +139,7 @@ export interface CapacityEstimateRequest {
   quantization?: string;
   modelParamsBillions?: number;
   gpuMemoryGiB?: number;
+  gpuSku?: string;
   gpuMemoryUtilization?: number;
   maxModelLen?: number;
   replicas?: number;
@@ -161,10 +165,12 @@ export interface CapacityEstimateResponse {
   quantization: string;
   inferredParamsBillions: number;
   gpuMemoryGiB: number;
+  gpuSku?: string;
   totalGpusRequired: number;
   valid: boolean;
   roles: RoleCapacityEstimate[];
   recommendations: string[];
+  warnings?: string[];
 }
 
 export interface DeploymentPlanResponse {
@@ -203,7 +209,7 @@ export interface DeploymentRecord {
   clusterId: string;
   namespace: string;
   model: string;
-  preset: 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg';
+  preset: 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg' | 'dynamo-wide-ep';
   engine: 'vllm' | 'sglang' | 'trtllm';
   replicas: number;
   tensorParallelSize: number;
@@ -498,7 +504,7 @@ export interface PodLogResponse {
   untrustedText: boolean;
 }
 
-export type EstimatePreset = 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg';
+export type EstimatePreset = 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg' | 'dynamo-wide-ep';
 export type EstimateEngine = 'vllm' | 'sglang' | 'trtllm';
 export type EstimateQuantization = 'fp32' | 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
 export type EstimateObjective = 'find_configuration' | 'find_capacity';

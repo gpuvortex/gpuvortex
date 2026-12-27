@@ -1158,6 +1158,7 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
                     <option value="dynamo-agg">dynamo-agg</option>
                     <option value="dynamo-disagg">dynamo-disagg</option>
                     <option value="dynamo-kv-router">dynamo-kv-router</option>
+                    <option value="dynamo-wide-ep">dynamo-wide-ep</option>
                   </SelectInput>
                 </div>
                 <div>
@@ -1311,6 +1312,7 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
                     <option value="dynamo-agg">dynamo-agg</option>
                     <option value="dynamo-disagg">dynamo-disagg</option>
                     <option value="dynamo-kv-router">dynamo-kv-router</option>
+                    <option value="dynamo-wide-ep">dynamo-wide-ep</option>
                   </SelectInput>
                 </div>
                 <div>

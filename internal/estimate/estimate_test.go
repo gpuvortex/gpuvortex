@@ -1115,3 +1115,83 @@ func TestValidateAdaptationsReplayReCheckAndStrategies(t *testing.T) {
 		t.Fatalf("expected 503 on unavailable jointSearch, got %v", jsErr)
 	}
 }
+
+func TestWideEPExplicitOptInAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	svc := NewService(NewStubProvider(), st, ServiceOptions{Mode: config.AISimulateModeStub})
+
+	sup, err := svc.Support(ctx, SupportRequest{
+		Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		GPUSku: "H100-80GB",
+		Engine: EngineVLLM,
+		Preset: PresetWideEP,
+	})
+	if err != nil || !sup.Supported {
+		t.Fatalf("expected Wide-EP support in stub provider, got %+v err=%v", sup, err)
+	}
+
+	rep, err := svc.Replay(ctx, ReplayRequest{
+		Model:        "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		GPUSku:       "H100-80GB",
+		Preset:       PresetWideEP,
+		Engine:       EngineVLLM,
+		Quantization: "bf16",
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{
+				Replicas:           1,
+				TensorParallelSize: 2,
+				DataParallelSize:   2,
+				ExpertParallelSize: 4,
+				DPAttention:        true,
+				WideEPBackend:      "deepep",
+				WideEPNumSlots:     16,
+			},
+		},
+		Workload: WorkloadConfig{InputTokens: 512, OutputTokens: 128, TargetConcurrency: intPtr(16)},
+	})
+	if err != nil || rep.Preset != PresetWideEP || rep.TotalGPUs != 4 {
+		t.Fatalf("expected Wide-EP replay success, got %+v err=%v", rep, err)
+	}
+
+	// Default recommend MUST NOT auto-select dynamo-wide-ep.
+	defaultRec, err := svc.Recommend(ctx, RecommendRequest{
+		Model:    "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		GPUSku:   "H100-80GB",
+		Workload: WorkloadConfig{InputTokens: 512, OutputTokens: 128, TargetConcurrency: intPtr(16)},
+	})
+	if err != nil {
+		t.Fatalf("default recommend: %v", err)
+	}
+	for _, c := range defaultRec.Candidates {
+		if c.Preset == PresetWideEP {
+			t.Fatalf("default recommend must never auto-select dynamo-wide-ep: %+v", c)
+		}
+	}
+
+	// Explicit recommend with dynamo-wide-ep returns Wide-EP candidates.
+	wideRec, err := svc.Recommend(ctx, RecommendRequest{
+		Model:    "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		GPUSku:   "H100-80GB",
+		Preset:   PresetWideEP,
+		Workload: WorkloadConfig{InputTokens: 512, OutputTokens: 128, TargetConcurrency: intPtr(16)},
+	})
+	if err != nil || len(wideRec.Candidates) == 0 || wideRec.Candidates[0].Preset != PresetWideEP {
+		t.Fatalf("expected explicit Wide-EP recommend candidates, got %+v err=%v", wideRec, err)
+	}
+
+	// Invalid wideEpBackend returns 400 invalid_roles.
+	_, err = svc.Replay(ctx, ReplayRequest{
+		Model:  "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset: PresetWideEP,
+		Engine: EngineVLLM,
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, WideEPBackend: "bogus"},
+		},
+		Workload: WorkloadConfig{InputTokens: 512, OutputTokens: 128, TargetConcurrency: intPtr(8)},
+	})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest || apiErr.Code != "invalid_roles" {
+		t.Fatalf("expected 400 invalid_roles for bogus wideEpBackend, got %v", err)
+	}
+}

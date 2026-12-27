@@ -742,3 +742,128 @@ test('evaluations stub simulation lifecycle, post-run role scope lock, run compa
 
   assertCleanRuntime(tracker);
 });
+
+test('dynamo-wide-ep preset options, EP divisibility capacity feedback, frozen plan, and read-only cache hardening manifest', async ({
+  page,
+}) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Register cluster and create a PVC storage volume for read-only model cache mounting.
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('wideep-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('wideep-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.locator('#vol-name').fill('wideep-cache-vol');
+  await page.locator('#vol-kind').selectOption('pvc');
+  await page.getByRole('button', { name: 'Create Volume' }).click();
+  const volumesPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Storage Volumes' }) });
+  await expect(volumesPanel.getByText('wideep-cache-vol', { exact: true })).toBeVisible();
+
+  // 2. Wide-EP options stay hidden under default dynamo-agg preset.
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  await expect(page.locator('#dep-preset')).toHaveValue('dynamo-agg');
+  await expect(page.getByTestId('wide-ep-options')).toHaveCount(0);
+
+  // 3. Selecting dynamo-wide-ep reveals compact DP Attention, Backend, and Expert Slots inputs.
+  await page.locator('#dep-preset').selectOption('dynamo-wide-ep');
+  await expect(page.getByTestId('wide-ep-options')).toBeVisible();
+  await expect(page.locator('#dep-wide-ep-dp-attention')).toBeVisible();
+  await expect(page.locator('#dep-wide-ep-backend')).toBeVisible();
+  await expect(page.locator('#dep-wide-ep-num-slots')).toBeVisible();
+
+  // 4. Invalid EP divisibility triggers Capacity Exceeded and disables deploy.
+  await page.locator('#dep-name').fill('mixtral-wide-ep');
+  await page.locator('#dep-model').fill('mistralai/Mixtral-8x7B-Instruct-v0.1');
+  await page.locator('#dep-engine').selectOption('vllm');
+  await page.locator('#dep-quantization').selectOption('bf16');
+  await page.locator('#dep-replicas').fill('1');
+  await page.locator('#dep-tp').fill('2');
+  await page.locator('#dep-wide-ep-dp').fill('2');
+  await page.locator('#dep-wide-ep-ep').fill('3');
+
+  await expect(page.getByText('Capacity Exceeded', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('expertParallelSize');
+  await expect(page.getByRole('button', { name: 'Deploy Dynamo Graph' })).toBeDisabled();
+
+  // 5. Valid EP configuration with DP Attention, deepep backend, expert slots, and PVC cache passes.
+  await page.locator('#dep-wide-ep-ep').fill('4');
+  await page.locator('#dep-wide-ep-dp-attention').check();
+  await page.locator('#dep-wide-ep-backend').selectOption('deepep');
+  await page.locator('#dep-wide-ep-num-slots').fill('16');
+  await page.locator('#dep-volume').selectOption({ label: 'wideep-cache-vol (200Gi · pvc)' });
+
+  await expect(page.getByText('Capacity Valid', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Deploy Dynamo Graph' })).toBeEnabled();
+
+  // 6. Verify non-Hopper/Blackwell GPU SKU returns a non-blocking warning advisory via API.
+  const token = await page.evaluate(() => localStorage.getItem('gpuvortex_admin_token') || '');
+  const advisoryRes = await page.request.post('/api/v1/capacity/estimate', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: {
+      model: 'mistralai/Mixtral-8x7B-Instruct-v0.1',
+      preset: 'dynamo-wide-ep',
+      engine: 'vllm',
+      quantization: 'bf16',
+      gpuSku: 'NVIDIA-A100-SXM4-80GB',
+      roles: {
+        worker: {
+          replicas: 1,
+          tensorParallelSize: 2,
+          dataParallelSize: 2,
+          expertParallelSize: 4,
+          dpAttention: true,
+          wideEpBackend: 'deepep',
+          wideEpNumSlots: 16,
+        },
+      },
+    },
+  });
+  expect(advisoryRes.status()).toBe(200);
+  const advisoryBody = (await advisoryRes.json()) as { valid: boolean; warnings?: string[] };
+  expect(advisoryBody.valid).toBe(true);
+  expect(advisoryBody.warnings && advisoryBody.warnings.length).toBeGreaterThan(0);
+
+  // 7. Generate frozen deployment plan and verify Wide-EP + read-only cache hardening manifest.
+  await page.getByRole('button', { name: 'Generate Deployment Plan' }).click();
+  await expect(page.getByText('Frozen Deployment Plan', { exact: true })).toBeVisible();
+  await expect(page.getByText(/^pln-/).first()).toBeVisible();
+  await expect(page.getByText(/^sha256:/).first()).toBeVisible();
+  await expect(page.getByText('Fits Now', { exact: true })).toBeVisible();
+
+  const manifestPre = page.locator('main pre');
+  await expect(manifestPre).toContainText('"gpuvortex.ai/preset": "dynamo-wide-ep"');
+  await expect(manifestPre).toContainText('"--enable-expert-parallel"');
+  await expect(manifestPre).toContainText('"--data-parallel-size"');
+  await expect(manifestPre).toContainText('"--enable-dp-attention"');
+  await expect(manifestPre).toContainText('"DYN_EXPERT_PARALLEL_SIZE"');
+  await expect(manifestPre).toContainText('"HF_HOME"');
+  await expect(manifestPre).toContainText('"HF_HUB_CACHE"');
+  await expect(manifestPre).toContainText('"HF_HUB_OFFLINE"');
+  await expect(manifestPre).toContainText('"TRANSFORMERS_OFFLINE"');
+  await expect(manifestPre).toContainText('"HF_MODULES_CACHE"');
+  await expect(manifestPre).toContainText('"hf-modules-scratch"');
+
+  // 8. Deploy using frozen plan and verify active deployment summary.
+  await page.getByRole('button', { name: 'Deploy Dynamo Graph' }).click();
+  await expect(page.getByText('mixtral-wide-ep', { exact: true })).toBeVisible();
+  await expect(page.getByText('dynamo-wide-ep', { exact: true })).toBeVisible();
+  await expect(page.getByText(/^Plan: pln-/)).toBeVisible();
+
+  // 9. Clean teardown.
+  await page.getByRole('button', { name: 'Delete deployment mixtral-wide-ep' }).click();
+  await expect(page.getByText('No deployments running yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.getByRole('button', { name: 'Delete volume wideep-cache-vol' }).click();
+  await expect(page.getByText('No storage volumes yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster wideep-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});

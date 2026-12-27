@@ -943,6 +943,111 @@ class AISimulateBridgeTest(unittest.TestCase):
         self.assertFalse(cli_env["data"]["available"])
         self.assertEqual(cli_env["code"], "sdk_unavailable")
 
+    def test_wide_ep_honest_unsupported_and_opt_in_behavior(self) -> None:
+        fake = _FakeRecordingSDK()
+        b = bridge.AISimulateBridge(sdk_loader=fake.make_bundle)
+
+        # 1. support() accepts dynamo-wide-ep cleanly and returns honest supported=False when SDK lacks it.
+        sup = b.support(
+            {
+                "model": "deepseek-ai/DeepSeek-R1",
+                "gpuSku": "H100-80GB",
+                "engine": "vllm",
+                "preset": "dynamo-wide-ep",
+            }
+        )
+        self.assertFalse(sup["supported"])
+        self.assertIn("dynamo-wide-ep", sup["reason"])
+        self.assertNotIn("dynamo-wide-ep", sup["supportedTopologies"])
+
+        # 2. replay() refuses to fabricate Wide-EP metrics when SDK lacks support.
+        with self.assertRaises(bridge.BridgeValidationError) as ctx:
+            b.replay(
+                {
+                    "model": "deepseek-ai/DeepSeek-R1",
+                    "preset": "dynamo-wide-ep",
+                    "engine": "vllm",
+                    "roles": {
+                        "worker": {
+                            "replicas": 1,
+                            "tensorParallelSize": 2,
+                            "dataParallelSize": 2,
+                            "expertParallelSize": 4,
+                            "dpAttention": True,
+                            "wideEpBackend": "deepep",
+                            "wideEpNumSlots": 16,
+                        }
+                    },
+                }
+            )
+        self.assertEqual(ctx.exception.status, 422)
+        self.assertEqual(ctx.exception.code, "unsupported_topology")
+
+        # 3. recommend() with explicit dynamo-wide-ep returns empty candidates + warning reason.
+        rec_wide = b.recommend({"model": "deepseek-ai/DeepSeek-R1", "preset": "dynamo-wide-ep"})
+        self.assertEqual(rec_wide["candidates"], [])
+        self.assertTrue(any("dynamo-wide-ep" in w for w in rec_wide["warnings"]))
+
+        # 4. Default recommend() never auto-selects dynamo-wide-ep.
+        b.recommend({"model": "Qwen/Qwen3-8B"})
+        self.assertNotIn("dynamo-wide-ep", fake.calls["SmartSearchConfig"][-1]["presets"])
+
+        # 5. Unknown wideEpBackend fails validation cleanly with 422 invalid_roles.
+        with self.assertRaises(bridge.BridgeValidationError) as ctx_bad:
+            b.replay(
+                {
+                    "model": "Qwen/Qwen3-8B",
+                    "preset": "dynamo-wide-ep",
+                    "roles": {"worker": {"replicas": 1, "tensorParallelSize": 2, "wideEpBackend": "invalid"}},
+                }
+            )
+        self.assertEqual(ctx_bad.exception.status, 422)
+        self.assertEqual(ctx_bad.exception.code, "invalid_roles")
+
+        # 6. Boolean check_support without preset/topology parameter returns honest supported=False.
+        bool_bundle = fake.make_bundle()
+        bool_only = bridge.SDKBundle(
+            check_support=lambda model, gpu_sku: True,
+            get_model_config_from_model_path=bool_bundle.get_model_config_from_model_path,
+            EngineReplayRunner=bool_bundle.EngineReplayRunner,
+            EngineReplayRunnerFactory=bool_bundle.EngineReplayRunnerFactory,
+            ReplaySpec=bool_bundle.ReplaySpec,
+            HostOffloadConfig=bool_bundle.HostOffloadConfig,
+            estimate_kv_bytes_per_token=bool_bundle.estimate_kv_bytes_per_token,
+            Sweeper=bool_bundle.Sweeper,
+            SmartSearchConfig=bool_bundle.SmartSearchConfig,
+            version="0.13.0",
+        )
+        sup_bool = bridge.AISimulateBridge(sdk_loader=lambda: bool_only).support(
+            {"model": "deepseek-ai/DeepSeek-R1", "preset": "dynamo-wide-ep"}
+        )
+        self.assertFalse(sup_bool["supported"])
+        self.assertIn("0.13.0", sup_bool["reason"])
+
+        # 7. When an SDK explicitly advertises dynamo-wide-ep, support() returns supported=True.
+        wide_bundle = fake.make_bundle()
+        wide_sdk = bridge.SDKBundle(
+            check_support=lambda **kwargs: {
+                "supported": True,
+                "supported_topologies": ["dynamo-agg", "dynamo-wide-ep"],
+                "gpu_sku": kwargs.get("gpu_sku", "H100-80GB"),
+            },
+            get_model_config_from_model_path=wide_bundle.get_model_config_from_model_path,
+            EngineReplayRunner=wide_bundle.EngineReplayRunner,
+            EngineReplayRunnerFactory=wide_bundle.EngineReplayRunnerFactory,
+            ReplaySpec=wide_bundle.ReplaySpec,
+            HostOffloadConfig=wide_bundle.HostOffloadConfig,
+            estimate_kv_bytes_per_token=wide_bundle.estimate_kv_bytes_per_token,
+            Sweeper=wide_bundle.Sweeper,
+            SmartSearchConfig=wide_bundle.SmartSearchConfig,
+            version="0.14.0",
+        )
+        sup_ok = bridge.AISimulateBridge(sdk_loader=lambda: wide_sdk).support(
+            {"model": "deepseek-ai/DeepSeek-R1", "preset": "dynamo-wide-ep"}
+        )
+        self.assertTrue(sup_ok["supported"])
+        self.assertIn("dynamo-wide-ep", sup_ok["supportedTopologies"])
+
 
 if __name__ == "__main__":
     unittest.main()

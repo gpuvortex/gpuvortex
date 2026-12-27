@@ -55,7 +55,7 @@ const DEFAULT_ROLE: RoleConfig = {
 };
 
 function sanitizeRoleInput(role: RoleConfig): RoleConfig {
-  return {
+  const out: RoleConfig = {
     replicas: Math.max(1, Math.floor(role.replicas || 1)),
     tensorParallelSize: Math.max(1, Math.floor(role.tensorParallelSize || 1)),
     pipelineParallelSize: Math.max(1, Math.floor(role.pipelineParallelSize || 1)),
@@ -65,6 +65,16 @@ function sanitizeRoleInput(role: RoleConfig): RoleConfig {
     gpuMemoryUtilization:
       role.gpuMemoryUtilization && role.gpuMemoryUtilization > 0 ? role.gpuMemoryUtilization : 0.9,
   };
+  if (role.dpAttention) {
+    out.dpAttention = true;
+  }
+  if (role.wideEpBackend === 'deepep' || role.wideEpBackend === 'nccl') {
+    out.wideEpBackend = role.wideEpBackend;
+  }
+  if (role.wideEpNumSlots && role.wideEpNumSlots > 0) {
+    out.wideEpNumSlots = Math.floor(role.wideEpNumSlots);
+  }
+  return out;
 }
 
 function formatRoleSummary(dep: DeploymentRecord): string {
@@ -72,6 +82,17 @@ function formatRoleSummary(dep: DeploymentRecord): string {
     const p = dep.roles.prefill;
     const d = dep.roles.decode;
     return `Prefill: ${p.replicas}xTP${p.tensorParallelSize} · Decode: ${d.replicas}xTP${d.tensorParallelSize}`;
+  }
+  if (dep.preset === 'dynamo-wide-ep' && dep.roles?.worker) {
+    const w = dep.roles.worker;
+    const dp = w.dataParallelSize || 1;
+    const ep = w.expertParallelSize || w.tensorParallelSize * dp;
+    const extras = [
+      w.dpAttention ? 'DP-Attn' : '',
+      w.wideEpBackend || '',
+      w.wideEpNumSlots && w.wideEpNumSlots > 0 ? `slots=${w.wideEpNumSlots}` : '',
+    ].filter(Boolean);
+    return `replicas=${w.replicas}, TP=${w.tensorParallelSize}, DP=${dp}, EP=${ep}${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
   }
   return `replicas=${dep.replicas}, TP=${dep.tensorParallelSize}`;
 }
@@ -212,12 +233,15 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
   const [clusterId, setClusterId] = useState('');
   const [name, setName] = useState('qwen3-8b');
   const [model, setModel] = useState('Qwen/Qwen3-8B');
-  const [preset, setPreset] = useState<'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg'>('dynamo-agg');
+  const [preset, setPreset] = useState<'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg' | 'dynamo-wide-ep'>('dynamo-agg');
   const [engine, setEngine] = useState<'vllm' | 'sglang' | 'trtllm'>('vllm');
   const [quantization, setQuantization] = useState<'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4'>('bf16');
   const [replicas, setReplicas] = useState(1);
   const [tp, setTp] = useState(1);
   const [workerParallelism, setWorkerParallelism] = useState<WorkerParallelismState>({ ...DEFAULT_WORKER_PARALLELISM });
+  const [dpAttention, setDpAttention] = useState(false);
+  const [wideEpBackend, setWideEpBackend] = useState<'' | 'deepep' | 'nccl'>('');
+  const [wideEpNumSlots, setWideEpNumSlots] = useState(0);
   const [prefillRole, setPrefillRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
   const [decodeRole, setDecodeRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
   const [appliedPrefillBanner, setAppliedPrefillBanner] = useState<{
@@ -269,6 +293,21 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
         decode: sanitizeRoleInput(decodeRole),
       };
     }
+    if (preset === 'dynamo-wide-ep') {
+      return {
+        worker: sanitizeRoleInput({
+          ...DEFAULT_ROLE,
+          replicas,
+          tensorParallelSize: tp,
+          pipelineParallelSize: workerParallelism.pipelineParallelSize,
+          dataParallelSize: workerParallelism.dataParallelSize,
+          expertParallelSize: workerParallelism.expertParallelSize,
+          dpAttention,
+          wideEpBackend,
+          wideEpNumSlots,
+        }),
+      };
+    }
     if (!hasCustomWorkerParallelism) return undefined;
     return {
       worker: sanitizeRoleInput({
@@ -280,7 +319,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
         expertParallelSize: workerParallelism.expertParallelSize,
       }),
     };
-  }, [preset, prefillRole, decodeRole, hasCustomWorkerParallelism, replicas, tp, workerParallelism]);
+  }, [preset, prefillRole, decodeRole, hasCustomWorkerParallelism, replicas, tp, workerParallelism, dpAttention, wideEpBackend, wideEpNumSlots]);
 
   const resolvedAutoscaling = useMemo<AutoscalingConfig | undefined>(() => {
     if (!autoscalingEnabled) return { enabled: false };
@@ -414,6 +453,9 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
       setReplicas(nextDecode.replicas);
       setTp(nextDecode.tensorParallelSize);
       setWorkerParallelism({ ...DEFAULT_WORKER_PARALLELISM });
+      setDpAttention(false);
+      setWideEpBackend('');
+      setWideEpNumSlots(0);
     } else {
       const nextWorker = sanitizeRoleInput({ ...DEFAULT_ROLE, ...prefill.roles.worker });
       setReplicas(nextWorker.replicas);
@@ -423,6 +465,15 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
         dataParallelSize: nextWorker.dataParallelSize ?? 1,
         expertParallelSize: nextWorker.expertParallelSize ?? 0,
       });
+      if (prefill.preset === 'dynamo-wide-ep') {
+        setDpAttention(Boolean(nextWorker.dpAttention));
+        setWideEpBackend(nextWorker.wideEpBackend === 'deepep' || nextWorker.wideEpBackend === 'nccl' ? nextWorker.wideEpBackend : '');
+        setWideEpNumSlots(nextWorker.wideEpNumSlots ?? 0);
+      } else {
+        setDpAttention(false);
+        setWideEpBackend('');
+        setWideEpNumSlots(0);
+      }
     }
     setPlan(null);
     setPlanFormKey('');
@@ -448,6 +499,9 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     setReplicas(1);
     setTp(1);
     setWorkerParallelism({ ...DEFAULT_WORKER_PARALLELISM });
+    setDpAttention(false);
+    setWideEpBackend('');
+    setWideEpNumSlots(0);
     setPrefillRole({ ...DEFAULT_ROLE });
     setDecodeRole({ ...DEFAULT_ROLE });
     setPlan(null);
@@ -675,6 +729,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
                 <option value="dynamo-agg">dynamo-agg (Aggregated)</option>
                 <option value="dynamo-kv-router">dynamo-kv-router (KV-aware Routing)</option>
                 <option value="dynamo-disagg">dynamo-disagg (Prefill / Decode Disaggregated)</option>
+                <option value="dynamo-wide-ep">dynamo-wide-ep (Wide Expert Parallelism)</option>
               </SelectInput>
             </div>
 
@@ -796,7 +851,93 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
             </div>
           </div>
 
-          {preset !== 'dynamo-disagg' && hasCustomWorkerParallelism && (
+          {preset === 'dynamo-wide-ep' && (
+            <div
+              data-testid="wide-ep-options"
+              className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-theme-text">
+                  Wide-EP Options (Explicit Opt-In)
+                </span>
+                <span className="text-xs font-mono tabular-nums text-theme-muted">
+                  EP domain: TP {Math.max(1, tp)} × DP {Math.max(1, workerParallelism.dataParallelSize)} ={' '}
+                  {Math.max(1, tp) * Math.max(1, workerParallelism.dataParallelSize)}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 items-end">
+                <div>
+                  <FieldLabel htmlFor="dep-wide-ep-dp">DP</FieldLabel>
+                  <TextInput
+                    id="dep-wide-ep-dp"
+                    type="number"
+                    min={1}
+                    value={workerParallelism.dataParallelSize}
+                    onChange={(e) =>
+                      setWorkerParallelism((prev) => ({
+                        ...prev,
+                        dataParallelSize: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-wide-ep-ep">EP (0 = TP × DP)</FieldLabel>
+                  <TextInput
+                    id="dep-wide-ep-ep"
+                    type="number"
+                    min={0}
+                    value={workerParallelism.expertParallelSize}
+                    onChange={(e) =>
+                      setWorkerParallelism((prev) => ({
+                        ...prev,
+                        expertParallelSize: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-wide-ep-backend">Wide-EP Backend</FieldLabel>
+                  <SelectInput
+                    id="dep-wide-ep-backend"
+                    value={wideEpBackend}
+                    onChange={(e) => setWideEpBackend(e.target.value as '' | 'deepep' | 'nccl')}
+                  >
+                    <option value="">Auto (engine default)</option>
+                    <option value="deepep">deepep</option>
+                    <option value="nccl">nccl</option>
+                  </SelectInput>
+                </div>
+                <div>
+                  <FieldLabel htmlFor="dep-wide-ep-num-slots">Expert Slots</FieldLabel>
+                  <TextInput
+                    id="dep-wide-ep-num-slots"
+                    type="number"
+                    min={0}
+                    value={wideEpNumSlots}
+                    onChange={(e) => setWideEpNumSlots(Number(e.target.value))}
+                  />
+                </div>
+                <div className="flex items-center h-9">
+                  <label
+                    htmlFor="dep-wide-ep-dp-attention"
+                    className="flex items-center gap-2 text-xs font-semibold text-theme-text cursor-pointer"
+                  >
+                    <input
+                      id="dep-wide-ep-dp-attention"
+                      type="checkbox"
+                      checked={dpAttention}
+                      onChange={(e) => setDpAttention(e.target.checked)}
+                      className="h-4 w-4 rounded border-control-line accent-[var(--brand-accent)]"
+                    />
+                    <span>DP Attention</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {preset !== 'dynamo-disagg' && preset !== 'dynamo-wide-ep' && hasCustomWorkerParallelism && (
             <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-theme-text">
                 Worker Parallelism Overrides
@@ -910,6 +1051,21 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
                         <span>VRAM/GPU: {r.vramPerGpuGiB.toFixed(1)} GiB</span>
                         <span>KV Cache: {r.kvCacheGiB.toFixed(1)} GiB</span>
                       </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {capacity && capacity.warnings && capacity.warnings.length > 0 && (
+                <div
+                  role="status"
+                  data-testid="capacity-warnings"
+                  className="rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning space-y-1"
+                >
+                  {capacity.warnings.map((w) => (
+                    <div key={w} className="flex items-start gap-1.5">
+                      <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{w}</span>
                     </div>
                   ))}
                 </div>
