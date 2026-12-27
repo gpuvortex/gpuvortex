@@ -631,6 +631,19 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 	if claimedPool != nil {
 		h.setClaim(depID, *claimedPool)
 	}
+	if loadedPlan != nil {
+		updatedPlan := *loadedPlan
+		updatedPlan.DeploymentID = record.ID
+		updatedPlan.Status = "deploying"
+		updatedPlan.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := h.store.UpdateDeploymentPlan(ctx, updatedPlan); err != nil {
+			slog.Warn("deployment_plan_link_failed",
+				"planId", loadedPlan.ID,
+				"deploymentId", record.ID,
+				"error", err.Error(),
+			)
+		}
+	}
 	resp := DeploymentCreateResponse{
 		DeploymentRecord: record,
 		Preflight:        &preflight,

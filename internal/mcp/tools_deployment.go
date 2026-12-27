@@ -195,8 +195,14 @@ type deploymentRequestArgs struct {
 	ModelParamsCamel       float64             `json:"modelParamsBillions"`
 	GPUMemoryGiBSnake      float64             `json:"gpu_memory_gib"`
 	GPUMemoryGiBCamel      float64             `json:"gpuMemoryGiB"`
-	RuntimeClassNameSnake  string              `json:"runtime_class_name"`
-	RuntimeClassNameCamel  string              `json:"runtimeClassName"`
+	RuntimeClassNameSnake    string              `json:"runtime_class_name"`
+	RuntimeClassNameCamel    string              `json:"runtimeClassName"`
+	EstimateRunIDSnake       string              `json:"estimate_run_id"`
+	EstimateRunIDCamel       string              `json:"estimateRunId"`
+	Workload                 json.RawMessage     `json:"workload"`
+	Candidates               json.RawMessage     `json:"candidates"`
+	SelectedCandidateIDSnake string              `json:"selected_candidate_id"`
+	SelectedCandidateIDCamel string              `json:"selectedCandidateId"`
 }
 
 func (a deploymentRequestArgs) toRequest() deployment.CreateDeploymentRequest {
@@ -230,6 +236,10 @@ func (a deploymentRequestArgs) toRequest() deployment.CreateDeploymentRequest {
 		ModelParamsBillions: mp,
 		GPUMemoryGiB:        gm,
 		RuntimeClassName:    firstNonEmpty(a.RuntimeClassNameSnake, a.RuntimeClassNameCamel),
+		EstimateRunID:       firstNonEmpty(a.EstimateRunIDSnake, a.EstimateRunIDCamel),
+		Workload:            a.Workload,
+		Candidates:          a.Candidates,
+		SelectedCandidateID: firstNonEmpty(a.SelectedCandidateIDSnake, a.SelectedCandidateIDCamel),
 	}
 }
 
@@ -283,6 +293,13 @@ func deploymentSchemaProperties(includePlan bool) map[string]any {
 		props["planId"] = map[string]any{"type": "string"}
 		props["expected_digest"] = map[string]any{"type": "string"}
 		props["expectedDigest"] = map[string]any{"type": "string"}
+	} else {
+		props["estimate_run_id"] = map[string]any{"type": "string"}
+		props["estimateRunId"] = map[string]any{"type": "string"}
+		props["workload"] = map[string]any{"type": "object"}
+		props["candidates"] = map[string]any{"type": "array"}
+		props["selected_candidate_id"] = map[string]any{"type": "string"}
+		props["selectedCandidateId"] = map[string]any{"type": "string"}
 	}
 	return props
 }
@@ -331,6 +348,61 @@ func (s *Server) registerDeploymentTools() {
 			},
 		},
 		Handler: s.handleDeploymentPlan,
+	})
+
+	_ = s.registry.Register(ToolDefinition{
+		Profile: ProfileCore,
+		Spec: ToolSpec{
+			Name:        "deployment_plan_list",
+			Description: "List saved deployment plans with read-time projected lifecycle status (omitting bulky manifest payloads).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cluster_id": map[string]any{"type": "string", "description": "Optional cluster ID filter."},
+					"clusterId":  map[string]any{"type": "string", "description": "Alias for cluster_id."},
+					"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": store.MaxDeploymentPlanListLimit, "description": "Maximum number of saved plans to return (default 50, max 200)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "List Deployment Plans",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		Handler: s.handleDeploymentPlanList,
+	})
+
+	_ = s.registry.Register(ToolDefinition{
+		Profile: ProfileCore,
+		Spec: ToolSpec{
+			Name:        "deployment_plan_get",
+			Description: "Get a saved deployment plan with read-time projected lifecycle status. Omits manifest by default; pass include: [\"manifest\"] to opt in.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"plan_id": map[string]any{"type": "string"},
+					"planId":  map[string]any{"type": "string"},
+					"id":      map[string]any{"type": "string"},
+					"include": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string", "enum": []string{"manifest"}},
+						"description": "Optional expansions: manifest (includes rendered DynamoGraphDeployment manifest).",
+					},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "Get Deployment Plan",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		Handler: s.handleDeploymentPlanGet,
 	})
 
 	_ = s.registry.Register(ToolDefinition{
@@ -560,7 +632,7 @@ func (s *Server) handleDeploymentPlan(ctx context.Context, raw json.RawMessage) 
 	if resp.Preflight != nil {
 		preflightView = mcpPreflightFromK8s(resp.ClusterID, *resp.Preflight, false)
 	}
-	return ToolResultJSON(map[string]any{
+	out := map[string]any{
 		"plan_id":     resp.PlanID,
 		"plan_digest": resp.PlanDigest,
 		"cluster_id":  resp.ClusterID,
@@ -569,7 +641,133 @@ func (s *Server) handleDeploymentPlan(ctx context.Context, raw json.RawMessage) 
 		"capacity":    resp.Capacity,
 		"preflight":   preflightView,
 		"warnings":    nonNilStrings(resp.Warnings),
+	}
+	if resp.Name != "" {
+		out["name"] = resp.Name
+	}
+	if resp.Status != "" {
+		out["status"] = resp.Status
+	}
+	if resp.EstimateRunID != "" {
+		out["estimate_run_id"] = resp.EstimateRunID
+	}
+	if resp.SelectedCandidateID != "" {
+		out["selected_candidate_id"] = resp.SelectedCandidateID
+	}
+	return ToolResultJSON(out), nil
+}
+
+func (s *Server) handleDeploymentPlanList(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
+	var args struct {
+		ClusterIDSnake string `json:"cluster_id"`
+		ClusterIDCamel string `json:"clusterId"`
+		Limit          int    `json:"limit"`
+	}
+	if errRes := decodeArgs(raw, &args); errRes != nil {
+		return *errRes, nil
+	}
+	if args.Limit < 0 {
+		return ToolErrorResultWithField("invalid_argument", "limit must be >= 0", "limit", "Omit limit for default (50) or pass a positive integer up to 200."), nil
+	}
+	if s.deployments == nil {
+		return ToolErrorResult("service_unavailable", "deployment service is not configured", "Start GPUVortex with store and Kubernetes client configured."), nil
+	}
+	clusterFilter := firstNonEmpty(args.ClusterIDSnake, args.ClusterIDCamel)
+	items, err := s.deployments.ListDeploymentPlans(ctx, clusterFilter, args.Limit)
+	if err != nil {
+		return mapDomainError(err), nil
+	}
+	return ToolResultJSON(map[string]any{
+		"items": items,
+		"count": len(items),
 	}), nil
+}
+
+func (s *Server) handleDeploymentPlanGet(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
+	var args struct {
+		PlanIDSnake string   `json:"plan_id"`
+		PlanIDCamel string   `json:"planId"`
+		ID          string   `json:"id"`
+		Include     []string `json:"include"`
+	}
+	if errRes := decodeArgs(raw, &args); errRes != nil {
+		return *errRes, nil
+	}
+	if s.deployments == nil {
+		return ToolErrorResult("service_unavailable", "deployment service is not configured", "Start GPUVortex with store and Kubernetes client configured."), nil
+	}
+	wantManifest := false
+	for _, rawInc := range args.Include {
+		switch strings.ToLower(strings.TrimSpace(rawInc)) {
+		case "manifest":
+			wantManifest = true
+		default:
+			return ToolErrorResultWithField("invalid_argument", fmt.Sprintf("unsupported include value %q", rawInc), "include", "Allowed include values are: manifest."), nil
+		}
+	}
+	planID := firstNonEmpty(args.PlanIDSnake, args.PlanIDCamel, args.ID)
+	detail, err := s.deployments.GetDeploymentPlan(ctx, planID, wantManifest)
+	if err != nil {
+		return mapDomainError(err), nil
+	}
+	out := map[string]any{
+		"id":         detail.ID,
+		"clusterId":  detail.ClusterID,
+		"digest":     detail.Digest,
+		"status":     detail.Status,
+		"isTerminal": detail.IsTerminal,
+		"createdAt":  detail.CreatedAt,
+		"expiresAt":  detail.ExpiresAt,
+	}
+	if detail.Name != "" {
+		out["name"] = detail.Name
+	}
+	if detail.StoredStatus != "" {
+		out["storedStatus"] = detail.StoredStatus
+	}
+	if detail.DeploymentID != "" {
+		out["deploymentId"] = detail.DeploymentID
+	}
+	if detail.DeploymentStatus != "" {
+		out["deploymentStatus"] = detail.DeploymentStatus
+	}
+	if detail.EstimateRunID != "" {
+		out["estimateRunId"] = detail.EstimateRunID
+	}
+	if detail.SelectedCandidateID != "" {
+		out["selectedCandidateId"] = detail.SelectedCandidateID
+	}
+	if detail.Model != "" {
+		out["model"] = detail.Model
+	}
+	if detail.Preset != "" {
+		out["preset"] = detail.Preset
+	}
+	if detail.Engine != "" {
+		out["engine"] = detail.Engine
+	}
+	if detail.UpdatedAt != "" {
+		out["updatedAt"] = detail.UpdatedAt
+	}
+	if detail.Request != nil {
+		out["request"] = detail.Request
+	}
+	if detail.Capacity != nil {
+		out["capacity"] = detail.Capacity
+	}
+	if detail.Preflight != nil {
+		out["preflight"] = mcpPreflightFromK8s(detail.ClusterID, *detail.Preflight, false)
+	}
+	if len(detail.Workload) > 0 {
+		out["workload"] = detail.Workload
+	}
+	if len(detail.Candidates) > 0 {
+		out["candidates"] = detail.Candidates
+	}
+	if wantManifest {
+		out["manifest"] = SanitizeOutput(detail.Manifest)
+	}
+	return ToolResultJSON(out), nil
 }
 
 func (s *Server) handleDeploymentCreate(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {

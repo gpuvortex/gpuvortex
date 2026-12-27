@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -26,8 +27,8 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 7 {
-		t.Fatalf("expected schema version 7, got %d", ver)
+	if ver != 8 {
+		t.Fatalf("expected schema version 8, got %d", ver)
 	}
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -71,15 +72,22 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	}
 
 	plan := DeploymentPlan{
-		ID:            "pln-1234",
-		ClusterID:     cls.ID,
-		Digest:        "sha256:abcdef0123456789",
-		RequestJSON:   `{"model":"Qwen/Qwen3-8B"}`,
-		Manifest:      `{"kind":"DynamoGraphDeployment"}`,
-		PreflightJSON: `{"fitsNow":true}`,
-		CapacityJSON:  `{"valid":true}`,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(30 * time.Minute),
+		ID:                  "pln-1234",
+		ClusterID:           cls.ID,
+		Name:                "qwen3-8b-plan",
+		Status:              "planned",
+		EstimateRunID:       "est-1001",
+		Digest:              "sha256:abcdef0123456789",
+		RequestJSON:         `{"model":"Qwen/Qwen3-8B"}`,
+		Manifest:            `{"kind":"DynamoGraphDeployment"}`,
+		PreflightJSON:       `{"fitsNow":true}`,
+		CapacityJSON:        `{"valid":true}`,
+		WorkloadJSON:        `{"inputTokens":512,"outputTokens":256}`,
+		CandidatesJSON:      `[{"id":"cand-1","preset":"dynamo-disagg"}]`,
+		SelectedCandidateID: "cand-1",
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(30 * time.Minute),
+		UpdatedAt:           now.Format(time.RFC3339Nano),
 	}
 	if err := st.CreateDeploymentPlan(ctx, plan); err != nil {
 		t.Fatalf("CreateDeploymentPlan: %v", err)
@@ -328,8 +336,39 @@ func TestStoreBackendsAndRestartPersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetDeploymentPlan after restart: ok=%v err=%v", ok, err)
 	}
-	if gotPlan.Digest != plan.Digest || gotPlan.ClusterID != cls.ID || !gotPlan.ExpiresAt.Equal(plan.ExpiresAt) {
+	if gotPlan.Digest != plan.Digest || gotPlan.ClusterID != cls.ID || !gotPlan.ExpiresAt.Equal(plan.ExpiresAt) ||
+		gotPlan.Name != plan.Name || gotPlan.Status != "planned" || gotPlan.EstimateRunID != plan.EstimateRunID ||
+		gotPlan.WorkloadJSON != plan.WorkloadJSON || gotPlan.CandidatesJSON != plan.CandidatesJSON ||
+		gotPlan.SelectedCandidateID != plan.SelectedCandidateID || gotPlan.UpdatedAt != plan.UpdatedAt {
 		t.Fatalf("plan mismatch after restart: %+v", gotPlan)
+	}
+	updatedPlan := gotPlan
+	updatedPlan.Status = "deploying"
+	updatedPlan.DeploymentID = dep.ID
+	updatedPlan.Digest = "sha256:tampered"
+	updatedPlan.Manifest = `{"tampered":true}`
+	updatedPlan.RequestJSON = `{"tampered":true}`
+	updatedPlan.UpdatedAt = now.Add(time.Minute).Format(time.RFC3339Nano)
+	if updated, err := reopened.UpdateDeploymentPlan(ctx, updatedPlan); err != nil || !updated {
+		t.Fatalf("UpdateDeploymentPlan after restart: updated=%v err=%v", updated, err)
+	}
+	afterPlan, ok, err := reopened.GetDeploymentPlan(ctx, plan.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetDeploymentPlan after update: ok=%v err=%v", ok, err)
+	}
+	if afterPlan.Status != "deploying" || afterPlan.DeploymentID != dep.ID || afterPlan.UpdatedAt != updatedPlan.UpdatedAt {
+		t.Fatalf("expected mutable plan fields updated, got %+v", afterPlan)
+	}
+	if afterPlan.Digest != plan.Digest || afterPlan.Manifest != plan.Manifest || afterPlan.RequestJSON != plan.RequestJSON {
+		t.Fatalf("immutable plan snapshot was mutated: %+v", afterPlan)
+	}
+	plansList, err := reopened.ListDeploymentPlans(ctx, cls.ID, 10)
+	if err != nil || len(plansList) != 1 || plansList[0].ID != plan.ID {
+		t.Fatalf("ListDeploymentPlans after restart: %+v err=%v", plansList, err)
+	}
+	statuses, err := reopened.GetDeploymentStatusesByIDs(ctx, []string{dep.ID, "dep-missing"})
+	if err != nil || len(statuses) != 1 || statuses[dep.ID] != dep.Status {
+		t.Fatalf("GetDeploymentStatusesByIDs after restart: %+v err=%v", statuses, err)
 	}
 
 	gotVol, ok, err := reopened.GetVolume(ctx, vol.ID)
@@ -561,8 +600,8 @@ func TestSQLiteMigrationV1ToV2ToV3(t *testing.T) {
 		t.Fatalf("upgrade v1 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	legacyVol, ok, err := st.GetVolume(ctx, "vol-v1")
 	if err != nil || !ok || legacyVol.Status != "ready" || legacyVol.LastScanAt != "" {
@@ -781,8 +820,8 @@ func TestSQLiteMigrationV2ToV3(t *testing.T) {
 	}
 	defer st.Close()
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	gotDep, ok, err := st.GetDeployment(ctx, "dep-v2")
 	if err != nil || !ok {
@@ -1182,8 +1221,8 @@ func TestSQLiteMigrationV3ToV4(t *testing.T) {
 		t.Fatalf("upgrade v3 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	vol, ok, err := st.GetVolume(ctx, "vol-v3")
 	if err != nil || !ok || vol.Status != "ready" || vol.LastScanAt != "" {
@@ -1337,8 +1376,8 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 		t.Fatalf("upgrade v4 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	// Existing v4 rows stay completely intact.
 	if _, ok, err := st.GetCluster(ctx, "cls-v4"); err != nil || !ok {
@@ -1451,8 +1490,8 @@ func TestSQLiteMigrationV4ToV5(t *testing.T) {
 	}
 	defer reopened.Close()
 	ver2, err := reopened.SchemaVersion(ctx)
-	if err != nil || ver2 != 7 {
-		t.Fatalf("expected schema version 7 after reopen, got %d err=%v", ver2, err)
+	if err != nil || ver2 != 8 {
+		t.Fatalf("expected schema version 8 after reopen, got %d err=%v", ver2, err)
 	}
 	runs, err := reopened.ListEstimateRuns(ctx)
 	if err != nil || len(runs) != 2 || runs[0].ID != "est-v4-2" || runs[1].ID != "est-v4-1" {
@@ -1595,8 +1634,8 @@ func TestSQLiteMigrationV5ToV6(t *testing.T) {
 		t.Fatalf("upgrade v5 to v7: %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	gotEst, ok, err := st.GetEstimateRun(ctx, "est-v5-seed")
 	if err != nil || !ok || gotEst.Model != "Qwen/Qwen3-8B" || gotEst.ResultJSON != `{"ttftMs":18.4}` {
@@ -1647,8 +1686,8 @@ func TestSQLiteMigrationV5ToV6(t *testing.T) {
 		t.Fatalf("reopen v7 store after v5 upgrade: %v", err)
 	}
 	defer reopened.Close()
-	if ver2, err := reopened.SchemaVersion(ctx); err != nil || ver2 != 7 {
-		t.Fatalf("expected schema version 7 on reopen, got %d err=%v", ver2, err)
+	if ver2, err := reopened.SchemaVersion(ctx); err != nil || ver2 != 8 {
+		t.Fatalf("expected schema version 8 on reopen, got %d err=%v", ver2, err)
 	}
 	gotEst2, ok, err := reopened.GetEstimateRun(ctx, "est-v5-seed")
 	if err != nil || !ok || gotEst2.Status != "succeeded" {
@@ -1798,8 +1837,8 @@ func TestSQLiteMigrationV6ToV7(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upgrade v6 to v7: %v", err)
 	}
-	if ver, err := st.SchemaVersion(ctx); err != nil || ver != 7 {
-		t.Fatalf("expected upgraded schema version 7, got %d err=%v", ver, err)
+	if ver, err := st.SchemaVersion(ctx); err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
 	}
 	if gotEst, ok, err := st.GetEstimateRun(ctx, "est-v6-seed"); err != nil || !ok || gotEst.ResultJSON != `{"ttftMs":14.2}` {
 		t.Fatalf("expected seeded v6 estimate_run intact, ok=%v err=%v est=%+v", ok, err, gotEst)
@@ -1839,8 +1878,8 @@ func TestSQLiteMigrationV6ToV7(t *testing.T) {
 		t.Fatalf("reopen v7 store after v6 upgrade: %v", err)
 	}
 	defer reopened.Close()
-	if ver, err := reopened.SchemaVersion(ctx); err != nil || ver != 7 {
-		t.Fatalf("expected schema version 7 after reopen, got %d err=%v", ver, err)
+	if ver, err := reopened.SchemaVersion(ctx); err != nil || ver != 8 {
+		t.Fatalf("expected schema version 8 after reopen, got %d err=%v", ver, err)
 	}
 	if gotEst, ok, err := reopened.GetEstimateRun(ctx, "est-v6-seed"); err != nil || !ok || gotEst.Status != "succeeded" {
 		t.Fatalf("expected estimate_run intact after v7 reopen, ok=%v err=%v est=%+v", ok, err, gotEst)
@@ -1854,5 +1893,377 @@ func TestSQLiteMigrationV6ToV7(t *testing.T) {
 	}
 	if gotTok.Name != tok.Name || gotTok.SecretHash != tok.SecretHash || gotTok.LastUsedAt == nil || !gotTok.LastUsedAt.Equal(usedAt) || gotTok.RevokedAt == nil || !gotTok.RevokedAt.Equal(revokedAt) {
 		t.Fatalf("unexpected api token after v7 reopen: %+v", gotTok)
+	}
+}
+
+func TestSQLiteMigrationV7ToV8(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v7.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy v7 sqlite: %v", err)
+	}
+	seedStmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE clusters (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kubeconfig_set INTEGER NOT NULL DEFAULT 0,
+			kubeconfig TEXT NOT NULL DEFAULT '',
+			ready INTEGER NOT NULL DEFAULT 0,
+			k8s_version TEXT NOT NULL DEFAULT '',
+			gpus_json TEXT NOT NULL DEFAULT '[]',
+			node_summary_json TEXT NOT NULL DEFAULT '{}',
+			inventory_level TEXT NOT NULL DEFAULT 'verified',
+			warnings_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			model TEXT NOT NULL,
+			preset TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			replicas INTEGER NOT NULL,
+			tensor_parallel_size INTEGER NOT NULL,
+			roles_json TEXT NOT NULL DEFAULT '{}',
+			autoscaling_json TEXT NOT NULL DEFAULT '{}',
+			plan_id TEXT NOT NULL DEFAULT '',
+			volume_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			endpoint_url TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE deployment_plans (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			manifest TEXT NOT NULL,
+			preflight_json TEXT NOT NULL,
+			capacity_json TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX idx_deployment_plans_cluster ON deployment_plans(cluster_id);`,
+		`CREATE TABLE volumes (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			capacity TEXT NOT NULL,
+			path TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'ready',
+			last_scan_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE model_cache (
+			id TEXT PRIMARY KEY,
+			cluster_id TEXT NOT NULL,
+			volume_id TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			status TEXT NOT NULL,
+			job_name TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			failure_detail TEXT NOT NULL DEFAULT '',
+			scanned_nodes_json TEXT NOT NULL DEFAULT '[]',
+			updated_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE estimate_runs (
+			id TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			cluster_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			result_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL,
+			runtime_profile TEXT NOT NULL,
+			engine_version TEXT NOT NULL DEFAULT '',
+			error_detail TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE simulation_runs (
+			id TEXT PRIMARY KEY,
+			deployment_id TEXT NOT NULL,
+			cluster_id TEXT NOT NULL,
+			namespace TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			runner_pod_name TEXT NOT NULL DEFAULT '',
+			config_json TEXT NOT NULL,
+			client_metrics_json TEXT NOT NULL DEFAULT '{}',
+			artifacts_json TEXT NOT NULL DEFAULT '[]',
+			failure_detail TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL DEFAULT '',
+			finished_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE api_tokens (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			prefix TEXT NOT NULL UNIQUE,
+			secret_hash TEXT NOT NULL,
+			expires_at TEXT NOT NULL DEFAULT '',
+			last_used_at TEXT NOT NULL DEFAULT '',
+			revoked_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-02T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-01-03T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-01-04T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2026-01-05T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (6, '2026-01-06T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (7, '2026-01-07T00:00:00Z');`,
+		`INSERT INTO deployment_plans (id, cluster_id, digest, request_json, manifest, preflight_json, capacity_json, created_at, expires_at)
+		 VALUES ('pln-v7-seed', 'cls-v7', 'sha256:v7frozen', '{"model":"Qwen/Qwen3-8B"}', '{"kind":"DynamoGraphDeployment","v":7}', '{"fitsNow":true}', '{"valid":true}', '2026-01-07T00:00:00.000000000Z', '2026-01-07T00:30:00.000000000Z');`,
+		`INSERT INTO deployments (id, name, cluster_id, namespace, model, preset, engine, replicas, tensor_parallel_size, plan_id, status, endpoint_url, manifest, created_at)
+		 VALUES ('dep-v7-seed', 'v7-dep', 'cls-v7', 'gpuvortex-run-v7', 'Qwen/Qwen3-8B', 'dynamo-agg', 'vllm', 1, 2, 'pln-v7-seed', 'ready', 'http://svc', '{"kind":"DynamoGraphDeployment"}', '2026-01-07T00:01:00.000000000Z');`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v7 schema: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy v7 db: %v", err)
+	}
+
+	st, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade v7 to v8: %v", err)
+	}
+	if ver, err := st.SchemaVersion(ctx); err != nil || ver != 8 {
+		t.Fatalf("expected upgraded schema version 8, got %d err=%v", ver, err)
+	}
+
+	for _, idxName := range []string{"idx_deployments_plan_id", "idx_deployment_plans_created"} {
+		var found int
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&found); err != nil {
+			t.Fatalf("check index %s: %v", idxName, err)
+		}
+		if found != 1 {
+			t.Fatalf("expected index %s to exist after v8 migration", idxName)
+		}
+	}
+
+	seedPlan, ok, err := st.GetDeploymentPlan(ctx, "pln-v7-seed")
+	if err != nil || !ok {
+		t.Fatalf("GetDeploymentPlan pln-v7-seed: ok=%v err=%v", ok, err)
+	}
+	if seedPlan.Status != "planned" || seedPlan.WorkloadJSON != "{}" || seedPlan.CandidatesJSON != "[]" ||
+		seedPlan.Digest != "sha256:v7frozen" || seedPlan.Manifest != `{"kind":"DynamoGraphDeployment","v":7}` || seedPlan.RequestJSON != `{"model":"Qwen/Qwen3-8B"}` {
+		t.Fatalf("unexpected defaulted legacy v7 plan: %+v", seedPlan)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	newPlan := DeploymentPlan{
+		ID:                  "pln-v8-new",
+		ClusterID:           "cls-v7",
+		Name:                "v8-saved-plan",
+		Status:              "planned",
+		EstimateRunID:       "est-v8",
+		Digest:              "sha256:v8digest",
+		RequestJSON:         `{"model":"Qwen/Qwen3-32B"}`,
+		Manifest:            `{"kind":"DynamoGraphDeployment","v":8}`,
+		PreflightJSON:       `{"fitsNow":true}`,
+		CapacityJSON:        `{"valid":true}`,
+		WorkloadJSON:        `{"inputTokens":1024}`,
+		CandidatesJSON:      `[{"id":"c1"}]`,
+		SelectedCandidateID: "c1",
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(30 * time.Minute),
+		UpdatedAt:           now.Format(time.RFC3339Nano),
+	}
+	if err := st.CreateDeploymentPlan(ctx, newPlan); err != nil {
+		t.Fatalf("CreateDeploymentPlan after v7->v8: %v", err)
+	}
+	tampered := newPlan
+	tampered.Status = "deploying"
+	tampered.DeploymentID = "dep-v7-seed"
+	tampered.Digest = "sha256:mutated"
+	tampered.Manifest = `{"mutated":true}`
+	tampered.RequestJSON = `{"mutated":true}`
+	tampered.UpdatedAt = now.Add(time.Minute).Format(time.RFC3339Nano)
+	if updated, err := st.UpdateDeploymentPlan(ctx, tampered); err != nil || !updated {
+		t.Fatalf("UpdateDeploymentPlan after v7->v8: updated=%v err=%v", updated, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded v8 store: %v", err)
+	}
+
+	reopened, err := NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen v8 store after v7 upgrade: %v", err)
+	}
+	defer reopened.Close()
+	if ver, err := reopened.SchemaVersion(ctx); err != nil || ver != 8 {
+		t.Fatalf("expected schema version 8 after reopen, got %d err=%v", ver, err)
+	}
+	gotNew, ok, err := reopened.GetDeploymentPlan(ctx, newPlan.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetDeploymentPlan pln-v8-new after reopen: ok=%v err=%v", ok, err)
+	}
+	if gotNew.Status != "deploying" || gotNew.DeploymentID != "dep-v7-seed" || gotNew.EstimateRunID != "est-v8" ||
+		gotNew.SelectedCandidateID != "c1" || gotNew.WorkloadJSON != `{"inputTokens":1024}` || gotNew.CandidatesJSON != `[{"id":"c1"}]` {
+		t.Fatalf("expected mutable v8 fields persisted after reopen, got %+v", gotNew)
+	}
+	if gotNew.Digest != newPlan.Digest || gotNew.Manifest != newPlan.Manifest || gotNew.RequestJSON != newPlan.RequestJSON {
+		t.Fatalf("immutable v8 snapshot fields changed after update/reopen: %+v", gotNew)
+	}
+}
+
+func TestDeploymentPlanStoreParity(t *testing.T) {
+	ctx := context.Background()
+	backends := []struct {
+		name string
+		open func(t *testing.T) Store
+	}{
+		{
+			name: "memory",
+			open: func(_ *testing.T) Store { return NewMemoryStore() },
+		},
+		{
+			name: "sqlite",
+			open: func(t *testing.T) Store {
+				st, err := NewSQLiteStore(ctx, filepath.Join(t.TempDir(), "parity.db"))
+				if err != nil {
+					t.Fatalf("NewSQLiteStore parity: %v", err)
+				}
+				return st
+			},
+		},
+	}
+
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			st := tc.open(t)
+			defer st.Close()
+
+			base := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+			p1 := DeploymentPlan{
+				ID:            "pln-p1",
+				ClusterID:     "cls-a",
+				Name:          "plan-one",
+				Digest:        "sha256:p1",
+				RequestJSON:   `{"model":"m1"}`,
+				Manifest:      `{"m":1}`,
+				PreflightJSON: `{"fitsNow":true}`,
+				CapacityJSON:  `{"valid":true}`,
+				CreatedAt:     base,
+				ExpiresAt:     base.Add(30 * time.Minute),
+			}
+			if err := st.CreateDeploymentPlan(ctx, p1); err != nil {
+				t.Fatalf("CreateDeploymentPlan p1: %v", err)
+			}
+			if err := st.CreateDeploymentPlan(ctx, p1); err == nil {
+				t.Fatal("expected duplicate plan ID error")
+			}
+			got1, ok, err := st.GetDeploymentPlan(ctx, p1.ID)
+			if err != nil || !ok || got1.Status != "planned" || got1.WorkloadJSON != "{}" || got1.CandidatesJSON != "[]" {
+				t.Fatalf("expected normalized defaults on p1, got ok=%v err=%v plan=%+v", ok, err, got1)
+			}
+
+			// Update missing returns false.
+			if updated, err := st.UpdateDeploymentPlan(ctx, DeploymentPlan{ID: "pln-missing", Status: "deploying"}); err != nil || updated {
+				t.Fatalf("expected false updating missing plan, got updated=%v err=%v", updated, err)
+			}
+
+			// Update mutable fields only; immutable fields stay untouched.
+			p1Update := DeploymentPlan{
+				ID:                  p1.ID,
+				ClusterID:           "cls-tampered",
+				Name:                "plan-one-renamed",
+				Status:              "deploying",
+				DeploymentID:        "dep-1",
+				EstimateRunID:       "est-1",
+				Digest:              "sha256:tampered",
+				RequestJSON:         `{"tampered":true}`,
+				Manifest:            `{"tampered":true}`,
+				PreflightJSON:       `{"tampered":true}`,
+				CapacityJSON:        `{"tampered":true}`,
+				WorkloadJSON:        `{"inputTokens":128}`,
+				CandidatesJSON:      `[{"id":"cand-a"}]`,
+				SelectedCandidateID: "cand-a",
+				CreatedAt:           base.Add(99 * time.Hour),
+				ExpiresAt:           base.Add(100 * time.Hour),
+				UpdatedAt:           base.Add(time.Minute).Format(time.RFC3339Nano),
+			}
+			if updated, err := st.UpdateDeploymentPlan(ctx, p1Update); err != nil || !updated {
+				t.Fatalf("UpdateDeploymentPlan p1: updated=%v err=%v", updated, err)
+			}
+			after1, ok, err := st.GetDeploymentPlan(ctx, p1.ID)
+			if err != nil || !ok {
+				t.Fatalf("GetDeploymentPlan p1 after update: ok=%v err=%v", ok, err)
+			}
+			if after1.Name != "plan-one-renamed" || after1.Status != "deploying" || after1.DeploymentID != "dep-1" ||
+				after1.EstimateRunID != "est-1" || after1.WorkloadJSON != `{"inputTokens":128}` ||
+				after1.CandidatesJSON != `[{"id":"cand-a"}]` || after1.SelectedCandidateID != "cand-a" {
+				t.Fatalf("mutable fields mismatch: %+v", after1)
+			}
+			if after1.ClusterID != p1.ClusterID || after1.Digest != p1.Digest || after1.RequestJSON != p1.RequestJSON ||
+				after1.Manifest != p1.Manifest || after1.PreflightJSON != p1.PreflightJSON || after1.CapacityJSON != p1.CapacityJSON ||
+				!after1.CreatedAt.Equal(p1.CreatedAt) || !after1.ExpiresAt.Equal(p1.ExpiresAt) {
+				t.Fatalf("immutable fields were modified: got=%+v want=%+v", after1, p1)
+			}
+
+			// Seed additional plans across two clusters to verify ordering, filtering, default limit (50), explicit limit, and cap (200).
+			for i := 0; i < 60; i++ {
+				clsID := "cls-bulk"
+				if i == 59 {
+					clsID = "cls-a"
+				}
+				ts := base.Add(time.Duration(i+1) * time.Nanosecond)
+				if err := st.CreateDeploymentPlan(ctx, DeploymentPlan{
+					ID:        fmt.Sprintf("pln-bulk-%03d", i),
+					ClusterID: clsID,
+					Digest:    fmt.Sprintf("sha256:b%d", i),
+					CreatedAt: ts,
+					ExpiresAt: ts.Add(30 * time.Minute),
+				}); err != nil {
+					t.Fatalf("seed bulk plan %d: %v", i, err)
+				}
+			}
+
+			defaultList, err := st.ListDeploymentPlans(ctx, "", 0)
+			if err != nil || len(defaultList) != DefaultDeploymentPlanListLimit {
+				t.Fatalf("expected default limit %d, got len=%d err=%v", DefaultDeploymentPlanListLimit, len(defaultList), err)
+			}
+			if defaultList[0].ID != "pln-bulk-059" {
+				t.Fatalf("expected newest plan first, got %s", defaultList[0].ID)
+			}
+			clsAList, err := st.ListDeploymentPlans(ctx, "cls-a", 10)
+			if err != nil || len(clsAList) != 2 || clsAList[0].ID != "pln-bulk-059" || clsAList[1].ID != "pln-p1" {
+				t.Fatalf("unexpected cls-a filtered list: %+v err=%v", clsAList, err)
+			}
+			limited, err := st.ListDeploymentPlans(ctx, "", 3)
+			if err != nil || len(limited) != 3 {
+				t.Fatalf("expected limit=3, got len=%d err=%v", len(limited), err)
+			}
+			capped, err := st.ListDeploymentPlans(ctx, "", 500)
+			if err != nil || len(capped) != 61 {
+				t.Fatalf("expected capped list len=61, got len=%d err=%v", len(capped), err)
+			}
+
+			// Batch status lookup: empty, whitespace/duplicates, missing IDs, multi-ID lookup.
+			emptyRes, err := st.GetDeploymentStatusesByIDs(ctx, nil)
+			if err != nil || emptyRes == nil || len(emptyRes) != 0 {
+				t.Fatalf("expected empty non-nil status map, got %#v err=%v", emptyRes, err)
+			}
+			_ = st.SaveDeployment(ctx, DeploymentRecord{ID: "dep-1", Status: "ready", CreatedAt: base})
+			_ = st.SaveDeployment(ctx, DeploymentRecord{ID: "dep-2", Status: "failed", CreatedAt: base})
+			batch, err := st.GetDeploymentStatusesByIDs(ctx, []string{"", " dep-1 ", "dep-1", "dep-2", "dep-gone"})
+			if err != nil || len(batch) != 2 || batch["dep-1"] != "ready" || batch["dep-2"] != "failed" {
+				t.Fatalf("unexpected batch statuses: %+v err=%v", batch, err)
+			}
+		})
 	}
 }

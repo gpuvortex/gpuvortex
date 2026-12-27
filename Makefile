@@ -97,7 +97,7 @@ check-mcp-stdio: build-api ## Verify MCP stdio JSON-RPC 2.0 handshake and profil
 	printf '%s\n' \
 		'import json, os, subprocess, sys' \
 		'bin_path, tmpdir = sys.argv[1], sys.argv[2]' \
-		'core_required = {"server_info", "cluster_list", "deployment_list"}' \
+		'core_required = {"server_info", "cluster_list", "deployment_list", "deployment_plan_list", "deployment_plan_get"}' \
 		'non_core = {' \
 		'    "storage_volume_list", "storage_volume_create", "storage_volume_scan",' \
 		'    "model_cache_create", "model_cache_delete",' \
@@ -137,19 +137,19 @@ check-mcp-stdio: build-api ## Verify MCP stdio JSON-RPC 2.0 handshake and profil
 		'        raise SystemExit(f"{label}: expected {expected_count} tools, got {count}: {list_resp!r}")' \
 		'    names = {tool["name"] for tool in tools}' \
 		'    return names' \
-		'core_names = run_case("default core", None, 13)' \
+		'core_names = run_case("default core", None, 15)' \
 		'if not core_required.issubset(core_names):' \
 		'    raise SystemExit(f"default core: missing required core tools: {sorted(core_required - core_names)}")' \
 		'if not core_names.isdisjoint(non_core):' \
 		'    raise SystemExit(f"default core: unexpected non-core tools: {sorted(core_names & non_core)}")' \
-		'print("  MCP stdio smoke OK: default core (13 tools)")' \
-		'all_names = run_case("all 4 profiles", "core,storage,estimate,simulation", 26)' \
+		'print("  MCP stdio smoke OK: default core (15 tools)")' \
+		'all_names = run_case("all 4 profiles", "core,storage,estimate,simulation", 28)' \
 		'expected_subset = core_required | non_core' \
 		'if not expected_subset.issubset(all_names):' \
 		'    raise SystemExit(f"all 4 profiles: missing expected tools: {sorted(expected_subset - all_names)}")' \
 		'if not (core_names < all_names):' \
 		'    raise SystemExit("all 4 profiles: expected strict superset of default core tools")' \
-		'print("  MCP stdio smoke OK: all 4 profiles (26 tools)")' \
+		'print("  MCP stdio smoke OK: all 4 profiles (28 tools)")' \
 		| python3 - "./$(BINARY)" "$$tmpdir"
 
 release: vet test build release-build release-checksums check-size ## Run full checks and build v0.2.0 release artifacts

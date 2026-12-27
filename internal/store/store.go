@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,17 +58,31 @@ type AutoscalingConfig struct {
 	TargetValue  float64 `json:"targetValue,omitempty"`
 }
 
+// Default and maximum limits applied to ListDeploymentPlans queries.
+const (
+	DefaultDeploymentPlanListLimit = 50
+	MaxDeploymentPlanListLimit     = 200
+)
+
 // DeploymentPlan persists a frozen, digest-pinned deployment plan before execution.
 type DeploymentPlan struct {
-	ID            string    `json:"id"`
-	ClusterID     string    `json:"clusterId"`
-	Digest        string    `json:"digest"`
-	RequestJSON   string    `json:"requestJson"`
-	Manifest      string    `json:"manifest"`
-	PreflightJSON string    `json:"preflightJson"`
-	CapacityJSON  string    `json:"capacityJson"`
-	CreatedAt     time.Time `json:"createdAt"`
-	ExpiresAt     time.Time `json:"expiresAt"`
+	ID                  string    `json:"id"`
+	ClusterID           string    `json:"clusterId"`
+	Name                string    `json:"name,omitempty"`
+	Status              string    `json:"status"`
+	DeploymentID        string    `json:"deploymentId,omitempty"`
+	EstimateRunID       string    `json:"estimateRunId,omitempty"`
+	Digest              string    `json:"digest"`
+	RequestJSON         string    `json:"requestJson"`
+	Manifest            string    `json:"manifest"`
+	PreflightJSON       string    `json:"preflightJson"`
+	CapacityJSON        string    `json:"capacityJson"`
+	WorkloadJSON        string    `json:"workloadJson,omitempty"`
+	CandidatesJSON      string    `json:"candidatesJson,omitempty"`
+	SelectedCandidateID string    `json:"selectedCandidateId,omitempty"`
+	CreatedAt           time.Time `json:"createdAt"`
+	ExpiresAt           time.Time `json:"expiresAt"`
+	UpdatedAt           string    `json:"updatedAt,omitempty"`
 }
 
 // DeploymentRecord persists a rendered and applied DynamoGraphDeployment.
@@ -211,6 +226,9 @@ type Store interface {
 
 	CreateDeploymentPlan(ctx context.Context, p DeploymentPlan) error
 	GetDeploymentPlan(ctx context.Context, id string) (DeploymentPlan, bool, error)
+	ListDeploymentPlans(ctx context.Context, clusterID string, limit int) ([]DeploymentPlan, error)
+	UpdateDeploymentPlan(ctx context.Context, p DeploymentPlan) (bool, error)
+	GetDeploymentStatusesByIDs(ctx context.Context, ids []string) (map[string]string, error)
 
 	ListVolumes(ctx context.Context) ([]VolumeRecord, error)
 	GetVolume(ctx context.Context, id string) (VolumeRecord, bool, error)
@@ -350,7 +368,10 @@ func (s *MemoryStore) DeleteDeployment(_ context.Context, id string) (bool, erro
 func (s *MemoryStore) CreateDeploymentPlan(_ context.Context, p DeploymentPlan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.plans[p.ID] = p
+	if _, exists := s.plans[p.ID]; exists {
+		return fmt.Errorf("deployment plan id %q already exists", p.ID)
+	}
+	s.plans[p.ID] = cloneDeploymentPlan(p)
 	return nil
 }
 
@@ -358,7 +379,66 @@ func (s *MemoryStore) GetDeploymentPlan(_ context.Context, id string) (Deploymen
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p, ok := s.plans[id]
-	return p, ok, nil
+	if !ok {
+		return DeploymentPlan{}, false, nil
+	}
+	return cloneDeploymentPlan(p), true, nil
+}
+
+func (s *MemoryStore) ListDeploymentPlans(_ context.Context, clusterID string, limit int) ([]DeploymentPlan, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	filter := strings.TrimSpace(clusterID)
+	limit = normalizeDeploymentPlanLimit(limit)
+	out := make([]DeploymentPlan, 0, len(s.plans))
+	for _, p := range s.plans {
+		if filter != "" && p.ClusterID != filter {
+			continue
+		}
+		out = append(out, cloneDeploymentPlan(p))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) UpdateDeploymentPlan(_ context.Context, p DeploymentPlan) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.plans[p.ID]
+	if !ok {
+		return false, nil
+	}
+	norm := cloneDeploymentPlan(p)
+	existing.Name = norm.Name
+	existing.Status = norm.Status
+	existing.DeploymentID = norm.DeploymentID
+	existing.EstimateRunID = norm.EstimateRunID
+	existing.WorkloadJSON = norm.WorkloadJSON
+	existing.CandidatesJSON = norm.CandidatesJSON
+	existing.SelectedCandidateID = norm.SelectedCandidateID
+	existing.UpdatedAt = norm.UpdatedAt
+	s.plans[p.ID] = existing
+	return true, nil
+}
+
+func (s *MemoryStore) GetDeploymentStatusesByIDs(_ context.Context, ids []string) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string)
+	for _, id := range dedupeNonEmptyStrings(ids) {
+		if d, ok := s.deployments[id]; ok {
+			out[id] = d.Status
+		}
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) ListVolumes(_ context.Context) ([]VolumeRecord, error) {
@@ -668,6 +748,49 @@ func cloneNodeSummary(s k8s.ClusterNodeSummary) k8s.ClusterNodeSummary {
 		s.Warnings = []string{}
 	}
 	return s
+}
+
+func normalizeDeploymentPlanLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultDeploymentPlanListLimit
+	}
+	if limit > MaxDeploymentPlanListLimit {
+		return MaxDeploymentPlanListLimit
+	}
+	return limit
+}
+
+func dedupeNonEmptyStrings(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func cloneDeploymentPlan(p DeploymentPlan) DeploymentPlan {
+	if strings.TrimSpace(p.Status) == "" {
+		p.Status = "planned"
+	}
+	if strings.TrimSpace(p.WorkloadJSON) == "" {
+		p.WorkloadJSON = "{}"
+	}
+	if strings.TrimSpace(p.CandidatesJSON) == "" {
+		p.CandidatesJSON = "[]"
+	}
+	return p
 }
 
 func cloneDeployment(d DeploymentRecord) DeploymentRecord {

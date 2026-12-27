@@ -135,6 +135,8 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 		"placement_probe",
 		"deployment_list",
 		"deployment_plan",
+		"deployment_plan_list",
+		"deployment_plan_get",
 		"deployment_create",
 		"deployment_get",
 		"deployment_diagnose",
@@ -191,6 +193,15 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 	}
 	if !coreMap["cluster_list"].Annotations.ReadOnlyHint || !coreMap["cluster_list"].Annotations.IdempotentHint {
 		t.Fatal("cluster_list must set readOnlyHint=true and idempotentHint=true")
+	}
+	if len(coreList.Tools) != 15 {
+		t.Fatalf("expected 15 core tools, got %d", len(coreList.Tools))
+	}
+	if !coreMap["deployment_plan_list"].Annotations.ReadOnlyHint || !coreMap["deployment_plan_list"].Annotations.IdempotentHint || coreMap["deployment_plan_list"].Annotations.DestructiveHint || coreMap["deployment_plan_list"].Annotations.OpenWorldHint {
+		t.Fatalf("unexpected deployment_plan_list annotations: %+v", coreMap["deployment_plan_list"].Annotations)
+	}
+	if !coreMap["deployment_plan_get"].Annotations.ReadOnlyHint || !coreMap["deployment_plan_get"].Annotations.IdempotentHint || coreMap["deployment_plan_get"].Annotations.DestructiveHint || coreMap["deployment_plan_get"].Annotations.OpenWorldHint {
+		t.Fatalf("unexpected deployment_plan_get annotations: %+v", coreMap["deployment_plan_get"].Annotations)
 	}
 	if !coreMap["deployment_get"].Annotations.ReadOnlyHint {
 		t.Fatal("deployment_get must set readOnlyHint=true")
@@ -883,5 +894,137 @@ func TestStorageToolsProfileGatingAllowlistScanAndModelCache(t *testing.T) {
 	}
 	if _, volStillExists, _ := env.store.GetVolume(context.Background(), nfsVolID); !volStillExists {
 		t.Fatal("model_cache_delete must never delete backing volume")
+	}
+}
+
+func TestDeploymentPlanMCPTools(t *testing.T) {
+	env := newFullTestEnv(t, []string{"core"}, nil)
+	ctx := context.Background()
+
+	// Seed a second cluster to verify filtering.
+	_ = env.store.SaveCluster(ctx, store.ClusterRecord{ID: "cls-second", Name: "second-cluster", Ready: true})
+
+	// Create a saved plan with estimate metadata via deployment_plan.
+	planRes, planPayload := callTool(t, env.srv, "deployment_plan", map[string]any{
+		"name":                  "mcp-saved-plan",
+		"cluster_id":            env.clsID,
+		"model":                 "Qwen/Qwen3-8B",
+		"preset":                "dynamo-disagg",
+		"engine":                "vllm",
+		"estimate_run_id":       "est-mcp-1",
+		"workload":              map[string]any{"inputTokens": 512, "outputTokens": 128},
+		"candidates":            []map[string]any{{"id": "cand-mcp-1", "preset": "dynamo-disagg"}},
+		"selected_candidate_id": "cand-mcp-1",
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 1, "tensor_parallel_size": 2},
+			"decode":  map[string]any{"replicas": 1, "tensor_parallel_size": 2},
+		},
+	})
+	if planRes.IsError {
+		t.Fatalf("deployment_plan failed: %+v", planPayload)
+	}
+	planID := planPayload["plan_id"].(string)
+	planDigest := planPayload["plan_digest"].(string)
+	if planPayload["status"] != "planned" || planPayload["estimate_run_id"] != "est-mcp-1" || planPayload["selected_candidate_id"] != "cand-mcp-1" {
+		t.Fatalf("unexpected deployment_plan metadata response: %+v", planPayload)
+	}
+
+	// Seed an expired plan on the second cluster.
+	_ = env.store.CreateDeploymentPlan(ctx, store.DeploymentPlan{
+		ID:        "pln-mcp-expired",
+		ClusterID: "cls-second",
+		Name:      "expired-plan",
+		Digest:    "sha256:exp",
+		Manifest:  `{"kind":"DynamoGraphDeployment"}`,
+		CreatedAt: time.Now().UTC().Add(-2 * time.Hour),
+		ExpiresAt: time.Now().UTC().Add(-1 * time.Hour),
+	})
+
+	// deployment_plan_list omits manifest, filters by cluster_id, respects limit, never leaks kubeconfig.
+	listRes, listPayload := callTool(t, env.srv, "deployment_plan_list", map[string]any{"cluster_id": env.clsID, "limit": 5})
+	if listRes.IsError || listPayload["count"] != float64(1) {
+		t.Fatalf("unexpected deployment_plan_list: %+v", listPayload)
+	}
+	if strings.Contains(listRes.Content[0].Text, `"manifest"`) || strings.Contains(listRes.Content[0].Text, "super-secret-kubeconfig-value") {
+		t.Fatalf("deployment_plan_list leaked manifest or kubeconfig: %s", listRes.Content[0].Text)
+	}
+	items := listPayload["items"].([]any)
+	first := items[0].(map[string]any)
+	if first["id"] != planID || first["status"] != "planned" || first["isTerminal"] != false {
+		t.Fatalf("unexpected listed plan item: %+v", first)
+	}
+
+	// deployment_plan_get rejects unknown include value and missing plan ID.
+	badIncRes, badInc := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": planID, "include": []string{"secrets"}})
+	if !badIncRes.IsError || badInc["code"] != "invalid_argument" || badInc["field"] != "include" {
+		t.Fatalf("expected invalid_argument on include, got %+v", badInc)
+	}
+	missRes, miss := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": "pln-does-not-exist"})
+	if !missRes.IsError || miss["code"] != "deployment_plan_not_found" {
+		t.Fatalf("expected deployment_plan_not_found, got %+v", miss)
+	}
+
+	// Compact get omits manifest; expanded get includes sanitized manifest.
+	compactRes, compact := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": planID})
+	if compactRes.IsError {
+		t.Fatalf("deployment_plan_get compact failed: %+v", compact)
+	}
+	if _, hasManifest := compact["manifest"]; hasManifest {
+		t.Fatalf("compact deployment_plan_get must omit manifest: %+v", compact)
+	}
+	if compact["status"] != "planned" || compact["estimateRunId"] != "est-mcp-1" || compact["selectedCandidateId"] != "cand-mcp-1" {
+		t.Fatalf("unexpected compact plan payload: %+v", compact)
+	}
+
+	expRes, expanded := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": planID, "include": []string{"manifest"}})
+	if expRes.IsError {
+		t.Fatalf("deployment_plan_get expanded failed: %+v", expanded)
+	}
+	origManifest, hasManifest := expanded["manifest"].(string)
+	if !hasManifest || !strings.Contains(origManifest, "DynamoGraphDeployment") {
+		t.Fatalf("expected rendered manifest in expanded plan get, got %+v", expanded)
+	}
+
+	// Consume plan -> get projects succeeded / ready / isTerminal=true with frozen snapshot unchanged.
+	createRes, created := callTool(t, env.srv, "deployment_create", map[string]any{
+		"cluster_id":      env.clsID,
+		"plan_id":         planID,
+		"expected_digest": planDigest,
+	})
+	if createRes.IsError {
+		t.Fatalf("deployment_create from plan failed: %+v", created)
+	}
+	depID := created["id"].(string)
+
+	afterDeployRes, afterDeploy := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": planID, "include": []string{"manifest"}})
+	if afterDeployRes.IsError || afterDeploy["status"] != "succeeded" || afterDeploy["deploymentStatus"] != "ready" || afterDeploy["deploymentId"] != depID || afterDeploy["isTerminal"] != true {
+		t.Fatalf("unexpected plan projection after deploy: %+v", afterDeploy)
+	}
+	if afterDeploy["digest"] != planDigest || afterDeploy["manifest"] != origManifest {
+		t.Fatalf("frozen digest/manifest mutated after deploy")
+	}
+
+	// Delete deployment -> get projects deleted / isTerminal=true.
+	delRes, _ := callTool(t, env.srv, "deployment_delete", map[string]any{"deployment_id": depID})
+	if delRes.IsError {
+		t.Fatal("deployment_delete failed")
+	}
+	afterDelRes, afterDel := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": planID})
+	if afterDelRes.IsError || afterDel["status"] != "deleted" || afterDel["isTerminal"] != true {
+		t.Fatalf("unexpected plan projection after delete: %+v", afterDel)
+	}
+
+	// Expired plan remains viewable via get, never deployable without fresh plan.
+	expGetRes, expGet := callTool(t, env.srv, "deployment_plan_get", map[string]any{"plan_id": "pln-mcp-expired"})
+	if expGetRes.IsError || expGet["status"] != "expired" || expGet["isTerminal"] != true {
+		t.Fatalf("unexpected expired plan get: %+v", expGet)
+	}
+	staleRes, stale := callTool(t, env.srv, "deployment_create", map[string]any{
+		"cluster_id":      "cls-second",
+		"plan_id":         "pln-mcp-expired",
+		"expected_digest": "sha256:exp",
+	})
+	if !staleRes.IsError || stale["code"] != "plan_stale" {
+		t.Fatalf("expected plan_stale creating from expired plan, got %+v", stale)
 	}
 }

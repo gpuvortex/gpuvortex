@@ -183,6 +183,20 @@ func NewRouterWithOptions(
 	protected.HandleFunc("DELETE /api/v1/simulations/{id}", simHandler.Delete)
 	protected.HandleFunc("POST /api/v1/evaluations/compare", evalHandler.Compare)
 
+	// Route /api/v1/deployments/plans* on a separate mux because plans/{id} conflicts
+	// with {id}/status, {id}/runtime-config, {id}/diagnose, and {id}/logs in Go 1.22+ ServeMux.
+	planMux := http.NewServeMux()
+	planMux.HandleFunc("GET /api/v1/deployments/plans", deployments.ListPlans)
+	planMux.HandleFunc("GET /api/v1/deployments/plans/{id}", deployments.GetPlan)
+
+	protectedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/deployments/plans" || strings.HasPrefix(r.URL.Path, "/api/v1/deployments/plans/") {
+			planMux.ServeHTTP(w, r)
+			return
+		}
+		protected.ServeHTTP(w, r)
+	})
+
 	root := http.NewServeMux()
 	root.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{
@@ -191,7 +205,7 @@ func NewRouterWithOptions(
 		})
 	})
 	root.HandleFunc("POST /api/v1/auth/login", authSvc.HandleLogin)
-	root.Handle("/api/v1/", authSvc.RequireAdmin(protected))
+	root.Handle("/api/v1/", authSvc.RequireAdmin(protectedHandler))
 	root.Handle("/api/mcp", authSvc.RequireAdmin(mcpSrv.HTTPHandler()))
 
 	if cfg.StaticDir != "" {
