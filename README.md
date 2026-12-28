@@ -88,7 +88,7 @@ Instead of bundling heavy multi-tenant SaaS layers, Python daemons, or external 
 | **Cross-namespace storage** | `gpuvortex-storage` hosts volumes and `batch/v1` model-cache Jobs. When `modelCacheVolumeId` is set, `RenderDynamoGraph` sets `HF_HOME`, records `gpuvortex.ai/model-cache-volume` / `gpuvortex.ai/model-cache-namespace: gpuvortex-storage`, mounts `hostPath` (`DirectoryOrCreate`) for `local-disk`, and renders `persistentVolumeClaim: { claimName: <vol.Name>, readOnly: true }` in the worker PodSpec inside `gpuvortex-run-*` for `pvc`/`nfs`. `KubeClient.ApplyManifest` does **not** automatically mirror/create PVCs in `gpuvortex-run-*`; because Kubernetes PVCs are namespace-scoped, operators using `pvc`/`nfs` mounts must ensure a matching PVC exists in the workload namespace (or use `local-disk`). |
 | **AISimulate (`0.13.0`)** | Requires Python `>=3.10,<3.14` and `aisimulate==0.13.0` via `services/aisimulate-bridge/` (`http` or `subprocess` mode). Returns `unavailable` (zero heuristic fallback) if unconfigured/unreachable; defaults to `stub` mode for local evaluation. |
 | **AIPerf (`0.14.0`)** | `incluster` mode runs `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` Pods against a live cluster deployment; per-role hardware/DCGM telemetry and clock-skew detection require `GPUVORTEX_PROMETHEUS_URL` pointing to Prometheus + DCGM. Defaults to `stub` mode locally. |
-| **Packaging** | Ships 6 raw Kubernetes manifests under `deploy/k8s/` (including optional `05-aisimulate-sidecar.yaml`). **No Helm chart** and **no public GHCR container images** are published yet — build container images locally from `Dockerfile` and `services/aisimulate-bridge/Dockerfile`. |
+| **Packaging** | Ships 6 raw Kubernetes manifests under `deploy/k8s/` (including optional `05-aisimulate-sidecar.yaml`) plus the multi-arch (`linux/amd64`, `linux/arm64`) GHCR release workflow (`.github/workflows/release-images.yml`) for `ghcr.io/gpuvortex/gpuvortex` and `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge`. Images are published from `v*` tags or manual `workflow_dispatch` runs (first publish occurs on the next tagged release or manual dispatch, with GHCR package visibility set to **Public**). **No Helm chart** is published yet. |
 | **UI embedding** | The standalone Go binary does **not** embed `web/dist` (only the offline report HTML template uses `//go:embed`). Pair release binaries with `gpuvortex-v0.2.0-web-dist.tar.gz` + `GPUVORTEX_STATIC_DIR=web/dist`, or use the multi-stage `Dockerfile` (pre-bundled at `/srv/web`). |
 
 ---
@@ -172,7 +172,19 @@ flowchart LR
 
 ## Quickstart (`v0.2.0`)
 
-### Option A: Download Prebuilt `v0.2.0` Static Binary + Signal UI Bundle (`< 50 MB`)
+### Option A: One-Line Docker Run (GHCR Multi-Arch — Signal UI Included)
+
+```bash
+docker run -d --name gpuvortex -p 8080:8080 -v gpuvortex-data:/var/lib/gpuvortex -e GPUVORTEX_ADMIN_PASSWORD='<strong-password>' -e GPUVORTEX_SQLITE_PATH=/var/lib/gpuvortex/gpuvortex.db ghcr.io/gpuvortex/gpuvortex:latest
+```
+
+This image pre-bundles `web/dist` at `/srv/web` (`ENV GPUVORTEX_STATIC_DIR=/srv/web`), persists pure-Go SQLite state in the `gpuvortex-data` volume (setting `GPUVORTEX_SQLITE_PATH` auto-enables `sqlite` mode per [`internal/config/config.go`](internal/config/config.go)), and defaults to local `--k8s-mode=stub`. Optionally add `-e GPUVORTEX_SESSION_SECRET="$(openssl rand -hex 32)"` to keep login tokens valid across container restarts.
+
+- **Pinned tags & optional sidecar**: Pin production deployments with `:vX.Y.Z` (e.g. `ghcr.io/gpuvortex/gpuvortex:v0.2.0`). The optional AISimulate `0.13.0` sidecar image is `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:latest` (or `:vX.Y.Z`), serving `127.0.0.1:8090` when enabled with `GPUVORTEX_AISIMULATE_MODE=http` and `GPUVORTEX_AISIMULATE_URL=http://127.0.0.1:8090`.
+- **Release status**: Multi-arch (`linux/amd64`, `linux/arm64`) images are built and published by [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) on `v*` git tags or manual `workflow_dispatch` runs — the first public publish occurs on the next tagged release or manual dispatch (and GHCR package visibility must be set to **Public** in GitHub Packages settings). You can always build locally from [`Dockerfile`](Dockerfile): `docker build -t gpuvortex:v0.2.0 .`.
+- **Restricted networks / mainland China**: If `ghcr.io` is slow or unreachable, configure your own Docker daemon proxy (`HTTP_PROXY`/`HTTPS_PROXY`) or `registry-mirrors`, pull once on a connected host and re-tag/push into your internal Harbor/private registry, or use the prebuilt GitHub Releases static binary + `web-dist` bundle below (Option B).
+
+### Option B: Download Prebuilt `v0.2.0` Static Binary + Signal UI Bundle (`< 50 MB`)
 
 Prebuilt `CGO_ENABLED=0` static binaries (`~46–48 MiB` / `48.4–49.8 MB`, `< 50 MB`) for `linux/amd64`, `linux/arm64`, and `darwin/arm64`, plus `gpuvortex-v0.2.0-web-dist.tar.gz` (`~129 KB`) and `SHA256SUMS`, are published on the [`v0.2.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.2.0):
 
@@ -195,17 +207,6 @@ GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist \
 
 > **Note:** Running the binary without `GPUVORTEX_STATIC_DIR` (or `--static-dir`) exposes the headless REST API (`/api/v1/*`) and MCP endpoint (`POST /api/mcp`) only.
 
-### Option B: Run with Multi-Stage Docker (`Dockerfile`) — Signal UI Included
-
-No public GHCR image is published yet; build and run locally from the multi-stage [`Dockerfile`](Dockerfile) (pre-bundles `web/dist` at `/srv/web` with `ENV GPUVORTEX_STATIC_DIR=/srv/web`):
-
-```bash
-docker build -t gpuvortex:v0.2.0 .
-docker run --rm -p 8080:8080 \
-  -e GPUVORTEX_ADMIN_PASSWORD=admin \
-  gpuvortex:v0.2.0
-```
-
 ### Option C: Build from Source (`Go 1.23+` & `Node.js 20+`)
 
 ```bash
@@ -218,7 +219,7 @@ make build
 GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex --k8s-mode=stub
 ```
 
-Open **`http://localhost:8080/`** and sign in with `admin` / `admin` (or your `GPUVORTEX_ADMIN_PASSWORD`). Verify health:
+Open **`http://localhost:8080/`** and sign in with `admin` / your `GPUVORTEX_ADMIN_PASSWORD` (defaults to `admin` if unset). Verify health:
 
 ```bash
 curl -s http://localhost:8080/api/v1/health
@@ -278,17 +279,22 @@ GPUVORTEX_ADMIN_PASSWORD=admin make dev-api
 make dev-web
 ```
 
-### 2. Multi-Stage Docker Image (`Dockerfile`)
+### 2. Multi-Stage Docker Image (`Dockerfile` & GHCR)
+
+Use the published multi-arch GHCR image (`ghcr.io/gpuvortex/gpuvortex:latest` or pinned `:vX.Y.Z`, plus optional `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:vX.Y.Z` once released via `.github/workflows/release-images.yml`), or build locally from [`Dockerfile`](Dockerfile):
 
 ```bash
-docker build -t gpuvortex:v0.2.0 .
+# Option 1: Run from GHCR (available after the next v* tag or manual release dispatch)
 docker run --rm -p 8080:8080 \
   -e GPUVORTEX_ADMIN_PASSWORD="change-me" \
   -e GPUVORTEX_SESSION_SECRET="$(openssl rand -hex 32)" \
   -e GPUVORTEX_STORE_MODE=sqlite \
   -e GPUVORTEX_SQLITE_PATH=/var/lib/gpuvortex/gpuvortex.db \
   -v gpuvortex-data:/var/lib/gpuvortex \
-  gpuvortex:v0.2.0
+  ghcr.io/gpuvortex/gpuvortex:latest
+
+# Option 2: Build locally from source
+docker build -t gpuvortex:v0.2.0 .
 ```
 
 ### 3. Docker Compose (`docker-compose.yaml`)
@@ -302,7 +308,7 @@ docker compose up -d --build
 
 ### 4. Kubernetes (`deploy/k8s/`)
 
-Applies raw manifests into `gpuvortex-system` and `gpuvortex-storage` with scoped RBAC (`ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`), a `1Gi` `ReadWriteOnce` PVC (`gpuvortex-state`) for SQLite, `GPUVORTEX_K8S_MODE=kube`, and `/api/v1/health` probes. No Helm chart or public GHCR image exists yet — build/push `gpuvortex:v0.2.0` (and optionally `gpuvortex-aisimulate-bridge:v0.2.0` from `services/aisimulate-bridge/Dockerfile`) to your registry and update the `image:` fields in `03-deployment.yaml` and `05-aisimulate-sidecar.yaml`:
+Applies raw manifests into `gpuvortex-system` and `gpuvortex-storage` with scoped RBAC (`ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`), a `1Gi` `ReadWriteOnce` PVC (`gpuvortex-state`) for SQLite, `GPUVORTEX_K8S_MODE=kube`, and `/api/v1/health` probes. No Helm chart exists yet. `03-deployment.yaml` and `05-aisimulate-sidecar.yaml` reference `ghcr.io/gpuvortex/gpuvortex:v0.2.0` and `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:v0.2.0`; once published via `.github/workflows/release-images.yml` (next `v*` tag or manual dispatch with Public GHCR visibility), clusters can pull directly, or you can mirror/build into your internal registry and adjust `image:`:
 
 ```bash
 kubectl apply -f deploy/k8s/00-namespace.yaml
@@ -432,6 +438,7 @@ GPUVortex ships with the **Signal UI** design system ([`docs/design/signal-ui.md
 
 ```text
 gpuvortex/
+├── .github/workflows/           # ci.yml & multi-arch GHCR release-images.yml
 ├── cmd/gpuvortex/               # HTTP server + `gpuvortex mcp` stdio entrypoint & tests
 ├── internal/
 │   ├── auth/                    # Single-admin HMAC sessions & revocable gv-tok-* API tokens
@@ -478,7 +485,7 @@ gpuvortex/
 ### Roadmap
 - ~~Live `client-go` implementation of `k8s.ClusterClient` & pure-Go SQLite persistence~~ (shipped in `v0.1.0`)
 - ~~Per-role P/D orchestration, capacity/plan gates, runtime-config diff, redacted diagnostics, real `batch/v1` cache Jobs, Lease namespace pool, AISimulate `0.13.0` Estimator, AIPerf `0.14.0` Evaluations & zero-LLM forensics, and built-in 26-tool MCP server~~ (shipped in `v0.2.0`)
-- Published multi-arch GHCR container images and Helm chart packaging
+- Helm chart packaging (multi-arch GHCR image release workflow shipped in `.github/workflows/release-images.yml`; published on next `v*` tag or manual dispatch)
 - Automatic cross-namespace PVC mirroring / CSI volume cloning for `gpuvortex-storage` → `gpuvortex-run-*`
 - Optional PostgreSQL persistence driver (`pgx`) and multi-replica control-plane HA
 

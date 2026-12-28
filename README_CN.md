@@ -88,7 +88,7 @@
 | **跨命名空间存储** | `gpuvortex-storage` 承载存储卷记录与 `batch/v1` 模型缓存 Job。指定 `modelCacheVolumeId` 时，`RenderDynamoGraph` 会设置 `HF_HOME` 与注解 `gpuvortex.ai/model-cache-volume` / `gpuvortex.ai/model-cache-namespace: gpuvortex-storage`；`local-disk` 挂载 `hostPath`（`DirectoryOrCreate`），`pvc`/`nfs` 在 `gpuvortex-run-*` Worker PodSpec 中渲染 `persistentVolumeClaim: { claimName: <vol.Name>, readOnly: true }`。`KubeClient.ApplyManifest` **不会**自动跨命名空间镜像/创建 PVC；因 K8s PVC 受限于命名空间作用域，使用 `pvc`/`nfs` 挂载时需自行在工作负载命名空间准备同名 PVC（或使用 `local-disk`）。 |
 | **AISimulate（`0.13.0`）** | 外部真实估算需 Python `>=3.10,<3.14` 与 `aisimulate==0.13.0`（`services/aisimulate-bridge/` 的 `http` 或 `subprocess` 模式）。未配置/不可达时返回 `unavailable`（零启发式兜底）；本地默认 `stub` 模式。 |
 | **AIPerf（`0.14.0`）** | `incluster` 模式会在目标命名空间拉起 `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` Pod，需真实集群与镜像拉取权限；分角色 DCGM 硬件指标与时钟偏移检查需配置 `GPUVORTEX_PROMETHEUS_URL`。本地默认 `stub` 模式。 |
-| **打包发布** | `deploy/k8s/` 提供 6 份原生 YAML 清单（含可选 `05-aisimulate-sidecar.yaml`）。目前**尚无 Helm Chart**，也**未发布公开 GHCR 容器镜像**——需通过 `Dockerfile` 与 `services/aisimulate-bridge/Dockerfile` 本地构建镜像。 |
+| **打包发布** | `deploy/k8s/` 提供 6 份原生 YAML 清单（含可选 `05-aisimulate-sidecar.yaml`），并内置多架构（`linux/amd64`、`linux/arm64`）GHCR 发布工作流（`.github/workflows/release-images.yml`），覆盖 `ghcr.io/gpuvortex/gpuvortex` 与 `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge`。镜像由 `v*` 标签或手动 `workflow_dispatch` 触发发布（首次公开镜像将在下一次标签发布或手动触发后生成，需在 GitHub Packages 中设为 **Public**）；目前**尚无 Helm Chart**。 |
 | **前端资源嵌入** | 独立 Go 二进制默认**不内嵌** `web/dist`（仅离线 HTML 报告模板使用 `//go:embed`）。使用预编译二进制时需搭配 `gpuvortex-v0.2.0-web-dist.tar.gz` 与 `GPUVORTEX_STATIC_DIR=web/dist`，或直接使用内置 `/srv/web` 的多阶段 `Dockerfile`。 |
 
 ---
@@ -172,7 +172,22 @@ flowchart LR
 
 ## 快速上手（`v0.2.0`）
 
-### 方式一：下载 `v0.2.0` 预编译静态二进制 + Signal UI 资源包（`< 50 MB`）
+### 方式一：一行 `docker run` 快速启动（GHCR 多架构镜像，内置 Signal UI）
+
+```bash
+docker run -d --name gpuvortex -p 8080:8080 -v gpuvortex-data:/var/lib/gpuvortex -e GPUVORTEX_ADMIN_PASSWORD='<strong-password>' -e GPUVORTEX_SQLITE_PATH=/var/lib/gpuvortex/gpuvortex.db ghcr.io/gpuvortex/gpuvortex:latest
+```
+
+镜像已将 `web/dist` 预置在 `/srv/web`（`ENV GPUVORTEX_STATIC_DIR=/srv/web`），通过挂载卷 `gpuvortex-data` 持久化纯 Go SQLite 状态（设置 `GPUVORTEX_SQLITE_PATH` 会按 [`internal/config/config.go`](internal/config/config.go) 自动启用 `sqlite` 模式），默认以本地 `--k8s-mode=stub` 启动。如需在容器重启后保持登录会话有效，可额外传入 `-e GPUVORTEX_SESSION_SECRET="$(openssl rand -hex 32)"`。
+
+- **固定版本标签与可选 sidecar**：生产环境建议使用固定版本标签（如 `ghcr.io/gpuvortex/gpuvortex:v0.2.0`）。可选的 AISimulate `0.13.0` sidecar 镜像为 `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:latest`（或 `:vX.Y.Z`），监听 `127.0.0.1:8090`，配合 `GPUVORTEX_AISIMULATE_MODE=http` 与 `GPUVORTEX_AISIMULATE_URL=http://127.0.0.1:8090` 使用。
+- **镜像发布状态**：多架构镜像（`linux/amd64`、`linux/arm64`）由 [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) 在推送 `v*` 标签或手动触发 `workflow_dispatch` 时构建发布——首次公开镜像将在下一次发布标签或手动触发后生成，并需组织管理员在 GitHub Packages 中确认包可见性为 **Public**。也可随时使用根目录 [`Dockerfile`](Dockerfile) 本地构建：`docker build -t gpuvortex:v0.2.0 .`。
+- **中国大陆 / 受限网络拉取建议**：如遇 `ghcr.io` 拉取缓慢或不可达，可按需选择：
+  - 为 Docker 守护进程配置自有代理（`HTTP_PROXY` / `HTTPS_PROXY`）或自有镜像加速（`/etc/docker/daemon.json` 中的 `registry-mirrors`）；
+  - 在可直连 `ghcr.io` 的跳板机拉取一次后，通过 `docker tag` / `docker push` 转存至企业内部 Harbor 或私有镜像仓库；
+  - 离线或无法访问镜像仓库时，可直接使用 GitHub Releases 的预编译静态单二进制 + `web-dist` 前端压缩包（见下方方式二）。
+
+### 方式二：下载 `v0.2.0` 预编译静态二进制 + Signal UI 资源包（`< 50 MB`）
 
 [`v0.2.0` Release](https://github.com/gpuvortex/gpuvortex/releases/tag/v0.2.0) 提供了 `linux/amd64`、`linux/arm64`、`darwin/arm64` 的 `CGO_ENABLED=0` 静态单二进制（约 `46–48 MiB` / `48.4–49.8 MB`，`< 50 MB`），以及 `gpuvortex-v0.2.0-web-dist.tar.gz`（约 `129 KB`）与 `SHA256SUMS`：
 
@@ -195,17 +210,6 @@ GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist \
 
 > **提示**：不传入 `GPUVORTEX_STATIC_DIR`（或 `--static-dir`）时，二进制仅提供无头 REST API（`/api/v1/*`）与 MCP 端点（`POST /api/mcp`）。
 
-### 方式二：使用多阶段 `Dockerfile` 运行（内置 Signal UI）
-
-目前尚未发布公开 GHCR 镜像，可通过多阶段 [`Dockerfile`](Dockerfile) 本地构建并运行（自动将 `web/dist` 打包至 `/srv/web` 并预置 `ENV GPUVORTEX_STATIC_DIR=/srv/web`）：
-
-```bash
-docker build -t gpuvortex:v0.2.0 .
-docker run --rm -p 8080:8080 \
-  -e GPUVORTEX_ADMIN_PASSWORD=admin \
-  gpuvortex:v0.2.0
-```
-
 ### 方式三：从源码编译（`Go 1.23+` & `Node.js 20+`）
 
 ```bash
@@ -218,7 +222,7 @@ make build
 GPUVORTEX_ADMIN_PASSWORD=admin GPUVORTEX_STATIC_DIR=web/dist ./bin/gpuvortex --k8s-mode=stub
 ```
 
-浏览器访问 **`http://localhost:8080/`**，使用 `admin` / `admin`（或你的 `GPUVORTEX_ADMIN_PASSWORD`）登录，或校验健康探针：
+浏览器访问 **`http://localhost:8080/`**，使用 `admin` / 你设置的 `GPUVORTEX_ADMIN_PASSWORD`（未设置时默认为 `admin`）登录，或校验健康探针：
 
 ```bash
 curl -s http://localhost:8080/api/v1/health
@@ -278,17 +282,22 @@ GPUVORTEX_ADMIN_PASSWORD=admin make dev-api
 make dev-web
 ```
 
-### 2. 多阶段 Docker 镜像（`Dockerfile`）
+### 2. 多阶段 Docker 镜像（`Dockerfile` 与 GHCR）
+
+可直接运行发布的多架构 GHCR 镜像（`ghcr.io/gpuvortex/gpuvortex:latest` 或固定版本 `:vX.Y.Z`，以及经 `.github/workflows/release-images.yml` 发布后的可选 `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:vX.Y.Z`），或基于 [`Dockerfile`](Dockerfile) 本地构建：
 
 ```bash
-docker build -t gpuvortex:v0.2.0 .
+# 方式一：从 GHCR 拉取运行（需等待下一次 v* 标签或手动发布触发）
 docker run --rm -p 8080:8080 \
   -e GPUVORTEX_ADMIN_PASSWORD="change-me" \
   -e GPUVORTEX_SESSION_SECRET="$(openssl rand -hex 32)" \
   -e GPUVORTEX_STORE_MODE=sqlite \
   -e GPUVORTEX_SQLITE_PATH=/var/lib/gpuvortex/gpuvortex.db \
   -v gpuvortex-data:/var/lib/gpuvortex \
-  gpuvortex:v0.2.0
+  ghcr.io/gpuvortex/gpuvortex:latest
+
+# 方式二：本地从源码构建
+docker build -t gpuvortex:v0.2.0 .
 ```
 
 ### 3. Docker Compose（`docker-compose.yaml`）
@@ -302,7 +311,7 @@ docker compose up -d --build
 
 ### 4. Kubernetes 原生清单（`deploy/k8s/`）
 
-部署到 `gpuvortex-system` 与 `gpuvortex-storage` 命名空间，包含最小权限 RBAC（`ServiceAccount`、`ClusterRole`、`ClusterRoleBinding`）、`1Gi` `ReadWriteOnce` PVC（`gpuvortex-state`）、`GPUVORTEX_K8S_MODE=kube` 及 `/api/v1/health` 探针。由于目前**尚无 Helm Chart 与公开 GHCR 镜像**，请先构建并推送 `gpuvortex:v0.2.0`（以及可选的 `services/aisimulate-bridge/Dockerfile`）至私有仓库并替换 `03-deployment.yaml` 与 `05-aisimulate-sidecar.yaml` 中的 `image:` 字段：
+部署到 `gpuvortex-system` 与 `gpuvortex-storage` 命名空间，包含最小权限 RBAC（`ServiceAccount`、`ClusterRole`、`ClusterRoleBinding`）、`1Gi` `ReadWriteOnce` PVC（`gpuvortex-state`）、`GPUVORTEX_K8S_MODE=kube` 及 `/api/v1/health` 探针。目前**尚无 Helm Chart**。`03-deployment.yaml` 与 `05-aisimulate-sidecar.yaml` 已引用 `ghcr.io/gpuvortex/gpuvortex:v0.2.0` 与 `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:v0.2.0`；在 `.github/workflows/release-images.yml` 完成首次标签或手动触发发布（并将 GHCR 包设为 Public）后可直接拉取，也可转存或本地构建至企业私有仓库并调整 `image:` 字段：
 
 ```bash
 kubectl apply -f deploy/k8s/00-namespace.yaml
@@ -431,6 +440,7 @@ kubectl patch deployment gpuvortex -n gpuvortex-system \
 
 ```text
 gpuvortex/
+├── .github/workflows/           # ci.yml 与多架构 GHCR release-images.yml
 ├── cmd/gpuvortex/               # HTTP 服务与 `gpuvortex mcp` stdio 入口及测试
 ├── internal/
 │   ├── auth/                    # 单管理员 HMAC 会话与可吊销 gv-tok-* API Token
@@ -477,7 +487,7 @@ gpuvortex/
 ### 路线图
 - ~~真实 `client-go` K8s 客户端与纯 Go SQLite 持久化~~（已在 `v0.1.0` 实现）
 - ~~分角色 P/D 编排、容量/计划门禁、运行时 diff、脱敏诊断、真实 `batch/v1` 缓存 Job、Lease 命名空间池、AISimulate `0.13.0` Estimator、AIPerf `0.14.0` Evaluations 与零 LLM 取证、内置 26 工具 MCP Server~~（已在 `v0.2.0` 实现）
-- 发布多架构公开 GHCR 镜像与 Helm Chart
+- Helm Chart 打包（多架构 GHCR 镜像发布工作流已就绪于 `.github/workflows/release-images.yml`，将在下一次 `v*` 标签或手动触发时发布）
 - 支持 `gpuvortex-storage` → `gpuvortex-run-*` 自动跨命名空间 PVC 镜像 / CSI 克隆
 - 增加可选 PostgreSQL（`pgx`）持久化驱动与多副本控制面 HA
 
