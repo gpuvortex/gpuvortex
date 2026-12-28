@@ -253,16 +253,16 @@ func estimateWorkloadSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"input_tokens":         map[string]any{"type": "integer", "minimum": 1},
-			"inputTokens":          map[string]any{"type": "integer", "minimum": 1},
-			"output_tokens":        map[string]any{"type": "integer", "minimum": 1},
-			"outputTokens":         map[string]any{"type": "integer", "minimum": 1},
-			"target_concurrency":   map[string]any{"type": "integer", "minimum": 1, "description": "Mutually exclusive with target_request_rate."},
+			"input_tokens":         map[string]any{"type": "integer", "minimum": 1, "description": "Synthetic default: 1024 when omitted."},
+			"inputTokens":          map[string]any{"type": "integer", "minimum": 1, "description": "Synthetic default: 1024 when omitted."},
+			"output_tokens":        map[string]any{"type": "integer", "minimum": 1, "description": "Synthetic default: 128 when omitted."},
+			"outputTokens":         map[string]any{"type": "integer", "minimum": 1, "description": "Synthetic default: 128 when omitted."},
+			"target_concurrency":   map[string]any{"type": "integer", "minimum": 1, "description": "Synthetic default: 10 when neither target_concurrency nor target_request_rate is set. Mutually exclusive with target_request_rate."},
 			"targetConcurrency":    map[string]any{"type": "integer", "minimum": 1},
 			"target_request_rate":  map[string]any{"type": "number", "description": "Requests per second; mutually exclusive with target_concurrency."},
 			"targetRequestRate":    map[string]any{"type": "number"},
-			"cached_prefix_tokens": map[string]any{"type": "integer", "minimum": 0},
-			"cachedPrefixTokens":   map[string]any{"type": "integer", "minimum": 0},
+			"cached_prefix_tokens": map[string]any{"type": "integer", "minimum": 0, "description": "Synthetic default: 0 when omitted."},
+			"cachedPrefixTokens":   map[string]any{"type": "integer", "minimum": 0, "description": "Synthetic default: 0 when omitted."},
 			"random_range_ratio":   map[string]any{"type": "number", "minimum": 0, "maximum": 1},
 			"randomRangeRatio":     map[string]any{"type": "number", "minimum": 0, "maximum": 1},
 			"seed":                 map[string]any{"type": "integer"},
@@ -376,7 +376,7 @@ func (s *Server) registerEstimateTools() {
 		Profile: ProfileEstimate,
 		Spec: ToolSpec{
 			Name:        "estimate_replay",
-			Description: "Run an AISimulate replay for a concrete Dynamo deployment topology and persist the estimate run history. Returns simulated metrics (not live cluster observations).",
+			Description: "Run an AISimulate replay for a concrete Dynamo deployment topology and persist the estimate run history. Applies synthetic workload defaults (inputTokens=1024, outputTokens=128, cachedPrefixTokens=0, targetConcurrency=10 when omitted) and returns simulated metrics (not live cluster observations).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -424,7 +424,7 @@ func (s *Server) registerEstimateTools() {
 		Profile: ProfileEstimate,
 		Spec: ToolSpec{
 			Name:        "estimate_recommend",
-			Description: "Search Dynamo-ready configurations via AISimulate to meet workload and SLA targets and persist the run history. Returns simulated recommendations (not live cluster observations).",
+			Description: "Search Dynamo-ready configurations via AISimulate to meet workload and SLA targets and persist the run history. Supports joint_search across dynamo-agg, dynamo-kv-router, and dynamo-disagg (plus optional vllm CPU KV offload), validate_adaptations replay re-verification, synthetic defaults (inputTokens=1024, outputTokens=128, cachedPrefixTokens=0, targetConcurrency=10, maxTotalGpus=32 capped to cluster healthy GPUs when cluster_id is set), and returns score, scoreSource, establishedOptimizations, selectionReason, alternativeReason, excludedCandidates, and defaultsApplied (simulated estimates, never heuristic fallbacks or unverified drafts).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -438,7 +438,7 @@ func (s *Server) registerEstimateTools() {
 					"model_params_billions": map[string]any{"type": "number", "minimum": 0},
 					"modelParamsBillions":   map[string]any{"type": "number", "minimum": 0},
 					"objective":             map[string]any{"type": "string", "enum": []string{"find_configuration", "find_capacity"}},
-					"strategy":              map[string]any{"type": "string", "enum": []string{"pareto", "min_gpus"}},
+					"strategy":              map[string]any{"type": "string", "enum": []string{"pareto", "min_gpus", "throughput_per_gpu", "e2e_latency", "throughput"}},
 					"preset":                map[string]any{"type": "string", "enum": []string{"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"}},
 					"engine":                map[string]any{"type": "string", "enum": []string{"vllm", "sglang", "trtllm"}},
 					"engine_version":        map[string]any{"type": "string"},
@@ -492,8 +492,12 @@ func (s *Server) registerEstimateTools() {
 						},
 						"additionalProperties": false,
 					},
-					"max_candidates": map[string]any{"type": "integer", "minimum": 0},
-					"maxCandidates":  map[string]any{"type": "integer", "minimum": 0},
+					"max_candidates":       map[string]any{"type": "integer", "minimum": 0},
+					"maxCandidates":        map[string]any{"type": "integer", "minimum": 0},
+					"joint_search":         map[string]any{"type": "boolean", "description": "Search jointly across dynamo-agg, dynamo-kv-router, and dynamo-disagg plus optional vllm CPU KV offload when allowed."},
+					"jointSearch":          map[string]any{"type": "boolean", "description": "Search jointly across dynamo-agg, dynamo-kv-router, and dynamo-disagg plus optional vllm CPU KV offload when allowed."},
+					"validate_adaptations": map[string]any{"type": "boolean", "description": "Re-verify capacity-adapted candidate topologies via AISimulate replay and exclude candidates that fail validation or SLA/capacity checks."},
+					"validateAdaptations":  map[string]any{"type": "boolean", "description": "Re-verify capacity-adapted candidate topologies via AISimulate replay and exclude candidates that fail validation or SLA/capacity checks."},
 				},
 				"required":             []string{"model"},
 				"additionalProperties": false,
@@ -640,14 +644,36 @@ func (s *Server) handleEstimateRecommend(ctx context.Context, raw json.RawMessag
 		Offload            *offloadArg     `json:"offload"`
 		SearchSpaceSnake   *searchSpaceArg `json:"search_space"`
 		SearchSpaceCamel   *searchSpaceArg `json:"searchSpace"`
-		MaxCandidatesSnake int             `json:"max_candidates"`
-		MaxCandidatesCamel int             `json:"maxCandidates"`
+		MaxCandidatesSnake       int             `json:"max_candidates"`
+		MaxCandidatesCamel       int             `json:"maxCandidates"`
+		JointSearchSnake         *bool           `json:"joint_search"`
+		JointSearchCamel         *bool           `json:"jointSearch"`
+		ValidateAdaptationsSnake *bool           `json:"validate_adaptations"`
+		ValidateAdaptationsCamel *bool           `json:"validateAdaptations"`
 	}
 	if errRes := decodeArgs(raw, &args); errRes != nil {
 		return *errRes, nil
 	}
 	if s.estimate == nil {
 		return ToolErrorResultWithField("unavailable", "AISimulate estimate service is not configured", "provider", estimateUnavailableHint), nil
+	}
+	if args.JointSearchSnake != nil && args.JointSearchCamel != nil && *args.JointSearchSnake != *args.JointSearchCamel {
+		return ToolErrorResultWithField("invalid_request", "specify either joint_search or jointSearch with matching values", "joint_search", "Pass a single joint_search boolean."), nil
+	}
+	if args.ValidateAdaptationsSnake != nil && args.ValidateAdaptationsCamel != nil && *args.ValidateAdaptationsSnake != *args.ValidateAdaptationsCamel {
+		return ToolErrorResultWithField("invalid_request", "specify either validate_adaptations or validateAdaptations with matching values", "validate_adaptations", "Pass a single validate_adaptations boolean."), nil
+	}
+	jointSearch := false
+	if args.JointSearchSnake != nil {
+		jointSearch = *args.JointSearchSnake
+	} else if args.JointSearchCamel != nil {
+		jointSearch = *args.JointSearchCamel
+	}
+	validateAdaptations := false
+	if args.ValidateAdaptationsSnake != nil {
+		validateAdaptations = *args.ValidateAdaptationsSnake
+	} else if args.ValidateAdaptationsCamel != nil {
+		validateAdaptations = *args.ValidateAdaptationsCamel
 	}
 	wl, errRes := args.Workload.toWorkloadConfig()
 	if errRes != nil {
@@ -686,6 +712,8 @@ func (s *Server) handleEstimateRecommend(ctx context.Context, raw json.RawMessag
 		Offload:             args.Offload.toOffloadConfig(),
 		SearchSpace:         searchSpace.toSearchSpaceConfig(),
 		MaxCandidates:       maxCandidates,
+		JointSearch:         jointSearch,
+		ValidateAdaptations: validateAdaptations,
 	})
 	if err != nil {
 		return mapEstimateError(err), nil
@@ -738,7 +766,7 @@ func estimateErrorFieldAndHint(code, msg string) (string, string) {
 	case "invalid_objective":
 		return "objective", "Use one of: find_configuration, find_capacity."
 	case "invalid_strategy":
-		return "strategy", "Use one of: pareto, min_gpus."
+		return "strategy", "Use one of: pareto, min_gpus, throughput_per_gpu, e2e_latency, throughput."
 	case "invalid_sla":
 		return "sla", "Provide positive finite millisecond thresholds for SLA targets."
 	case "invalid_search_space":

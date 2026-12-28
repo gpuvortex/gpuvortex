@@ -20,8 +20,20 @@ const (
 	ObjectiveFindConfiguration = "find_configuration"
 	ObjectiveFindCapacity      = "find_capacity"
 
-	StrategyPareto  = "pareto"
-	StrategyMinGPUs = "min_gpus"
+	StrategyPareto           = "pareto"
+	StrategyMinGPUs          = "min_gpus"
+	StrategyThroughputPerGPU = "throughput_per_gpu"
+	StrategyE2ELatency       = "e2e_latency"
+	StrategyThroughput       = "throughput"
+
+	ScoreSourceAISimulate = "aisimulate"
+
+	DefaultInputTokens        = 1024
+	DefaultOutputTokens       = 128
+	DefaultCachedPrefixTokens = 0
+	DefaultTargetConcurrency  = 10
+	DefaultMaxTotalGPUs       = 32
+	DefaultJointOffloadGiB    = 64.0
 
 	RunKindSupport   = "support"
 	RunKindReplay    = "replay"
@@ -209,6 +221,8 @@ type RecommendRequest struct {
 	Offload             *OffloadConfig     `json:"offload,omitempty"`
 	SearchSpace         *SearchSpaceConfig `json:"searchSpace,omitempty"`
 	MaxCandidates       int                `json:"maxCandidates,omitempty"`
+	JointSearch         bool               `json:"jointSearch,omitempty"`
+	ValidateAdaptations bool               `json:"validateAdaptations,omitempty"`
 }
 
 // FeasibleCapacity estimates maximum sustainable load before violating SLA or device headroom.
@@ -228,22 +242,39 @@ type RecommendationCandidate struct {
 	Quantization     string           `json:"quantization"`
 	Roles            DeploymentRoles  `json:"roles"`
 	TotalGPUs        int              `json:"totalGpus"`
-	PredictedMetrics PredictedMetrics `json:"predictedMetrics"`
-	SLAMet           bool             `json:"slaMet"`
-	FeasibleCapacity FeasibleCapacity `json:"feasibleCapacity"`
-	Notes            []string         `json:"notes,omitempty"`
+	PredictedMetrics         PredictedMetrics `json:"predictedMetrics"`
+	SLAMet                   bool             `json:"slaMet"`
+	FeasibleCapacity         FeasibleCapacity `json:"feasibleCapacity"`
+	Offload                  *OffloadConfig   `json:"offload,omitempty"`
+	Score                    float64          `json:"score"`
+	ScoreSource              string           `json:"scoreSource"`
+	EstablishedOptimizations []string         `json:"establishedOptimizations,omitempty"`
+	SelectionReason          string           `json:"selectionReason,omitempty"`
+	AlternativeReason        string           `json:"alternativeReason,omitempty"`
+	CapacityAdapted          bool             `json:"capacityAdapted,omitempty"`
+	Notes                    []string         `json:"notes,omitempty"`
+}
+
+// ExcludedCandidateSummary explains why a candidate topology was excluded during validation or adaptation replay.
+type ExcludedCandidateSummary struct {
+	Preset    string `json:"preset"`
+	Engine    string `json:"engine"`
+	TotalGPUs int    `json:"totalGpus"`
+	Reason    string `json:"reason"`
 }
 
 // RecommendResponse returns ranked Dynamo-ready candidate configurations.
 type RecommendResponse struct {
-	RunID          string                    `json:"runId,omitempty"`
-	RuntimeProfile string                    `json:"runtimeProfile"`
-	Model          string                    `json:"model"`
-	GPUSku         string                    `json:"gpuSku"`
-	Objective      string                    `json:"objective"`
-	Strategy       string                    `json:"strategy"`
-	Candidates     []RecommendationCandidate `json:"candidates"`
-	Warnings       []string                  `json:"warnings"`
+	RunID              string                     `json:"runId,omitempty"`
+	RuntimeProfile     string                     `json:"runtimeProfile"`
+	Model              string                     `json:"model"`
+	GPUSku             string                     `json:"gpuSku"`
+	Objective          string                     `json:"objective"`
+	Strategy           string                     `json:"strategy"`
+	Candidates         []RecommendationCandidate  `json:"candidates"`
+	ExcludedCandidates []ExcludedCandidateSummary `json:"excludedCandidates,omitempty"`
+	DefaultsApplied    []string                   `json:"defaultsApplied,omitempty"`
+	Warnings           []string                   `json:"warnings"`
 }
 
 // EstimateStatusResponse describes provider mode, availability, and admission limits.

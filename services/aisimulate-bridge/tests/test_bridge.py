@@ -434,17 +434,344 @@ class AISimulateBridgeTest(unittest.TestCase):
         self.assertEqual(fake.calls["Sweeper"][-1]["determinism"], "canonical_v1")
 
         self.assertEqual(len(rec["candidates"]), 2)
-        agg, disagg = rec["candidates"]
-        self.assertEqual(agg["rank"], 1)
-        self.assertEqual(agg["preset"], "dynamo-agg")
-        self.assertIn("worker", agg["roles"])
-        self.assertFalse(agg["slaMet"])
-
-        self.assertEqual(disagg["rank"], 2)
+        disagg, agg = rec["candidates"]
+        self.assertEqual(disagg["rank"], 1)
         self.assertEqual(disagg["preset"], "dynamo-disagg")
         self.assertIn("prefill", disagg["roles"])
         self.assertIn("decode", disagg["roles"])
         self.assertTrue(disagg["slaMet"])
+        self.assertEqual(disagg["scoreSource"], "aisimulate")
+        self.assertIn("disaggregated_prefill_decode", disagg["establishedOptimizations"])
+        self.assertTrue(disagg.get("selectionReason"))
+        self.assertNotIn("alternativeReason", disagg)
+
+        self.assertEqual(agg["rank"], 2)
+        self.assertEqual(agg["preset"], "dynamo-agg")
+        self.assertIn("worker", agg["roles"])
+        self.assertFalse(agg["slaMet"])
+        self.assertEqual(agg["scoreSource"], "aisimulate")
+        self.assertTrue(agg.get("alternativeReason"))
+        self.assertNotIn("selectionReason", agg)
+
+    def test_joint_search_defaults_tie_break_exclusion_and_adaptation_replay(self) -> None:
+        # 1. Joint search across all 3 presets + optional vLLM CPU KV offload.
+        class _JointSDK(_FakeRecordingSDK):
+            def __init__(self, *, return_candidates=None, replay_override=None):
+                super().__init__()
+                self.return_candidates = return_candidates
+                self.replay_override = replay_override
+                self.replay_calls = []
+
+            def make_bundle(self) -> bridge.SDKBundle:
+                base = super().make_bundle()
+                outer = self
+
+                class _CustomRunner:
+                    def __init__(self, spec):
+                        self.spec = spec
+
+                    def run(self, spec=None):
+                        active = spec or self.spec
+                        outer.replay_calls.append(active)
+                        if outer.replay_override is not None:
+                            return outer.replay_override(active)
+                        return {
+                            "engine_version": "0.8.4",
+                            "gpu_sku": getattr(active, "gpu_sku", "H100-80GB"),
+                            "total_gpus": 2,
+                            "ttft_ms": 20.0,
+                            "tpot_ms": 8.0,
+                            "itl_ms": 8.4,
+                            "e2e_ms": 1036.0,
+                            "throughput_tokens_per_sec": 2200.0,
+                            "request_rate_rps": 17.2,
+                            "prefix_cache_reused_ratio": 0.4,
+                            "warnings": [],
+                        }
+
+                class _CustomFactory:
+                    def __init__(self, determinism="canonical_v1"):
+                        self.determinism = determinism
+
+                    def create(self, spec):
+                        return _CustomRunner(spec)
+
+                class _CustomSweeper:
+                    def __init__(self, runner_factory, config=None):
+                        self.config = config
+
+                    def run(self, config):
+                        if outer.return_candidates is not None:
+                            return {"candidates": outer.return_candidates(config), "warnings": []}
+                        offload_active = getattr(config, "host_offload", None) is not None
+                        return {
+                            "candidates": [
+                                {
+                                    "preset": "dynamo-agg",
+                                    "engine": config.engines[0],
+                                    "quantization": "bf16",
+                                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                                    "total_gpus": 2,
+                                    "predicted_metrics": {
+                                        "ttft_ms": 40.0,
+                                        "tpot_ms": 11.0,
+                                        "itl_ms": 11.4,
+                                        "e2e_ms": 1440.0,
+                                        "throughput_tokens_per_sec": 1600.0 if not offload_active else 1850.0,
+                                        "request_rate_rps": 12.5,
+                                    },
+                                },
+                                {
+                                    "preset": "dynamo-kv-router",
+                                    "engine": config.engines[0],
+                                    "quantization": "bf16",
+                                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                                    "total_gpus": 2,
+                                    "predicted_metrics": {
+                                        "ttft_ms": 34.0,
+                                        "tpot_ms": 10.5,
+                                        "itl_ms": 10.9,
+                                        "e2e_ms": 1368.0,
+                                        "throughput_tokens_per_sec": 1750.0 if not offload_active else 2050.0,
+                                        "request_rate_rps": 13.7,
+                                    },
+                                },
+                                {
+                                    "preset": "dynamo-disagg",
+                                    "engine": config.engines[0],
+                                    "quantization": "bf16",
+                                    "roles": {
+                                        "prefill": {"replicas": 1, "tensorParallelSize": 2},
+                                        "decode": {"replicas": 1, "tensorParallelSize": 2},
+                                    },
+                                    "total_gpus": 4,
+                                    "predicted_metrics": {
+                                        "ttft_ms": 28.0,
+                                        "tpot_ms": 9.0,
+                                        "itl_ms": 9.4,
+                                        "e2e_ms": 1171.0,
+                                        "throughput_tokens_per_sec": 2400.0 if not offload_active else 2600.0,
+                                        "request_rate_rps": 18.8,
+                                    },
+                                },
+                            ],
+                            "warnings": [],
+                        }
+
+                return bridge.SDKBundle(
+                    check_support=base.check_support,
+                    get_model_config_from_model_path=base.get_model_config_from_model_path,
+                    EngineReplayRunner=_CustomRunner,
+                    EngineReplayRunnerFactory=_CustomFactory,
+                    ReplaySpec=base.ReplaySpec,
+                    HostOffloadConfig=base.HostOffloadConfig,
+                    estimate_kv_bytes_per_token=base.estimate_kv_bytes_per_token,
+                    Sweeper=_CustomSweeper,
+                    SmartSearchConfig=base.SmartSearchConfig,
+                    version=base.version,
+                )
+
+        joint_sdk = _JointSDK()
+        jb = bridge.AISimulateBridge(sdk_loader=joint_sdk.make_bundle)
+        res = jb.recommend({"model": "Qwen/Qwen3-8B", "jointSearch": True, "maxCandidates": 8})
+        presets_seen = {c["preset"] for c in res["candidates"]}
+        self.assertEqual(presets_seen, {"dynamo-agg", "dynamo-kv-router", "dynamo-disagg"})
+        self.assertTrue(any(c.get("offload", {}).get("enabled") for c in res["candidates"]))
+        self.assertEqual(len(joint_sdk.calls["SmartSearchConfig"]), 2)
+        self.assertEqual(joint_sdk.calls["SmartSearchConfig"][0]["workload"]["inputTokens"], 1024)
+        self.assertEqual(joint_sdk.calls["SmartSearchConfig"][0]["workload"]["outputTokens"], 128)
+        self.assertEqual(joint_sdk.calls["SmartSearchConfig"][0]["workload"]["cachedPrefixTokens"], 0)
+        self.assertEqual(joint_sdk.calls["SmartSearchConfig"][0]["workload"]["targetConcurrency"], 10)
+        self.assertEqual(joint_sdk.calls["SmartSearchConfig"][0]["search_space"]["maxTotalGpus"], 32)
+        joined_defaults = "\n".join(res.get("defaultsApplied", []))
+        self.assertIn("inputTokens=1024", joined_defaults)
+        self.assertIn("outputTokens=128", joined_defaults)
+        self.assertIn("cachedPrefixTokens=0", joined_defaults)
+        self.assertIn("targetConcurrency=10", joined_defaults)
+        self.assertIn("maxTotalGpus=32", joined_defaults)
+        self.assertIn("not observed", joined_defaults)
+
+        # sglang jointSearch must not create an offload pass.
+        sglang_sdk = _JointSDK()
+        sb = bridge.AISimulateBridge(sdk_loader=sglang_sdk.make_bundle)
+        sglang_res = sb.recommend({"model": "Qwen/Qwen3-8B", "engine": "sglang", "jointSearch": True})
+        self.assertEqual(len(sglang_sdk.calls["SmartSearchConfig"]), 1)
+        self.assertFalse(any(c.get("offload", {}).get("enabled") for c in sglang_res["candidates"]))
+
+        # QPS-only leaves targetConcurrency unset; both set returns 400 invalid_workload.
+        qps_sdk = _JointSDK()
+        qb = bridge.AISimulateBridge(sdk_loader=qps_sdk.make_bundle)
+        qb.recommend({"model": "Qwen/Qwen3-8B", "workload": {"targetRequestRate": 5.5}})
+        wl_sent = qps_sdk.calls["SmartSearchConfig"][-1]["workload"]
+        self.assertNotIn("targetConcurrency", wl_sent)
+        self.assertEqual(wl_sent["targetRequestRate"], 5.5)
+        with self.assertRaises(bridge.BridgeValidationError) as wl_err:
+            qb.recommend({"model": "Qwen/Qwen3-8B", "workload": {"targetConcurrency": 4, "targetRequestRate": 2.0}})
+        self.assertEqual(wl_err.exception.status, 400)
+        self.assertEqual(wl_err.exception.code, "invalid_workload")
+
+        # 2. 1-decimal score tie-break favors more establishedOptimizations.
+        tie_sdk = _JointSDK(
+            return_candidates=lambda _cfg: [
+                {
+                    "preset": "dynamo-agg",
+                    "engine": "vllm",
+                    "quantization": "bf16",
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                    "total_gpus": 2,
+                    "score": 99.44,
+                    "established_optimizations": ["cpu_kv_offload"],  # must be stripped because offload is absent
+                    "predicted_metrics": {
+                        "ttft_ms": 20.0,
+                        "tpot_ms": 8.0,
+                        "itl_ms": 8.4,
+                        "e2e_ms": 1036.0,
+                        "throughput_tokens_per_sec": 2000.0,
+                        "request_rate_rps": 15.6,
+                    },
+                },
+                {
+                    "preset": "dynamo-kv-router",
+                    "engine": "vllm",
+                    "quantization": "bf16",
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                    "total_gpus": 2,
+                    "score": 99.41,
+                    "offload": {"enabled": True, "cpuKvCacheGiB": 64, "prefixCachingEnabled": True},
+                    "predicted_metrics": {
+                        "ttft_ms": 21.0,
+                        "tpot_ms": 8.1,
+                        "itl_ms": 8.5,
+                        "e2e_ms": 1050.0,
+                        "throughput_tokens_per_sec": 1950.0,
+                        "request_rate_rps": 15.2,
+                    },
+                },
+            ]
+        )
+        tb = bridge.AISimulateBridge(sdk_loader=tie_sdk.make_bundle)
+        tie_res = tb.recommend({"model": "Qwen/Qwen3-8B", "jointSearch": False})
+        self.assertEqual(tie_res["candidates"][0]["preset"], "dynamo-kv-router")
+        self.assertEqual(tie_res["candidates"][0]["score"], 99.41)
+        self.assertIn("cpu_kv_offload", tie_res["candidates"][0]["establishedOptimizations"])
+        self.assertIn("kv_aware_routing", tie_res["candidates"][0]["establishedOptimizations"])
+        self.assertIn("1-decimal tie-break", tie_res["candidates"][0]["selectionReason"])
+        self.assertEqual(tie_res["candidates"][1]["preset"], "dynamo-agg")
+        self.assertNotIn("establishedOptimizations", tie_res["candidates"][1])
+        self.assertIn("fewer established optimizations", tie_res["candidates"][1]["alternativeReason"])
+
+        # 3. Out-of-bounds candidates excluded cleanly; zero survivors returns [] + warnings (no fabrication).
+        oob_sdk = _JointSDK(
+            return_candidates=lambda _cfg: [
+                {
+                    "preset": "bogus-preset",
+                    "engine": "vllm",
+                    "total_gpus": 2,
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                    "predicted_metrics": {"ttft_ms": 10, "tpot_ms": 5, "itl_ms": 5, "e2e_ms": 600, "throughput_tokens_per_sec": 1000, "request_rate_rps": 8},
+                },
+                {
+                    "preset": "dynamo-agg",
+                    "engine": "vllm",
+                    "total_gpus": 8,
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 4}},
+                    "predicted_metrics": {"ttft_ms": 10, "tpot_ms": 5, "itl_ms": 5, "e2e_ms": 600, "throughput_tokens_per_sec": 1000, "request_rate_rps": 8},
+                },
+                {
+                    "preset": "dynamo-agg",
+                    "engine": "sglang",
+                    "total_gpus": 2,
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                    "offload": {"enabled": True, "cpuKvCacheGiB": 32, "prefixCachingEnabled": True},
+                    "predicted_metrics": {"ttft_ms": 10, "tpot_ms": 5, "itl_ms": 5, "e2e_ms": 600, "throughput_tokens_per_sec": 1000, "request_rate_rps": 8},
+                },
+            ]
+        )
+        ob = bridge.AISimulateBridge(sdk_loader=oob_sdk.make_bundle)
+        oob_res = ob.recommend(
+            {
+                "model": "Qwen/Qwen3-8B",
+                "searchSpace": {
+                    "engines": ["vllm", "sglang"],
+                    "maxTotalGpus": 4,
+                    "worker": {"tensorParallelSize": {"min": 1, "max": 2}},
+                },
+            }
+        )
+        self.assertEqual(oob_res["candidates"], [])
+        self.assertEqual(len(oob_res["excludedCandidates"]), 3)
+        self.assertTrue(any("zero candidates satisfied" in w for w in oob_res["warnings"]))
+
+        # 4. Expanded strategies accepted and unknown strategy rejected with 400.
+        for strat in ("throughput_per_gpu", "e2e_latency", "throughput"):
+            sr = jb.recommend({"model": "Qwen/Qwen3-8B", "strategy": strat})
+            self.assertEqual(sr["strategy"], strat)
+        with self.assertRaises(bridge.BridgeValidationError) as strat_err:
+            jb.recommend({"model": "Qwen/Qwen3-8B", "strategy": "not_a_strategy"})
+        self.assertEqual(strat_err.exception.status, 400)
+        self.assertEqual(strat_err.exception.code, "invalid_strategy")
+
+        # 5. validateAdaptations replays capacity-adapted candidates and excludes SLA violators.
+        def _replay_override(active):
+            if active.preset == "dynamo-disagg":
+                return {
+                    "total_gpus": 4,
+                    "ttft_ms": 999.0,  # violates SLA
+                    "tpot_ms": 50.0,
+                    "itl_ms": 52.0,
+                    "e2e_ms": 7000.0,
+                    "throughput_tokens_per_sec": 500.0,
+                    "request_rate_rps": 3.0,
+                }
+            return {
+                "total_gpus": 2,
+                "ttft_ms": 20.0,
+                "tpot_ms": 8.0,
+                "itl_ms": 8.4,
+                "e2e_ms": 1036.0,
+                "throughput_tokens_per_sec": 2200.0,
+                "request_rate_rps": 17.2,
+            }
+
+        adapt_sdk = _JointSDK(
+            return_candidates=lambda _cfg: [
+                {
+                    "preset": "dynamo-agg",
+                    "engine": "vllm",
+                    "quantization": "bf16",
+                    "capacityAdapted": True,
+                    "roles": {"worker": {"replicas": 2, "tensorParallelSize": 1}},
+                    "total_gpus": 2,
+                    "predicted_metrics": {"ttft_ms": 25, "tpot_ms": 9, "itl_ms": 9.4, "e2e_ms": 1170, "throughput_tokens_per_sec": 1900, "request_rate_rps": 14.8},
+                },
+                {
+                    "preset": "dynamo-disagg",
+                    "engine": "vllm",
+                    "quantization": "bf16",
+                    "capacityAdapted": True,
+                    "roles": {
+                        "prefill": {"replicas": 1, "tensorParallelSize": 2},
+                        "decode": {"replicas": 1, "tensorParallelSize": 2},
+                    },
+                    "total_gpus": 4,
+                    "predicted_metrics": {"ttft_ms": 25, "tpot_ms": 9, "itl_ms": 9.4, "e2e_ms": 1170, "throughput_tokens_per_sec": 2500, "request_rate_rps": 19.5},
+                },
+            ],
+            replay_override=_replay_override,
+        )
+        ab = bridge.AISimulateBridge(sdk_loader=adapt_sdk.make_bundle)
+        adapt_res = ab.recommend(
+            {
+                "model": "Qwen/Qwen3-8B",
+                "validateAdaptations": True,
+                "sla": {"ttftTargetMs": 100.0},
+            }
+        )
+        self.assertEqual(len(adapt_sdk.replay_calls), 2)
+        self.assertEqual([c["preset"] for c in adapt_res["candidates"]], ["dynamo-agg"])
+        self.assertIn("replay-verified adapted topology", adapt_res["candidates"][0]["notes"])
+        self.assertEqual(len(adapt_res["excludedCandidates"]), 1)
+        self.assertIn("violated SLA", adapt_res["excludedCandidates"][0]["reason"])
 
     def test_http_server_routes_optional_auth_body_cap_and_redaction(self) -> None:
         fake = _FakeRecordingSDK()
