@@ -23,14 +23,25 @@ import {
   type CatalogModelPrefill,
   type CleanOrphansResponse,
   type ClusterRecord,
+  type DeploymentPlanDetail,
   type DeploymentPlanResponse,
   type DeploymentRecord,
   type DeploymentRoles,
   type EstimateDeployPrefill,
+  type EstimatePreset,
+  type EstimateRecommendationCandidate,
   type OrphanNamespace,
   type RoleConfig,
   type VolumeRecord,
 } from '../../api/client';
+import {
+  formatWorkloadSummary,
+  normalizeSharedWorkload,
+  sharedWorkloadToPlanObject,
+  type ReestimatePrefill,
+  type SharedWorkloadProfile,
+  type SimulationWorkloadPrefill,
+} from '../../lib/simulationWorkloadDefaults';
 import {
   Badge,
   Button,
@@ -43,8 +54,18 @@ import {
   TextInput,
 } from '../../ui';
 import { ModelPickerModal } from '../catalog/ModelPickerModal';
+import { getCandidateId } from './CandidateComparisonCards';
 import { DiagnosticsDrawer } from './DiagnosticsDrawer';
+import { OptimizationBreakdown } from './OptimizationBreakdown';
 import { RuntimeConfigDrawer } from './RuntimeConfigDrawer';
+import { SavedPlansPanel } from './SavedPlansPanel';
+import {
+  buildEstimateOriginFromCandidate,
+  buildEstimateOriginFromPrefill,
+  evaluateEstimateOriginDrift,
+  transitionTopologyPreset,
+  type EstimateOrigin,
+} from './estimateOrigin';
 
 const DEFAULT_ROLE: RoleConfig = {
   replicas: 1,
@@ -223,14 +244,48 @@ function deriveDeploymentName(model: string): string {
   return normalized || 'dynamo-model';
 }
 
+function computeDeployFormKey(params: {
+  clusterId: string;
+  name: string;
+  model: string;
+  preset: EstimatePreset;
+  engine: 'vllm' | 'sglang' | 'trtllm';
+  quantization: 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
+  replicas: number;
+  tp: number;
+  roles?: DeploymentRoles;
+  modelCacheVolumeId: string;
+  autoscaling?: AutoscalingConfig;
+}): string {
+  return JSON.stringify(params);
+}
+
+function extractManifestNamespace(manifest?: string): string {
+  if (!manifest) return '';
+  try {
+    const parsed = JSON.parse(manifest) as { metadata?: { namespace?: string } };
+    return parsed?.metadata?.namespace || '';
+  } catch {
+    return '';
+  }
+}
+
 export interface DeploymentsViewProps {
   prefill?: EstimateDeployPrefill | null;
   onPrefillConsumed?: () => void;
+  onReestimate?: (prefill: ReestimatePrefill) => void;
+  onApplyWorkloadToSimulation?: (prefill: SimulationWorkloadPrefill) => void;
 }
 
-export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewProps = {}) {
+export function DeploymentsView({
+  prefill,
+  onPrefillConsumed,
+  onReestimate,
+  onApplyWorkloadToSimulation,
+}: DeploymentsViewProps = {}) {
   const [clusters, setClusters] = useState<ClusterRecord[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
+  const [deploymentsLoaded, setDeploymentsLoaded] = useState(false);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
   const [clusterId, setClusterId] = useState('');
   const [name, setName] = useState('qwen3-8b');
@@ -255,6 +310,12 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     summary?: string;
   } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [estimateOrigin, setEstimateOrigin] = useState<EstimateOrigin | null>(null);
+  const [inheritedWorkload, setInheritedWorkload] = useState<SharedWorkloadProfile | null>(null);
+  const [planCandidates, setPlanCandidates] = useState<EstimateRecommendationCandidate[]>([]);
+  const [selectedCandidateId, setSelectedCandidateId] = useState('');
+  const [savedPlansRefreshSignal, setSavedPlansRefreshSignal] = useState(0);
+  const [restoredPlanNotice, setRestoredPlanNotice] = useState('');
   const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
   const [autoscalingEnabled, setAutoscalingEnabled] = useState(false);
   const [autoscaleMin, setAutoscaleMin] = useState(1);
@@ -335,7 +396,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
 
   const formKey = useMemo(
     () =>
-      JSON.stringify({
+      computeDeployFormKey({
         clusterId,
         name,
         model,
@@ -351,6 +412,22 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     [clusterId, name, model, preset, engine, quantization, replicas, tp, resolvedRoles, modelCacheVolumeId, resolvedAutoscaling],
   );
 
+  const originDrift = useMemo(
+    () =>
+      evaluateEstimateOriginDrift(estimateOrigin, {
+        model,
+        preset,
+        engine,
+        quantization,
+        replicas,
+        tp,
+        roles: resolvedRoles,
+        prefillRole,
+        decodeRole,
+      }),
+    [estimateOrigin, model, preset, engine, quantization, replicas, tp, resolvedRoles, prefillRole, decodeRole],
+  );
+
   const activePlan = plan && planFormKey === formKey ? plan : null;
 
   const refresh = useCallback(async () => {
@@ -361,6 +438,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     ]);
     setClusters(clsRes.items);
     setDeployments(depRes.items);
+    setDeploymentsLoaded(true);
     setVolumes(volRes.items);
     if (!clusterId && clsRes.items.length > 0) setClusterId(clsRes.items[0].id);
   }, [clusterId]);
@@ -482,6 +560,18 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     setPlanFormKey('');
     setPreview('');
     setError('');
+    setRestoredPlanNotice('');
+    setEstimateOrigin(buildEstimateOriginFromPrefill(prefill));
+    setInheritedWorkload(
+      prefill.workload || prefill.sla
+        ? normalizeSharedWorkload(
+            prefill.workload as unknown as Record<string, unknown> | undefined,
+            prefill.sla,
+          )
+        : null,
+    );
+    setPlanCandidates(prefill.candidates ?? []);
+    setSelectedCandidateId(prefill.selectedCandidateId ?? '');
     setAppliedPrefillBanner({
       sourceKind: prefill.sourceKind,
       runId: prefill.runId,
@@ -492,6 +582,62 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     });
     onPrefillConsumed?.();
   }, [prefill, onPrefillConsumed]);
+
+  function handlePresetChange(nextPreset: EstimatePreset) {
+    const next = transitionTopologyPreset(preset, nextPreset, {
+      replicas,
+      tp,
+      prefillRole,
+      decodeRole,
+      defaultRole: DEFAULT_ROLE,
+    });
+    setPreset(nextPreset);
+    setReplicas(next.replicas);
+    setTp(next.tp);
+    setPrefillRole(next.prefillRole);
+    setDecodeRole(next.decodeRole);
+  }
+
+  function handleReestimateClick() {
+    if (!onReestimate) return;
+    const workload = inheritedWorkload ?? normalizeSharedWorkload(null);
+    onReestimate({
+      id: `reest-${Date.now()}`,
+      targetTab: estimateOrigin?.sourceKind === 'recommend' && !originDrift.isStale ? 'recommend' : 'replay',
+      clusterId: clusterId || undefined,
+      model,
+      preset,
+      engine,
+      quantization,
+      gpuSku: estimateOrigin?.gpuSku,
+      roles:
+        preset === 'dynamo-disagg'
+          ? {
+              prefill: sanitizeRoleInput(prefillRole),
+              decode: sanitizeRoleInput(decodeRole),
+            }
+          : resolvedRoles ?? {
+              worker: sanitizeRoleInput({
+                ...DEFAULT_ROLE,
+                replicas,
+                tensorParallelSize: tp,
+              }),
+            },
+      workload,
+      offload: estimateOrigin?.offload,
+      sourceLabel: `Deployments workbench (${name || model})`,
+      sourcePlanId: activePlan?.planId,
+    });
+  }
+
+  function handleOpenWorkloadInEvaluations() {
+    if (!onApplyWorkloadToSimulation || !inheritedWorkload) return;
+    onApplyWorkloadToSimulation({
+      id: `dep-sim-${Date.now()}`,
+      sourceLabel: `Deploy Plan (${name || model})`,
+      workload: inheritedWorkload,
+    });
+  }
 
   function handleResetDefaults() {
     setName('qwen3-8b');
@@ -511,6 +657,11 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
     setPlanFormKey('');
     setPreview('');
     setError('');
+    setRestoredPlanNotice('');
+    setEstimateOrigin(null);
+    setInheritedWorkload(null);
+    setPlanCandidates([]);
+    setSelectedCandidateId('');
     setAppliedPrefillBanner(null);
   }
 
@@ -528,6 +679,262 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
       autoscaling: resolvedAutoscaling,
       modelCacheVolumeId: modelCacheVolumeId || undefined,
     };
+  }
+
+  function applySavedPlanToForm(detail: DeploymentPlanDetail, restoreActivePlan: boolean) {
+    const req = detail.request;
+    const nextClusterId = req?.clusterId || detail.clusterId || clusterId;
+    const nextName = req?.name || detail.name || name;
+    const nextModel = req?.model || detail.model || model;
+    const rawPreset = (req?.preset || detail.preset || preset) as EstimatePreset;
+    const nextPreset: EstimatePreset =
+      rawPreset === 'dynamo-agg' ||
+      rawPreset === 'dynamo-kv-router' ||
+      rawPreset === 'dynamo-disagg' ||
+      rawPreset === 'dynamo-wide-ep'
+        ? rawPreset
+        : 'dynamo-agg';
+    const rawEngine = (req?.engine || detail.engine || engine) as 'vllm' | 'sglang' | 'trtllm';
+    const nextEngine: 'vllm' | 'sglang' | 'trtllm' =
+      rawEngine === 'sglang' || rawEngine === 'trtllm' ? rawEngine : 'vllm';
+    const rawQuant = req?.quantization || quantization;
+    const nextQuantization: 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4' =
+      rawQuant === 'fp16' || rawQuant === 'fp8' || rawQuant === 'int8' || rawQuant === 'int4'
+        ? rawQuant
+        : 'bf16';
+    const nextVolumeId = req?.modelCacheVolumeId || '';
+
+    let nextPrefillRole = { ...DEFAULT_ROLE };
+    let nextDecodeRole = { ...DEFAULT_ROLE };
+    let nextReplicas = Math.max(1, Math.floor(req?.replicas || 1));
+    let nextTp = Math.max(1, Math.floor(req?.tensorParallelSize || 1));
+    let nextWorkerParallelism: WorkerParallelismState = { ...DEFAULT_WORKER_PARALLELISM };
+    let nextDpAttention = false;
+    let nextWideEpBackend: '' | 'deepep' | 'nccl' = '';
+    let nextWideEpNumSlots = 0;
+
+    if (nextPreset === 'dynamo-disagg') {
+      nextPrefillRole = sanitizeRoleInput({ ...DEFAULT_ROLE, ...req?.roles?.prefill });
+      nextDecodeRole = sanitizeRoleInput({ ...DEFAULT_ROLE, ...req?.roles?.decode });
+      nextReplicas = nextDecodeRole.replicas;
+      nextTp = nextDecodeRole.tensorParallelSize;
+    } else if (req?.roles?.worker) {
+      const w = sanitizeRoleInput({ ...DEFAULT_ROLE, ...req.roles.worker });
+      nextReplicas = w.replicas;
+      nextTp = w.tensorParallelSize;
+      nextWorkerParallelism = {
+        pipelineParallelSize: w.pipelineParallelSize ?? 1,
+        dataParallelSize: w.dataParallelSize ?? 1,
+        expertParallelSize: w.expertParallelSize ?? 0,
+      };
+      if (nextPreset === 'dynamo-wide-ep') {
+        nextDpAttention = Boolean(w.dpAttention);
+        nextWideEpBackend = w.wideEpBackend === 'deepep' || w.wideEpBackend === 'nccl' ? w.wideEpBackend : '';
+        nextWideEpNumSlots = w.wideEpNumSlots ?? 0;
+      }
+    }
+
+    const nextAutoscalingEnabled = Boolean(req?.autoscaling?.enabled);
+    const nextAutoscaleMin = Math.max(1, Math.floor(req?.autoscaling?.minReplicas || 1));
+    const nextAutoscaleMax = Math.max(1, Math.floor(req?.autoscaling?.maxReplicas || 4));
+    const nextAutoscaling: AutoscalingConfig = nextAutoscalingEnabled
+      ? { enabled: true, minReplicas: nextAutoscaleMin, maxReplicas: nextAutoscaleMax }
+      : { enabled: false };
+
+    const hasCustomWorker =
+      nextWorkerParallelism.pipelineParallelSize > 1 ||
+      nextWorkerParallelism.dataParallelSize > 1 ||
+      nextWorkerParallelism.expertParallelSize > 0;
+    const nextRoles: DeploymentRoles | undefined =
+      nextPreset === 'dynamo-disagg'
+        ? { prefill: nextPrefillRole, decode: nextDecodeRole }
+        : nextPreset === 'dynamo-wide-ep'
+          ? {
+              worker: sanitizeRoleInput({
+                ...DEFAULT_ROLE,
+                replicas: nextReplicas,
+                tensorParallelSize: nextTp,
+                pipelineParallelSize: nextWorkerParallelism.pipelineParallelSize,
+                dataParallelSize: nextWorkerParallelism.dataParallelSize,
+                expertParallelSize: nextWorkerParallelism.expertParallelSize,
+                dpAttention: nextDpAttention,
+                wideEpBackend: nextWideEpBackend,
+                wideEpNumSlots: nextWideEpNumSlots,
+              }),
+            }
+          : hasCustomWorker
+            ? {
+                worker: sanitizeRoleInput({
+                  ...DEFAULT_ROLE,
+                  replicas: nextReplicas,
+                  tensorParallelSize: nextTp,
+                  pipelineParallelSize: nextWorkerParallelism.pipelineParallelSize,
+                  dataParallelSize: nextWorkerParallelism.dataParallelSize,
+                  expertParallelSize: nextWorkerParallelism.expertParallelSize,
+                }),
+              }
+            : undefined;
+
+    setClusterId(nextClusterId);
+    setName(nextName);
+    setModel(nextModel);
+    setPreset(nextPreset);
+    setEngine(nextEngine);
+    setQuantization(nextQuantization);
+    setReplicas(nextReplicas);
+    setTp(nextTp);
+    setWorkerParallelism(nextWorkerParallelism);
+    setDpAttention(nextDpAttention);
+    setWideEpBackend(nextWideEpBackend);
+    setWideEpNumSlots(nextWideEpNumSlots);
+    setPrefillRole(nextPrefillRole);
+    setDecodeRole(nextDecodeRole);
+    setModelCacheVolumeId(nextVolumeId);
+    setAutoscalingEnabled(nextAutoscalingEnabled);
+    setAutoscaleMin(nextAutoscaleMin);
+    setAutoscaleMax(nextAutoscaleMax);
+
+    const hasWorkload = detail.workload && Object.keys(detail.workload).length > 0;
+    setInheritedWorkload(hasWorkload ? normalizeSharedWorkload(detail.workload) : null);
+
+    const candidates = Array.isArray(detail.candidates) ? detail.candidates : [];
+    setPlanCandidates(candidates);
+    setSelectedCandidateId(detail.selectedCandidateId || '');
+
+    const matchedCandidate =
+      candidates.find((c) => getCandidateId(c) === detail.selectedCandidateId) ?? candidates[0];
+    if (matchedCandidate) {
+      setEstimateOrigin(
+        buildEstimateOriginFromCandidate(matchedCandidate, {
+          model: nextModel,
+          runId: detail.estimateRunId,
+          selectedCandidateId: detail.selectedCandidateId || getCandidateId(matchedCandidate),
+          gpuSku: req?.gpuSku,
+        }),
+      );
+    } else {
+      setEstimateOrigin(null);
+    }
+
+    const nextKey = computeDeployFormKey({
+      clusterId: nextClusterId,
+      name: nextName,
+      model: nextModel,
+      preset: nextPreset,
+      engine: nextEngine,
+      quantization: nextQuantization,
+      replicas: nextReplicas,
+      tp: nextTp,
+      roles: nextRoles,
+      modelCacheVolumeId: nextVolumeId,
+      autoscaling: nextAutoscaling,
+    });
+
+    if (restoreActivePlan && detail.status.trim().toLowerCase() === 'planned' && detail.manifest) {
+      const restoredPlan: DeploymentPlanResponse = {
+        planId: detail.id,
+        planDigest: detail.digest,
+        clusterId: nextClusterId,
+        namespace: extractManifestNamespace(detail.manifest),
+        name: nextName,
+        status: detail.status,
+        estimateRunId: detail.estimateRunId,
+        selectedCandidateId: detail.selectedCandidateId,
+        createdAt: detail.createdAt,
+        expiresAt: detail.expiresAt,
+        capacity: detail.capacity ?? {
+          model: nextModel,
+          quantization: nextQuantization,
+          inferredParamsBillions: 0,
+          gpuMemoryGiB: 0,
+          totalGpusRequired: 0,
+          valid: true,
+          roles: [],
+          recommendations: [],
+        },
+        preflight: detail.preflight,
+        manifest: detail.manifest,
+      };
+      setPlan(restoredPlan);
+      setPlanFormKey(nextKey);
+      if (detail.capacity) setCapacity(detail.capacity);
+      setPreview(detail.manifest);
+    } else {
+      setPlan(null);
+      setPlanFormKey('');
+      setPreview(detail.manifest || '');
+    }
+
+    return {
+      clusterId: nextClusterId,
+      name: nextName,
+      model: nextModel,
+      preset: nextPreset,
+      engine: nextEngine,
+      quantization: nextQuantization,
+      replicas: nextReplicas,
+      tensorParallelSize: nextTp,
+      roles: nextRoles,
+      autoscaling: nextAutoscaling,
+      modelCacheVolumeId: nextVolumeId || undefined,
+      estimateRunId: detail.estimateRunId,
+      workload: hasWorkload ? detail.workload : undefined,
+      candidates: candidates.length > 0 ? candidates : undefined,
+      selectedCandidateId: detail.selectedCandidateId || undefined,
+    };
+  }
+
+  function handleRestoreSavedPlan(detail: DeploymentPlanDetail) {
+    setError('');
+    setAppliedPrefillBanner(null);
+    applySavedPlanToForm(detail, true);
+    setRestoredPlanNotice(
+      `Restored saved plan ${detail.id} (${detail.status}).${
+        detail.status.trim().toLowerCase() === 'expired'
+          ? ' Generate a fresh plan before deploying.'
+          : ''
+      }`,
+    );
+  }
+
+  async function handleReplanExpired(detail: DeploymentPlanDetail) {
+    setError('');
+    setAppliedPrefillBanner(null);
+    const restored = applySavedPlanToForm(detail, false);
+    if (!restored.clusterId) {
+      setError('Select a target cluster before re-planning.');
+      return;
+    }
+    setPlanning(true);
+    try {
+      const fresh = await api.createDeploymentPlan({
+        ...restored,
+        clusterId: restored.clusterId,
+      });
+      const nextKey = computeDeployFormKey({
+        clusterId: restored.clusterId,
+        name: restored.name,
+        model: restored.model,
+        preset: restored.preset,
+        engine: restored.engine,
+        quantization: restored.quantization,
+        replicas: restored.replicas,
+        tp: restored.tensorParallelSize,
+        roles: restored.roles,
+        modelCacheVolumeId: restored.modelCacheVolumeId || '',
+        autoscaling: restored.autoscaling,
+      });
+      setPlan(fresh);
+      setPlanFormKey(nextKey);
+      setCapacity(fresh.capacity);
+      setPreview(fresh.manifest);
+      setSavedPlansRefreshSignal((s) => s + 1);
+      setRestoredPlanNotice(`Re-planned expired snapshot ${detail.id} as fresh plan ${fresh.planId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Re-plan failed');
+    } finally {
+      setPlanning(false);
+    }
   }
 
   async function handlePreview() {
@@ -548,11 +955,16 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
       const res = await api.createDeploymentPlan({
         ...buildPayload(),
         clusterId,
+        estimateRunId: estimateOrigin?.runId,
+        workload: inheritedWorkload ? sharedWorkloadToPlanObject(inheritedWorkload) : undefined,
+        candidates: planCandidates.length > 0 ? planCandidates : undefined,
+        selectedCandidateId: selectedCandidateId || undefined,
       });
       setPlan(res);
       setPlanFormKey(formKey);
       setCapacity(res.capacity);
       setPreview(res.manifest);
+      setSavedPlansRefreshSignal((s) => s + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Plan generation failed');
     } finally {
@@ -575,6 +987,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
       setPlan(null);
       setPlanFormKey('');
       await refresh();
+      setSavedPlansRefreshSignal((s) => s + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Deploy failed');
     } finally {
@@ -591,6 +1004,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
         setDeleteBanner(res.message || `Deployment ${res.id} teardown continuing in background.`);
       }
       await refresh();
+      setSavedPlansRefreshSignal((s) => s + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
     }
@@ -684,6 +1098,133 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
             </div>
           )}
 
+          {restoredPlanNotice && (
+            <div
+              role="status"
+              data-testid="deploy-restored-plan-banner"
+              className="rounded-lg border border-accent/30 bg-accent-tint px-4 py-2.5 text-xs text-accent flex items-center justify-between gap-3"
+            >
+              <span>{restoredPlanNotice}</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setRestoredPlanNotice('')}
+              >
+                Dismiss
+              </Button>
+            </div>
+          )}
+
+          {estimateOrigin && (
+            <div
+              data-testid={originDrift.isStale ? 'deploy-estimate-origin-stale' : 'deploy-estimate-origin-card'}
+              className={
+                originDrift.isStale
+                  ? 'rounded-lg border border-warning/40 bg-warning-bg px-4 py-3 text-xs space-y-3'
+                  : 'rounded-lg border border-theme-border bg-theme-bg px-4 py-3 text-xs space-y-3'
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-theme-text">Estimate Origin</span>
+                  <StatusBadge
+                    status={originDrift.isStale ? 'stale' : 'ready'}
+                    label={originDrift.isStale ? 'Stale — Re-estimate Required' : 'Aligned'}
+                    size="xs"
+                  />
+                  {estimateOrigin.runId && (
+                    <span className="font-mono text-theme-muted">{estimateOrigin.runId}</span>
+                  )}
+                  {!originDrift.isStale &&
+                    typeof estimateOrigin.score === 'number' &&
+                    Number.isFinite(estimateOrigin.score) && (
+                      <Badge tone="info" size="xs" className="font-mono tabular-nums">
+                        Score {estimateOrigin.score.toFixed(1)}
+                      </Badge>
+                    )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onApplyWorkloadToSimulation && inheritedWorkload && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      data-testid="deploy-open-evaluations-btn"
+                      onClick={handleOpenWorkloadInEvaluations}
+                    >
+                      Open in Evaluations
+                    </Button>
+                  )}
+                  {onReestimate && (
+                    <Button
+                      type="button"
+                      variant={originDrift.isStale ? 'primary' : 'secondary'}
+                      size="xs"
+                      data-testid="deploy-reestimate-btn"
+                      onClick={handleReestimateClick}
+                    >
+                      Re-estimate
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {originDrift.isStale ? (
+                <div className="space-y-1 text-warning">
+                  <div className="font-semibold">
+                    Prior AISimulate predicted metrics are invalidated because topology drifted from estimate origin.
+                  </div>
+                  <div className="font-mono text-[11px]">{originDrift.reasons.join(' · ')}</div>
+                </div>
+              ) : (
+                estimateOrigin.predictedMetrics && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono tabular-nums text-theme-text">
+                    <div>
+                      <span className="text-theme-muted">TTFT:</span>{' '}
+                      {estimateOrigin.predictedMetrics.ttftMs.toFixed(1)} ms
+                    </div>
+                    <div>
+                      <span className="text-theme-muted">TPOT:</span>{' '}
+                      {estimateOrigin.predictedMetrics.tpotMs.toFixed(1)} ms
+                    </div>
+                    <div>
+                      <span className="text-theme-muted">E2E:</span>{' '}
+                      {estimateOrigin.predictedMetrics.e2eMs.toFixed(0)} ms
+                    </div>
+                    <div>
+                      <span className="text-theme-muted">Throughput:</span>{' '}
+                      {estimateOrigin.predictedMetrics.throughputTokensPerSec.toFixed(1)} tok/s
+                    </div>
+                  </div>
+                )
+              )}
+
+              {inheritedWorkload && (
+                <div
+                  data-testid="deploy-inherited-workload"
+                  className="text-[11px] font-mono text-theme-muted"
+                >
+                  Inherited workload: {formatWorkloadSummary(inheritedWorkload)}
+                </div>
+              )}
+
+              <OptimizationBreakdown
+                title="Optimizations"
+                preset={preset}
+                engine={engine}
+                quantization={quantization}
+                roles={resolvedRoles}
+                offload={estimateOrigin.offload}
+                establishedOptimizations={originDrift.isStale ? [] : estimateOrigin.establishedOptimizations}
+                isValidated={!originDrift.isStale}
+                compact
+                showOffItems={false}
+                testIdPrefix="deploy-opt"
+              />
+            </div>
+          )}
+
           <div className="grid gap-4 md:grid-cols-3">
             <div>
               <FieldLabel htmlFor="dep-cluster">Target Cluster</FieldLabel>
@@ -738,7 +1279,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
               <SelectInput
                 id="dep-preset"
                 value={preset}
-                onChange={(e) => setPreset(e.target.value as typeof preset)}
+                onChange={(e) => handlePresetChange(e.target.value as EstimatePreset)}
               >
                 <option value="dynamo-agg">dynamo-agg (Aggregated)</option>
                 <option value="dynamo-kv-router">dynamo-kv-router (KV-aware Routing)</option>
@@ -1296,6 +1837,19 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
         )}
       </Panel>
 
+      <SavedPlansPanel
+        deployments={deployments}
+        deploymentsLoaded={deploymentsLoaded}
+        refreshSignal={savedPlansRefreshSignal}
+        onSyncDeployments={() => {
+          refresh().catch(() => {});
+        }}
+        onRestorePlan={handleRestoreSavedPlan}
+        onReplanExpired={(detail) => {
+          void handleReplanExpired(detail);
+        }}
+      />
+
       <Panel
         title="Orphan Namespaces"
         subtitle="Inspect unreferenced workload namespaces while strictly protecting active Leases, active deployments, gpuvortex-storage, and system namespaces."
@@ -1420,7 +1974,7 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
           setModel(picked.repoId);
           setName(deriveDeploymentName(picked.repoId));
           if (picked.defaultEngine) setEngine(picked.defaultEngine);
-          if (picked.defaultPreset) setPreset(picked.defaultPreset);
+          if (picked.defaultPreset) handlePresetChange(picked.defaultPreset);
           if (
             picked.dtype === 'bf16' ||
             picked.dtype === 'fp16' ||

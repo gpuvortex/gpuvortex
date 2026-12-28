@@ -1,12 +1,11 @@
 // Copyright 2026 GPUVortex Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Activity,
   ArrowRight,
   ChevronRight,
-  Cpu,
   History,
   Info,
   RefreshCw,
@@ -42,6 +41,28 @@ import {
   type EstimateWorkloadConfig,
   type RoleConfig,
 } from '../../api/client';
+import { SimulationLoadField } from '../../components/SimulationLoadField';
+import {
+  SIMULATION_WORKLOAD_DEFAULTS,
+  SYNTHETIC_DEFAULTS_NOTICE,
+  acceleratorLimitPlaceholder,
+  computeClusterHealthyGpus,
+  createDefaultWorkloadForm,
+  isUsingSyntheticWorkloadDefaults,
+  sharedWorkloadToEstimateConfig,
+  sharedWorkloadToFormState,
+  validateSimulationLoadValue,
+  workloadFormToSharedProfile,
+  type ReestimatePrefill,
+  type SimulationWorkloadPrefill,
+  type WorkloadFormState,
+} from '../../lib/simulationWorkloadDefaults';
+import {
+  CandidateComparisonCards,
+  getCandidateId,
+  type CandidateComparisonError,
+} from '../deployments/CandidateComparisonCards';
+import { OptimizationBreakdown } from '../deployments/OptimizationBreakdown';
 import {
   Badge,
   Button,
@@ -58,7 +79,6 @@ import {
 import { ModelPickerModal } from '../catalog/ModelPickerModal';
 
 type EstimatorTab = 'support' | 'replay' | 'recommend';
-type LoadMode = 'concurrency' | 'rate';
 
 type DeployQuantization = 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
 
@@ -81,17 +101,6 @@ interface RoleBoundsFormState {
   dpMax: string;
   epMin: string;
   epMax: string;
-}
-
-interface WorkloadFormState {
-  inputTokens: string;
-  outputTokens: string;
-  loadMode: LoadMode;
-  targetConcurrency: string;
-  targetRequestRate: string;
-  cachedPrefixTokens: string;
-  randomRangeRatio: string;
-  seed: string;
 }
 
 interface OffloadFormState {
@@ -121,21 +130,12 @@ const EMPTY_ROLE_BOUNDS: RoleBoundsFormState = {
   epMax: '',
 };
 
-const DEFAULT_WORKLOAD_FORM: WorkloadFormState = {
-  inputTokens: '512',
-  outputTokens: '128',
-  loadMode: 'concurrency',
-  targetConcurrency: '16',
-  targetRequestRate: '4',
-  cachedPrefixTokens: '128',
-  randomRangeRatio: '0',
-  seed: '',
-};
+const DEFAULT_WORKLOAD_FORM: WorkloadFormState = createDefaultWorkloadForm();
 
 const DEFAULT_OFFLOAD_FORM: OffloadFormState = {
   prefixCachingEnabled: false,
   enabled: false,
-  cpuKvCacheGiB: '32',
+  cpuKvCacheGiB: String(SIMULATION_WORKLOAD_DEFAULTS.defaultJointOffloadGiB),
 };
 
 const ALL_PRESETS: EstimatePreset[] = ['dynamo-agg', 'dynamo-disagg', 'dynamo-kv-router'];
@@ -204,27 +204,19 @@ function formatRolesSummary(preset: EstimatePreset, roles: DeploymentRoles): str
   return `Worker: ${formatRoleToken(roles.worker)}`;
 }
 
-function buildWorkloadPayload(form: WorkloadFormState): EstimateWorkloadConfig {
-  const payload: EstimateWorkloadConfig = {
-    inputTokens: parsePositiveInt(form.inputTokens, 512),
-    outputTokens: parsePositiveInt(form.outputTokens, 128),
+function roleToForm(role?: RoleConfig): RoleFormState {
+  if (!role) return { ...DEFAULT_ROLE_FORM };
+  return {
+    replicas: String(Math.max(1, Math.floor(role.replicas || 1))),
+    tensorParallelSize: String(Math.max(1, Math.floor(role.tensorParallelSize || 1))),
+    pipelineParallelSize: String(Math.max(1, Math.floor(role.pipelineParallelSize || 1))),
+    dataParallelSize: String(Math.max(1, Math.floor(role.dataParallelSize || 1))),
+    expertParallelSize: String(Math.max(0, Math.floor(role.expertParallelSize || 0))),
   };
-  if (form.loadMode === 'concurrency') {
-    payload.targetConcurrency = parsePositiveInt(form.targetConcurrency, 16);
-  } else {
-    const rate = Number(form.targetRequestRate);
-    payload.targetRequestRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
-  }
-  const cached = parseNonNegativeInt(form.cachedPrefixTokens, 0);
-  if (cached > 0) payload.cachedPrefixTokens = cached;
-  const ratio = Number(form.randomRangeRatio);
-  if (Number.isFinite(ratio) && ratio > 0) payload.randomRangeRatio = ratio;
-  const seed = form.seed.trim();
-  if (seed !== '') {
-    const parsedSeed = Math.trunc(Number(seed));
-    if (Number.isFinite(parsedSeed)) payload.seed = parsedSeed;
-  }
-  return payload;
+}
+
+function buildWorkloadPayload(form: WorkloadFormState): EstimateWorkloadConfig {
+  return sharedWorkloadToEstimateConfig(workloadFormToSharedProfile(form));
 }
 
 function buildOffloadPayload(engine: EstimateEngine, form: OffloadFormState): EstimateOffloadConfig | undefined {
@@ -384,9 +376,23 @@ function WorkloadControls({
   value: WorkloadFormState;
   onChange: (next: WorkloadFormState) => void;
 }) {
+  const usingDefaults = isUsingSyntheticWorkloadDefaults(value);
   return (
     <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-3">
-      <div className="text-xs font-semibold uppercase tracking-wide text-theme-text">Synthetic Workload</div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-theme-text">
+          Synthetic Workload
+        </span>
+        {usingDefaults && (
+          <Badge
+            tone="warning"
+            size="xs"
+            data-testid={`${idPrefix}-synthetic-defaults-notice`}
+          >
+            {SYNTHETIC_DEFAULTS_NOTICE}
+          </Badge>
+        )}
+      </div>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div>
           <FieldLabel htmlFor={`${idPrefix}-input-tokens`}>Input Tokens</FieldLabel>
@@ -432,52 +438,22 @@ function WorkloadControls({
         </div>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-3 items-end">
-        <div className="sm:col-span-2 space-y-2">
-          <div className="flex flex-wrap items-center gap-4 text-xs font-semibold text-theme-text">
-            <label htmlFor={`${idPrefix}-load-concurrency`} className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                id={`${idPrefix}-load-concurrency`}
-                type="radio"
-                name={`${idPrefix}-load-mode`}
-                checked={value.loadMode === 'concurrency'}
-                onChange={() => onChange({ ...value, loadMode: 'concurrency' })}
-                className="accent-[var(--brand-accent)]"
-              />
-              <span>Target Concurrency</span>
-            </label>
-            <label htmlFor={`${idPrefix}-load-rate`} className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                id={`${idPrefix}-load-rate`}
-                type="radio"
-                name={`${idPrefix}-load-mode`}
-                checked={value.loadMode === 'rate'}
-                onChange={() => onChange({ ...value, loadMode: 'rate' })}
-                className="accent-[var(--brand-accent)]"
-              />
-              <span>Target Request Rate (req/s)</span>
-            </label>
-          </div>
-          {value.loadMode === 'concurrency' ? (
-            <TextInput
-              id={`${idPrefix}-concurrency`}
-              type="number"
-              min={1}
-              value={value.targetConcurrency}
-              onChange={(e) => onChange({ ...value, targetConcurrency: e.target.value })}
-              aria-label="Target concurrency"
-            />
-          ) : (
-            <TextInput
-              id={`${idPrefix}-request-rate`}
-              type="number"
-              min={0.1}
-              step={0.5}
-              value={value.targetRequestRate}
-              onChange={(e) => onChange({ ...value, targetRequestRate: e.target.value })}
-              aria-label="Target request rate"
-            />
-          )}
+      <div className="grid gap-3 sm:grid-cols-3 items-start">
+        <div className="sm:col-span-2">
+          <SimulationLoadField
+            idPrefix={idPrefix}
+            loadMode={value.loadMode}
+            targetConcurrency={value.targetConcurrency}
+            targetRequestRate={value.targetRequestRate}
+            onChange={(next) =>
+              onChange({
+                ...value,
+                loadMode: next.loadMode,
+                targetConcurrency: next.targetConcurrency,
+                targetRequestRate: next.targetRequestRate,
+              })
+            }
+          />
         </div>
         <div>
           <FieldLabel htmlFor={`${idPrefix}-seed`}>Seed (optional)</FieldLabel>
@@ -731,9 +707,19 @@ export interface EstimateViewProps {
   onApplyToDeploy: (prefill: EstimateDeployPrefill) => void;
   prefill?: CatalogModelPrefill | null;
   onPrefillConsumed?: () => void;
+  reestimatePrefill?: ReestimatePrefill | null;
+  onReestimatePrefillConsumed?: () => void;
+  onApplyWorkloadToSimulation?: (prefill: SimulationWorkloadPrefill) => void;
 }
 
-export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: EstimateViewProps) {
+export function EstimateView({
+  onApplyToDeploy,
+  prefill,
+  onPrefillConsumed,
+  reestimatePrefill,
+  onReestimatePrefillConsumed,
+  onApplyWorkloadToSimulation,
+}: EstimateViewProps) {
   const [activeTab, setActiveTab] = useState<EstimatorTab>('support');
   const [pickerTarget, setPickerTarget] = useState<EstimatorTab | null>(null);
   const [status, setStatus] = useState<EstimateStatusResponse | null>(null);
@@ -794,15 +780,29 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
   const [recSlaE2e, setRecSlaE2e] = useState('');
   const [recWorkload, setRecWorkload] = useState<WorkloadFormState>({ ...DEFAULT_WORKLOAD_FORM });
   const [recOffload, setRecOffload] = useState<OffloadFormState>({ ...DEFAULT_OFFLOAD_FORM });
-  const [recPresets, setRecPresets] = useState<EstimatePreset[]>(['dynamo-agg', 'dynamo-disagg']);
-  const [recMaxTotalGpus, setRecMaxTotalGpus] = useState('16');
+  const [recPresets, setRecPresets] = useState<EstimatePreset[]>(['dynamo-agg', 'dynamo-kv-router', 'dynamo-disagg']);
+  const [recJointSearch, setRecJointSearch] = useState(true);
+  const [recMaxTotalGpus, setRecMaxTotalGpus] = useState('');
   const [recGpusPerNode, setRecGpusPerNode] = useState('8');
   const [recWorkerBounds, setRecWorkerBounds] = useState<RoleBoundsFormState>({ ...EMPTY_ROLE_BOUNDS });
   const [recPrefillBounds, setRecPrefillBounds] = useState<RoleBoundsFormState>({ ...EMPTY_ROLE_BOUNDS });
   const [recDecodeBounds, setRecDecodeBounds] = useState<RoleBoundsFormState>({ ...EMPTY_ROLE_BOUNDS });
   const [recResult, setRecResult] = useState<EstimateRecommendResponse | null>(null);
   const [recError, setRecError] = useState('');
+  const [recApiError, setRecApiError] = useState<CandidateComparisonError | null>(null);
+  const [selectedCandidateId, setSelectedCandidateId] = useState('');
   const [recLoading, setRecLoading] = useState(false);
+  const [reestimateBanner, setReestimateBanner] = useState<{
+    sourceLabel: string;
+    preset: string;
+    model: string;
+  } | null>(null);
+
+  const selectedRecClusterHealthyGpus = useMemo(() => {
+    if (!recClusterId) return undefined;
+    const found = clusters.find((c) => c.id === recClusterId);
+    return computeClusterHealthyGpus(found);
+  }, [clusters, recClusterId]);
 
   // Enforce strict CPU KV offload gating when engine or prefix caching changes.
   useEffect(() => {
@@ -887,6 +887,51 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
     onPrefillConsumed?.();
   }, [prefill, onPrefillConsumed]);
 
+  useEffect(() => {
+    if (!reestimatePrefill) return;
+    const wf = sharedWorkloadToFormState(reestimatePrefill.workload);
+    setReplayModel(reestimatePrefill.model);
+    setReplayEngine(reestimatePrefill.engine);
+    setReplayPreset(reestimatePrefill.preset);
+    if (reestimatePrefill.quantization) setReplayQuant(reestimatePrefill.quantization);
+    if (reestimatePrefill.clusterId !== undefined) setReplayClusterId(reestimatePrefill.clusterId);
+    if (reestimatePrefill.gpuSku) setReplayGpuSku(reestimatePrefill.gpuSku);
+    setReplayWorkload(wf);
+    if (reestimatePrefill.roles.worker) setReplayWorker(roleToForm(reestimatePrefill.roles.worker));
+    if (reestimatePrefill.roles.prefill) setReplayPrefill(roleToForm(reestimatePrefill.roles.prefill));
+    if (reestimatePrefill.roles.decode) setReplayDecode(roleToForm(reestimatePrefill.roles.decode));
+    if (reestimatePrefill.offload) {
+      setReplayOffload({
+        prefixCachingEnabled: Boolean(reestimatePrefill.offload.prefixCachingEnabled),
+        enabled: Boolean(reestimatePrefill.offload.enabled),
+        cpuKvCacheGiB:
+          reestimatePrefill.offload.cpuKvCacheGiB && reestimatePrefill.offload.cpuKvCacheGiB > 0
+            ? String(reestimatePrefill.offload.cpuKvCacheGiB)
+            : String(SIMULATION_WORKLOAD_DEFAULTS.defaultJointOffloadGiB),
+      });
+    }
+
+    setRecModel(reestimatePrefill.model);
+    setRecEngine(reestimatePrefill.engine);
+    if (reestimatePrefill.quantization) setRecQuant(reestimatePrefill.quantization);
+    if (reestimatePrefill.clusterId !== undefined) setRecClusterId(reestimatePrefill.clusterId);
+    if (reestimatePrefill.gpuSku) setRecGpuSku(reestimatePrefill.gpuSku);
+    setRecWorkload(wf);
+    if (reestimatePrefill.workload.sla) {
+      setRecSlaTtft(reestimatePrefill.workload.sla.ttftTargetMs ? String(reestimatePrefill.workload.sla.ttftTargetMs) : '');
+      setRecSlaTpot(reestimatePrefill.workload.sla.tpotTargetMs ? String(reestimatePrefill.workload.sla.tpotTargetMs) : '');
+      setRecSlaItl(reestimatePrefill.workload.sla.itlTargetMs ? String(reestimatePrefill.workload.sla.itlTargetMs) : '');
+      setRecSlaE2e(reestimatePrefill.workload.sla.e2eTargetMs ? String(reestimatePrefill.workload.sla.e2eTargetMs) : '');
+    }
+    setActiveTab(reestimatePrefill.targetTab);
+    setReestimateBanner({
+      sourceLabel: reestimatePrefill.sourceLabel || 'Deployments workbench',
+      preset: reestimatePrefill.preset,
+      model: reestimatePrefill.model,
+    });
+    onReestimatePrefillConsumed?.();
+  }, [reestimatePrefill, onReestimatePrefillConsumed]);
+
   async function handleSupportSubmit(e: FormEvent) {
     e.preventDefault();
     setSupportError('');
@@ -913,6 +958,16 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
 
   async function handleReplaySubmit(e: FormEvent) {
     e.preventDefault();
+    const loadErr = validateSimulationLoadValue(
+      replayWorkload.loadMode,
+      replayWorkload.loadMode === 'concurrency'
+        ? replayWorkload.targetConcurrency
+        : replayWorkload.targetRequestRate,
+    );
+    if (loadErr) {
+      setReplayError(loadErr);
+      return;
+    }
     setReplayError('');
     setReplayLoading(true);
     try {
@@ -954,7 +1009,18 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
 
   async function handleRecommendSubmit(e: FormEvent) {
     e.preventDefault();
+    const loadErr = validateSimulationLoadValue(
+      recWorkload.loadMode,
+      recWorkload.loadMode === 'concurrency'
+        ? recWorkload.targetConcurrency
+        : recWorkload.targetRequestRate,
+    );
+    if (loadErr) {
+      setRecError(loadErr);
+      return;
+    }
     setRecError('');
+    setRecApiError(null);
     setRecLoading(true);
     try {
       const sla: EstimateSLAConfig = {};
@@ -995,12 +1061,27 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
         offload: buildOffloadPayload(recEngine, recOffload),
         searchSpace: Object.keys(searchSpace).length > 0 ? searchSpace : undefined,
         maxCandidates: maxCandidates && maxCandidates > 0 ? maxCandidates : undefined,
+        jointSearch: recJointSearch,
+        validateAdaptations: true,
       });
       setRecResult(res);
+      setRecApiError(null);
+      setSelectedCandidateId(res.candidates.length > 0 ? getCandidateId(res.candidates[0]) : '');
       await loadRuns(runFilterKind);
     } catch (err) {
       setRecResult(null);
-      setRecError(formatEstimateError(err));
+      setSelectedCandidateId('');
+      if (err instanceof ApiError) {
+        setRecApiError({
+          status: err.status,
+          code: err.code,
+          message: formatEstimateError(err),
+        });
+      } else {
+        setRecApiError({
+          message: formatEstimateError(err),
+        });
+      }
     } finally {
       setRecLoading(false);
     }
@@ -1021,6 +1102,19 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
     }
   }
 
+  function currentRecSla(): EstimateSLAConfig | undefined {
+    const sla: EstimateSLAConfig = {};
+    const ttft = parseOptionalPositiveFloat(recSlaTtft);
+    const tpot = parseOptionalPositiveFloat(recSlaTpot);
+    const itl = parseOptionalPositiveFloat(recSlaItl);
+    const e2e = parseOptionalPositiveFloat(recSlaE2e);
+    if (ttft !== undefined) sla.ttftTargetMs = ttft;
+    if (tpot !== undefined) sla.tpotTargetMs = tpot;
+    if (itl !== undefined) sla.itlTargetMs = itl;
+    if (e2e !== undefined) sla.e2eTargetMs = e2e;
+    return Object.keys(sla).length > 0 ? sla : undefined;
+  }
+
   function applyReplayResult(res: EstimateReplayResponse) {
     onApplyToDeploy({
       id: `replay-${res.runId || Date.now()}`,
@@ -1031,12 +1125,27 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
       preset: res.preset,
       engine: res.engine,
       quantization: toDeployQuantization(res.quantization),
+      gpuSku: res.gpuSku,
       roles: res.roles,
+      workload: res.workload,
+      offload: res.offload,
+      totalGpus: res.totalGpus,
+      predictedMetrics: {
+        ttftMs: res.ttftMs,
+        tpotMs: res.tpotMs,
+        itlMs: res.itlMs,
+        e2eMs: res.e2eMs,
+        throughputTokensPerSec: res.throughputTokensPerSec,
+        requestRateRps: res.requestRateRps,
+        prefixCacheReusedRatio: res.prefixCacheReusedRatio,
+        requestAccounting: res.requestAccounting,
+      },
       summary: `${res.totalGpus} GPUs · TTFT ${res.ttftMs.toFixed(1)} ms · TPOT ${res.tpotMs.toFixed(1)} ms`,
     });
   }
 
   function applyCandidate(res: EstimateRecommendResponse, cand: EstimateRecommendationCandidate) {
+    const candId = getCandidateId(cand);
     onApplyToDeploy({
       id: `rec-${res.runId || Date.now()}-r${cand.rank}`,
       sourceKind: 'recommend',
@@ -1046,7 +1155,17 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
       preset: cand.preset,
       engine: cand.engine,
       quantization: toDeployQuantization(cand.quantization),
+      gpuSku: res.gpuSku,
       roles: cand.roles,
+      workload: buildWorkloadPayload(recWorkload),
+      sla: currentRecSla(),
+      offload: cand.offload,
+      predictedMetrics: cand.predictedMetrics,
+      totalGpus: cand.totalGpus,
+      score: cand.score,
+      establishedOptimizations: cand.establishedOptimizations,
+      candidates: res.candidates,
+      selectedCandidateId: candId,
       summary: `Rank #${cand.rank} · ${cand.totalGpus} GPUs · TTFT ${cand.predictedMetrics.ttftMs.toFixed(1)} ms · TPOT ${cand.predictedMetrics.tpotMs.toFixed(1)} ms`,
     });
   }
@@ -1121,6 +1240,27 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
           </p>
         </div>
       </div>
+
+      {/* Re-estimate prefill banner */}
+      {reestimateBanner && (
+        <div
+          role="status"
+          data-testid="estimate-reestimate-banner"
+          className="rounded-lg border border-accent/30 bg-accent-tint px-4 py-3 text-xs text-accent flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              Pre-filled for re-estimation from {reestimateBanner.sourceLabel}
+            </div>
+            <div className="font-mono text-theme-text">
+              {reestimateBanner.model} · {reestimateBanner.preset}
+            </div>
+          </div>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setReestimateBanner(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
 
       {/* Mode tabs */}
       <div className="space-y-4">
@@ -1469,15 +1609,33 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
                       {replayResult.runId ? ` · ${replayResult.runId}` : ''}
                     </div>
                   </div>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    onClick={() => applyReplayResult(replayResult)}
-                  >
-                    <span>Apply to Dynamo Deploy</span>
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onApplyWorkloadToSimulation && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          onApplyWorkloadToSimulation({
+                            id: `est-replay-sim-${replayResult.runId || Date.now()}`,
+                            sourceLabel: `AISimulate Replay (${replayResult.model})`,
+                            workload: workloadFormToSharedProfile(replayWorkload),
+                          })
+                        }
+                      >
+                        Carry Workload to Evaluations
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      onClick={() => applyReplayResult(replayResult)}
+                    >
+                      <span>Apply to Dynamo Deploy</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </div>
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -1534,6 +1692,17 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
                     <span>Offloaded tok: {replayResult.requestAccounting.offloadedTokens.toLocaleString()}</span>
                   </div>
                 </div>
+
+                <OptimizationBreakdown
+                  title="Optimizations"
+                  preset={replayResult.preset}
+                  engine={replayResult.engine}
+                  quantization={replayResult.quantization}
+                  roles={replayResult.roles}
+                  offload={replayResult.offload}
+                  isValidated
+                  testIdPrefix="replay-opt"
+                />
 
                 {replayResult.warnings.length > 0 && (
                   <div className="rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning space-y-1">
@@ -1624,6 +1793,9 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
                   >
                     <option value="pareto">pareto</option>
                     <option value="min_gpus">min_gpus</option>
+                    <option value="throughput_per_gpu">throughput_per_gpu</option>
+                    <option value="e2e_latency">e2e_latency</option>
+                    <option value="throughput">throughput</option>
                   </SelectInput>
                 </div>
                 <div>
@@ -1729,8 +1901,23 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
               />
 
               <div className="rounded-lg border border-theme-border bg-theme-bg p-4 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wide text-theme-text">
-                  Search Space
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-theme-text">
+                    Search Space
+                  </span>
+                  <label
+                    htmlFor="est-rec-joint-search"
+                    className="flex items-center gap-2 text-xs font-semibold text-theme-text cursor-pointer"
+                  >
+                    <input
+                      id="est-rec-joint-search"
+                      type="checkbox"
+                      checked={recJointSearch}
+                      onChange={(e) => setRecJointSearch(e.target.checked)}
+                      className="h-4 w-4 rounded border-control-line accent-[var(--brand-accent)]"
+                    />
+                    <span>Joint topology &amp; KV optimization search</span>
+                  </label>
                 </div>
                 <div className="grid gap-3 md:grid-cols-3 items-end">
                   <div className="space-y-1.5">
@@ -1758,9 +1945,15 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
                       id="est-rec-max-gpus"
                       type="number"
                       min={1}
+                      placeholder={acceleratorLimitPlaceholder(selectedRecClusterHealthyGpus)}
                       value={recMaxTotalGpus}
                       onChange={(e) => setRecMaxTotalGpus(e.target.value)}
                     />
+                    <p className="mt-1 text-[11px] text-theme-muted">
+                      {selectedRecClusterHealthyGpus
+                        ? `Cluster healthy cap: ${selectedRecClusterHealthyGpus} GPUs`
+                        : `Default limit: ${SIMULATION_WORKLOAD_DEFAULTS.maxTotalGpus} GPUs`}
+                    </p>
                   </div>
                   <div>
                     <FieldLabel htmlFor="est-rec-gpus-per-node">GPUs Per Node</FieldLabel>
@@ -1808,40 +2001,29 @@ export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: Es
               </Button>
             </form>
 
-            {recResult && (
-              <div data-testid="estimate-recommend-result" className="mt-6 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge tone="brand" size="xs">Simulated Recommendations</Badge>
-                    <span className="font-mono text-theme-text">{recResult.model}</span>
-                    <span className="text-theme-muted">
-                      {recResult.gpuSku} · {recResult.objective} · {recResult.strategy}
-                    </span>
-                  </div>
-                  <span className="font-mono tabular-nums text-theme-muted">
-                    {recResult.candidates.length} candidate{recResult.candidates.length === 1 ? '' : 's'}
-                    {recResult.runId ? ` · ${recResult.runId}` : ''}
-                  </span>
-                </div>
+            {(recResult || recApiError) && (
+              <div data-testid="estimate-recommend-result" className="mt-6 space-y-4">
+                <CandidateComparisonCards
+                  candidates={recResult?.candidates ?? []}
+                  excludedCandidates={recResult?.excludedCandidates}
+                  defaultsApplied={recResult?.defaultsApplied}
+                  warnings={recResult?.warnings}
+                  error={recApiError}
+                  selectedCandidateId={selectedCandidateId}
+                  onSelectCandidate={(id) => setSelectedCandidateId(id)}
+                  onApplyCandidate={(cand) => recResult && applyCandidate(recResult, cand)}
+                  isSyntheticDefaults={
+                    isUsingSyntheticWorkloadDefaults(recWorkload) ||
+                    Boolean(recResult?.defaultsApplied?.length)
+                  }
+                  runId={recResult?.runId}
+                  strategy={recResult?.strategy}
+                  objective={recResult?.objective}
+                  model={recResult?.model}
+                  gpuSku={recResult?.gpuSku}
+                />
 
-                {recResult.warnings.length > 0 && (
-                  <div className="rounded-lg border border-warning/30 bg-warning-bg px-3 py-2 text-xs text-warning space-y-1">
-                    {recResult.warnings.map((w) => (
-                      <div key={w} className="flex items-start gap-1.5">
-                        <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-                        <span>{w}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {recResult.candidates.length === 0 ? (
-                  <EmptyState
-                    icon={<Cpu className="h-5 w-5" />}
-                    title="No candidates matched the search bounds"
-                    description="Widen Max Total GPUs, adjust presets, or relax quantization limits and try again."
-                  />
-                ) : (
+                {recResult && recResult.candidates.length > 0 && (
                   <div className="overflow-x-auto rounded-lg border border-theme-border">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead className="bg-theme-bg border-b border-theme-border text-theme-muted uppercase tracking-wide">

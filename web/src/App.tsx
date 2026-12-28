@@ -12,6 +12,7 @@ import { EstimateView } from './features/estimate/EstimateView';
 import { SimulationsView } from './features/simulation/SimulationsView';
 import { StorageView } from './features/storage/StorageView';
 import { TelemetryView } from './features/telemetry/TelemetryView';
+import type { ReestimatePrefill, SimulationWorkloadPrefill } from './lib/simulationWorkloadDefaults';
 
 const THEME_STORAGE_KEY = 'gpuvortex-theme';
 
@@ -27,6 +28,8 @@ export function App() {
   const [deployPrefill, setDeployPrefill] = useState<EstimateDeployPrefill | null>(null);
   const [estimatePrefill, setEstimatePrefill] = useState<CatalogModelPrefill | null>(null);
   const [storagePrefill, setStoragePrefill] = useState<CatalogModelPrefill | null>(null);
+  const [reestimatePrefill, setReestimatePrefill] = useState<ReestimatePrefill | null>(null);
+  const [simulationPrefill, setSimulationPrefill] = useState<SimulationWorkloadPrefill | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -53,6 +56,8 @@ export function App() {
     setDeployPrefill(null);
     setEstimatePrefill(null);
     setStoragePrefill(null);
+    setReestimatePrefill(null);
+    setSimulationPrefill(null);
   }
 
   function handleApplyEstimateToDeploy(prefill: EstimateDeployPrefill) {
@@ -92,6 +97,16 @@ export function App() {
     setView('storage');
   }
 
+  function handleReestimateFromDeploy(prefill: ReestimatePrefill) {
+    setReestimatePrefill(prefill);
+    setView('estimate');
+  }
+
+  function handleApplyWorkloadToSimulation(prefill: SimulationWorkloadPrefill) {
+    setSimulationPrefill(prefill);
+    setView('simulations');
+  }
+
   if (checking) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-theme-bg text-sm text-theme-muted">
@@ -127,15 +142,25 @@ export function App() {
           onApplyToDeploy={handleApplyEstimateToDeploy}
           prefill={estimatePrefill}
           onPrefillConsumed={() => setEstimatePrefill(null)}
+          reestimatePrefill={reestimatePrefill}
+          onReestimatePrefillConsumed={() => setReestimatePrefill(null)}
+          onApplyWorkloadToSimulation={handleApplyWorkloadToSimulation}
         />
       )}
       {view === 'deployments' && (
         <DeploymentsView
           prefill={deployPrefill}
           onPrefillConsumed={() => setDeployPrefill(null)}
+          onReestimate={handleReestimateFromDeploy}
+          onApplyWorkloadToSimulation={handleApplyWorkloadToSimulation}
         />
       )}
-      {view === 'simulations' && <SimulationsView />}
+      {view === 'simulations' && (
+        <SimulationsView
+          workloadPrefill={simulationPrefill}
+          onWorkloadPrefillConsumed={() => setSimulationPrefill(null)}
+        />
+      )}
       {view === 'storage' && (
         <StorageView
           prefill={storagePrefill}
