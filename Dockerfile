@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build the static Go control-plane binary
-FROM golang:1.23-alpine AS api-build
+FROM golang:1.25-alpine AS api-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
