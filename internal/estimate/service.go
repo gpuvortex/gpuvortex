@@ -568,7 +568,7 @@ func validateSupportRequest(req SupportRequest) (SupportRequest, error) {
 	req.Quantization = strings.ToLower(strings.TrimSpace(req.Quantization))
 	req.Preset = strings.ToLower(strings.TrimSpace(req.Preset))
 	if req.Preset != "" && !isValidPreset(req.Preset) {
-		return SupportRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)", req.Preset)}
+		return SupportRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)", req.Preset)}
 	}
 	return req, nil
 }
@@ -594,7 +594,7 @@ func validateReplayRequest(req ReplayRequest) (ReplayRequest, error) {
 	if req.Preset == "" {
 		req.Preset = PresetAggregated
 	} else if !isValidPreset(req.Preset) {
-		return ReplayRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)", req.Preset)}
+		return ReplayRequest{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)", req.Preset)}
 	}
 
 	req.Engine = strings.ToLower(strings.TrimSpace(req.Engine))
@@ -672,7 +672,7 @@ func validateRecommendRequest(req RecommendRequest) (RecommendRequest, []string,
 
 	req.Preset = strings.ToLower(strings.TrimSpace(req.Preset))
 	if req.Preset != "" && !isValidPreset(req.Preset) {
-		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)", req.Preset)}
+		return RecommendRequest{}, nil, &APIError{Status: http.StatusBadRequest, Code: "invalid_preset", Message: fmt.Sprintf("unsupported preset %q (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)", req.Preset)}
 	}
 
 	req.Engine = strings.ToLower(strings.TrimSpace(req.Engine))
@@ -839,8 +839,12 @@ func validateAndNormalizeRoles(preset string, flatReplicas, flatTP int, input *D
 				Decode:  &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
 			}, nil
 		}
+		worker := RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1}
+		if preset == PresetWideEP {
+			worker.ExpertParallelSize = worker.TensorParallelSize * worker.DataParallelSize
+		}
 		return DeploymentRoles{
-			Worker: &RoleConfig{Replicas: flatReplicas, TensorParallelSize: flatTP, PipelineParallelSize: 1, DataParallelSize: 1},
+			Worker: &worker,
 		}, nil
 	}
 	if preset == PresetDisaggregated {
@@ -876,6 +880,9 @@ func validateAndNormalizeRoles(preset string, flatReplicas, flatTP int, input *D
 		}
 		worker = norm
 	}
+	if preset == PresetWideEP && worker.ExpertParallelSize == 0 {
+		worker.ExpertParallelSize = worker.TensorParallelSize * worker.DataParallelSize
+	}
 	return DeploymentRoles{Worker: &worker}, nil
 }
 
@@ -888,6 +895,13 @@ func normalizeRole(roleName string, rc RoleConfig) (RoleConfig, error) {
 	}
 	if rc.PipelineParallelSize < 0 || rc.DataParallelSize < 0 || rc.ExpertParallelSize < 0 || rc.MaxModelLen < 0 {
 		return RoleConfig{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_roles", Message: roleName + " parallelism and maxModelLen values must be >= 0"}
+	}
+	backend := strings.ToLower(strings.TrimSpace(rc.WideEPBackend))
+	if backend != "" && backend != "deepep" && backend != "nccl" {
+		return RoleConfig{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_roles", Message: fmt.Sprintf("%s wideEpBackend %q is unsupported (allowed: deepep, nccl)", roleName, rc.WideEPBackend)}
+	}
+	if rc.WideEPNumSlots < 0 {
+		return RoleConfig{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_roles", Message: roleName + " wideEpNumSlots must be >= 0"}
 	}
 	if rc.GPUMemoryUtilization != 0 && (math.IsNaN(rc.GPUMemoryUtilization) || math.IsInf(rc.GPUMemoryUtilization, 0) || rc.GPUMemoryUtilization <= 0 || rc.GPUMemoryUtilization > 1) {
 		return RoleConfig{}, &APIError{Status: http.StatusBadRequest, Code: "invalid_roles", Message: roleName + " gpuMemoryUtilization must be in (0, 1]"}
@@ -912,6 +926,9 @@ func normalizeRole(roleName string, rc RoleConfig) (RoleConfig, error) {
 		PipelineParallelSize: pp,
 		DataParallelSize:     dp,
 		ExpertParallelSize:   rc.ExpertParallelSize,
+		DPAttention:          rc.DPAttention,
+		WideEPBackend:        backend,
+		WideEPNumSlots:       rc.WideEPNumSlots,
 		MaxModelLen:          rc.MaxModelLen,
 		GPUMemoryUtilization: rc.GPUMemoryUtilization,
 		EngineArgs:           args,
@@ -1020,7 +1037,7 @@ func isValidStrategy(s string) bool {
 }
 
 func isValidPreset(p string) bool {
-	return p == PresetAggregated || p == PresetKVRouter || p == PresetDisaggregated
+	return p == PresetAggregated || p == PresetKVRouter || p == PresetDisaggregated || p == PresetWideEP
 }
 
 func isValidEngine(e string) bool {
@@ -1049,6 +1066,8 @@ func validateCandidateAgainstSearchSpace(cand RecommendationCandidate, req Recom
 		if !containsString(req.SearchSpace.Presets, cand.Preset) {
 			return false, fmt.Sprintf("preset %q is outside searchSpace.presets", cand.Preset)
 		}
+	} else if cand.Preset == PresetWideEP && req.Preset != PresetWideEP {
+		return false, "preset \"dynamo-wide-ep\" requires explicit opt-in via preset or searchSpace.presets"
 	} else if !req.JointSearch && req.Preset != "" && cand.Preset != req.Preset {
 		return false, fmt.Sprintf("preset %q does not match requested preset %q", cand.Preset, req.Preset)
 	}

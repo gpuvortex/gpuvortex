@@ -145,3 +145,111 @@ func TestEstimateCapacityScenarios(t *testing.T) {
 		}
 	}
 }
+
+func TestEstimateCapacityMoEAndWideEP(t *testing.T) {
+	// 1. Mixtral-8x7B bf16 TP=1, DP=4, EP=4 shards experts across EP=4 and fits on 80 GiB H100.
+	mixtralOK, err := EstimateCapacity(CapacityEstimateRequest{
+		Model:        "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset:       PresetWideEP,
+		Engine:       EngineVLLM,
+		Quantization: "bf16",
+		GPUSku:       "NVIDIA-H100-80GB-HBM3",
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 1, DataParallelSize: 4, ExpertParallelSize: 4},
+		},
+	})
+	if err != nil {
+		t.Fatalf("mixtral wide-ep error: %v", err)
+	}
+	if !mixtralOK.Valid || len(mixtralOK.Warnings) != 0 {
+		t.Fatalf("expected valid Mixtral Wide-EP on H100 with no warnings, got %+v", mixtralOK)
+	}
+
+	// 2. DeepSeek-R1 fp8 TP=1, DP=4, EP=4 exceeds 80 GiB VRAM.
+	dsFail, err := EstimateCapacity(CapacityEstimateRequest{
+		Model:        "deepseek-ai/DeepSeek-R1",
+		Preset:       PresetWideEP,
+		Engine:       EngineVLLM,
+		Quantization: "fp8",
+		GPUMemoryGiB: 80,
+		GPUSku:       "NVIDIA-H100-80GB-HBM3",
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 1, DataParallelSize: 4, ExpertParallelSize: 4},
+		},
+	})
+	if err != nil {
+		t.Fatalf("deepseek wide-ep error: %v", err)
+	}
+	if dsFail.Valid || len(dsFail.Roles[0].Issues) == 0 {
+		t.Fatalf("expected insufficient VRAM failure for DeepSeek-R1 EP=4 on 80 GiB, got %+v", dsFail)
+	}
+
+	// 3. Invalid EP divisibility sets Valid=false with clear issue and recommendation.
+	for _, ep := range []int{3, 8} {
+		divFail, err := EstimateCapacity(CapacityEstimateRequest{
+			Model:        "mistralai/Mixtral-8x7B-Instruct-v0.1",
+			Preset:       PresetWideEP,
+			Quantization: "bf16",
+			GPUMemoryGiB: 80,
+			Roles: &DeploymentRoles{
+				Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, DataParallelSize: 2, ExpertParallelSize: ep},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ep=%d estimate error: %v", ep, err)
+		}
+		if divFail.Valid || !strings.Contains(strings.Join(divFail.Roles[0].Issues, " "), "expertParallelSize") || len(divFail.Recommendations) == 0 {
+			t.Fatalf("expected EP divisibility failure for ep=%d, got %+v", ep, divFail)
+		}
+	}
+
+	// 4. All 9 NVIDIA Hopper/Blackwell target SKUs emit zero architecture warnings (case-insensitive).
+	targetSKUs := []string{
+		"NVIDIA-H100-80GB-HBM3",
+		"h200-sxm-141gb",
+		"NVIDIA-H800-80GB",
+		"NVIDIA-H20-96GB",
+		"gh200",
+		"NVIDIA-B200-192GB",
+		"b300",
+		"GB200",
+		"gb300-nvl72",
+	}
+	for _, sku := range targetSKUs {
+		res, err := EstimateCapacity(CapacityEstimateRequest{
+			Model:        "mistralai/Mixtral-8x7B-Instruct-v0.1",
+			Preset:       PresetWideEP,
+			Quantization: "fp8",
+			GPUSku:       sku,
+			Roles: &DeploymentRoles{
+				Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, DataParallelSize: 2, ExpertParallelSize: 4},
+			},
+		})
+		if err != nil {
+			t.Fatalf("sku=%s error: %v", sku, err)
+		}
+		if !res.Valid || len(res.Warnings) != 0 {
+			t.Fatalf("expected valid without warning for Hopper/Blackwell SKU %q, got %+v", sku, res)
+		}
+	}
+
+	// 5. Non-Hopper/Blackwell GPUs emit warning ONLY (Valid stays true when VRAM fits).
+	nonTargetSKUs := []string{"NVIDIA-A100-SXM4-80GB", "NVIDIA-L40S-48GB", "NVIDIA-L4"}
+	for _, sku := range nonTargetSKUs {
+		res, err := EstimateCapacity(CapacityEstimateRequest{
+			Model:        "Qwen/Qwen3-8B",
+			Preset:       PresetWideEP,
+			Quantization: "fp8",
+			GPUSku:       sku,
+			Roles: &DeploymentRoles{
+				Worker: &RoleConfig{Replicas: 1, TensorParallelSize: 2, DataParallelSize: 2, ExpertParallelSize: 4},
+			},
+		})
+		if err != nil {
+			t.Fatalf("non-target sku=%s error: %v", sku, err)
+		}
+		if !res.Valid || len(res.Warnings) == 0 {
+			t.Fatalf("expected warning-only non-blocking result for %q, got %+v", sku, res)
+		}
+	}
+}

@@ -44,7 +44,9 @@ MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB
 GIB_BYTES = 1024 * 1024 * 1024
 SCORE_SOURCE_AISIMULATE = "aisimulate"
 
-VALID_PRESETS = ("dynamo-agg", "dynamo-kv-router", "dynamo-disagg")
+DEFAULT_SEARCH_PRESETS = ("dynamo-agg", "dynamo-kv-router", "dynamo-disagg")
+VALID_PRESETS = ("dynamo-agg", "dynamo-kv-router", "dynamo-disagg", "dynamo-wide-ep")
+VALID_WIDE_EP_BACKENDS = ("", "deepep", "nccl")
 VALID_ENGINES = ("vllm", "sglang", "trtllm")
 VALID_QUANTIZATIONS = ("fp32", "bf16", "fp16", "fp8", "int8", "int4")
 VALID_OBJECTIVES = ("find_configuration", "find_capacity")
@@ -237,6 +239,21 @@ def _call_compatible(fn: Callable[..., Any], kwargs: Mapping[str, Any]) -> Any:
     return fn(**accepted)
 
 
+def _callable_accepts_any_kwarg(fn: Callable[..., Any], names: tuple[str, ...]) -> bool:
+    """Return True if fn accepts **kwargs or at least one named keyword argument."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return any(
+        name in params and params[name].kind != inspect.Parameter.POSITIONAL_ONLY
+        for name in names
+    )
+
+
 def _invoke_with_optional_arg(fn: Callable[..., Any], arg: Any) -> Any:
     """Call a single-argument or zero-argument method cleanly."""
     try:
@@ -349,6 +366,26 @@ def _normalize_role(role_name: str, raw: Any) -> dict[str, Any]:
     dp = _as_non_negative_int(raw.get("dataParallelSize"), f"{role_name}.dataParallelSize", "invalid_roles") or 1
     ep = _as_non_negative_int(raw.get("expertParallelSize"), f"{role_name}.expertParallelSize", "invalid_roles")
     max_model_len = _as_non_negative_int(raw.get("maxModelLen"), f"{role_name}.maxModelLen", "invalid_roles")
+    wide_ep_backend_raw = raw.get("wideEpBackend")
+    wide_ep_backend = ""
+    if wide_ep_backend_raw is not None:
+        if not isinstance(wide_ep_backend_raw, str):
+            raise BridgeValidationError("invalid_roles", f"{role_name}.wideEpBackend must be a string", status=422)
+        wide_ep_backend = wide_ep_backend_raw.strip().lower()
+        if wide_ep_backend not in VALID_WIDE_EP_BACKENDS:
+            raise BridgeValidationError(
+                "invalid_roles",
+                f'{role_name} wideEpBackend "{wide_ep_backend_raw}" is unsupported (allowed: deepep, nccl)',
+                status=422,
+            )
+    wide_ep_num_slots = _as_non_negative_int(
+        raw.get("wideEpNumSlots"),
+        f"{role_name}.wideEpNumSlots",
+        "invalid_roles",
+    )
+    dp_attention_raw = raw.get("dpAttention")
+    if dp_attention_raw is not None and not isinstance(dp_attention_raw, bool):
+        raise BridgeValidationError("invalid_roles", f"{role_name}.dpAttention must be a boolean", status=422)
 
     out: dict[str, Any] = {
         "replicas": replicas,
@@ -358,6 +395,12 @@ def _normalize_role(role_name: str, raw: Any) -> dict[str, Any]:
     }
     if ep > 0:
         out["expertParallelSize"] = ep
+    if dp_attention_raw:
+        out["dpAttention"] = True
+    if wide_ep_backend:
+        out["wideEpBackend"] = wide_ep_backend
+    if wide_ep_num_slots > 0:
+        out["wideEpNumSlots"] = wide_ep_num_slots
     if max_model_len > 0:
         out["maxModelLen"] = max_model_len
     if raw.get("gpuMemoryUtilization") is not None:
@@ -387,9 +430,10 @@ def _normalize_roles(preset: str, flat_replicas: int, flat_tp: int, raw_roles: A
                 "prefill": {"replicas": 1, "tensorParallelSize": tp, "pipelineParallelSize": 1, "dataParallelSize": 1},
                 "decode": {"replicas": replicas, "tensorParallelSize": tp, "pipelineParallelSize": 1, "dataParallelSize": 1},
             }
-        return {
-            "worker": {"replicas": replicas, "tensorParallelSize": tp, "pipelineParallelSize": 1, "dataParallelSize": 1},
-        }
+        worker = {"replicas": replicas, "tensorParallelSize": tp, "pipelineParallelSize": 1, "dataParallelSize": 1}
+        if preset == "dynamo-wide-ep":
+            worker["expertParallelSize"] = tp
+        return {"worker": worker}
     if not isinstance(raw_roles, Mapping):
         raise BridgeValidationError("invalid_roles", "roles must be an object")
 
@@ -421,6 +465,10 @@ def _normalize_roles(preset: str, flat_replicas: int, flat_tp: int, raw_roles: A
         if raw_roles.get("worker") is not None
         else {"replicas": replicas, "tensorParallelSize": tp, "pipelineParallelSize": 1, "dataParallelSize": 1}
     )
+    if preset == "dynamo-wide-ep" and not worker.get("expertParallelSize"):
+        worker["expertParallelSize"] = max(int(worker.get("tensorParallelSize") or 1), 1) * max(
+            int(worker.get("dataParallelSize") or 1), 1
+        )
     return {"worker": worker}
 
 
@@ -1383,34 +1431,48 @@ class AISimulateBridge:
         if preset and preset not in VALID_PRESETS:
             raise BridgeValidationError(
                 "invalid_preset",
-                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)',
+                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)',
             )
 
         sdk = self._get_sdk()
         model_config = self._load_model_config(sdk, model, allow_fallback_none=True)
-        result = _call_compatible(
-            sdk.check_support,
-            {
-                "model": model,
-                "model_path": model,
-                "model_config": model_config,
-                "gpu_sku": gpu_sku,
-                "system": gpu_sku,
-                "engine": engine,
-                "backend": engine,
-                "engine_version": engine_version or None,
-                "backend_version": engine_version or None,
-                "quantization": quantization,
-                "preset": preset or None,
-                "topology": preset or None,
-            },
-        )
+        try:
+            result = _call_compatible(
+                sdk.check_support,
+                {
+                    "model": model,
+                    "model_path": model,
+                    "model_config": model_config,
+                    "gpu_sku": gpu_sku,
+                    "system": gpu_sku,
+                    "engine": engine,
+                    "backend": engine,
+                    "engine_version": engine_version or None,
+                    "backend_version": engine_version or None,
+                    "quantization": quantization,
+                    "preset": preset or None,
+                    "topology": preset or None,
+                },
+            )
+        except (ValueError, NotImplementedError) as exc:
+            if preset == "dynamo-wide-ep":
+                return {
+                    "supported": False,
+                    "reason": self._sanitize(
+                        f'aisimulate {sdk.version} does not support requested topology "dynamo-wide-ep": {exc}'
+                    ),
+                    "supportedEngines": list(VALID_ENGINES),
+                    "supportedTopologies": list(DEFAULT_SEARCH_PRESETS),
+                    "gpuSku": gpu_sku,
+                    "runtimeProfile": RUNTIME_PROFILE,
+                }
+            raise
 
         if isinstance(result, bool):
             supported = result
             reason = ""
             supported_engines = list(VALID_ENGINES)
-            supported_topologies = list(VALID_PRESETS)
+            supported_topologies = list(DEFAULT_SEARCH_PRESETS)
             resolved_sku = gpu_sku
             resolved_version = engine_version
         else:
@@ -1423,11 +1485,25 @@ class AISimulateBridge:
             supported_topologies = [
                 str(t)
                 for t in (
-                    _get_field(result, "supportedTopologies", "supported_topologies", default=VALID_PRESETS) or []
+                    _get_field(result, "supportedTopologies", "supported_topologies", default=DEFAULT_SEARCH_PRESETS)
+                    or []
                 )
             ]
             resolved_sku = str(_get_field(result, "gpuSku", "gpu_sku", "system", default=gpu_sku))
             resolved_version = str(_get_field(result, "engineVersion", "engine_version", default=engine_version))
+
+        if preset == "dynamo-wide-ep":
+            topo_lower = [t.lower() for t in supported_topologies]
+            if isinstance(result, bool) and not _callable_accepts_any_kwarg(sdk.check_support, ("preset", "topology")):
+                supported = False
+                reason = f"aisimulate {sdk.version} does not support dynamo-wide-ep topology estimation"
+            elif "dynamo-wide-ep" not in topo_lower:
+                supported = False
+                topo_list = ", ".join(supported_topologies) if supported_topologies else "none"
+                reason = (
+                    f'aisimulate {sdk.version} does not support requested topology "dynamo-wide-ep" '
+                    f"(supported topologies: {topo_list})"
+                )
 
         out: dict[str, Any] = {
             "supported": supported,
@@ -1458,7 +1534,7 @@ class AISimulateBridge:
         if preset not in VALID_PRESETS:
             raise BridgeValidationError(
                 "invalid_preset",
-                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)',
+                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)',
             )
         engine = _as_str(payload.get("engine")).lower() or DEFAULT_ENGINE
         if engine not in VALID_ENGINES:
@@ -1481,6 +1557,23 @@ class AISimulateBridge:
         total_gpus = _total_gpus_for_roles(roles)
 
         sdk = self._get_sdk()
+        if preset == "dynamo-wide-ep":
+            sup = self.support(
+                {
+                    "model": model,
+                    "gpuSku": gpu_sku,
+                    "engine": engine,
+                    "engineVersion": engine_version,
+                    "quantization": quantization,
+                    "preset": preset,
+                }
+            )
+            if not sup.get("supported"):
+                raise BridgeValidationError(
+                    "unsupported_topology",
+                    sup.get("reason") or f"aisimulate {sdk.version} does not support dynamo-wide-ep replay",
+                    status=422,
+                )
         model_config = self._load_model_config(sdk, model, allow_fallback_none=False)
         host_offload_cfg, resolved_offload, num_host_blocks = self._build_host_offload(
             sdk,
@@ -1652,7 +1745,7 @@ class AISimulateBridge:
         if preset and preset not in VALID_PRESETS:
             raise BridgeValidationError(
                 "invalid_preset",
-                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router)',
+                f'unsupported preset "{preset}" (supported: dynamo-agg, dynamo-disagg, dynamo-kv-router, dynamo-wide-ep)',
             )
         engine = _as_str(payload.get("engine")).lower()
         if engine and engine not in VALID_ENGINES:
@@ -1688,11 +1781,11 @@ class AISimulateBridge:
         if search_space.get("presets"):
             presets = list(search_space["presets"])
         elif joint_search:
-            presets = list(VALID_PRESETS)
+            presets = list(DEFAULT_SEARCH_PRESETS)
         elif preset:
             presets = [preset]
         else:
-            presets = list(VALID_PRESETS)
+            presets = list(DEFAULT_SEARCH_PRESETS)
 
         if search_space.get("quantizations"):
             quantizations = list(search_space["quantizations"])
@@ -1720,6 +1813,35 @@ class AISimulateBridge:
         explicit_offload_disabled = isinstance(raw_offload, Mapping) and raw_offload.get("enabled") is False
 
         sdk = self._get_sdk()
+        extra_warnings: list[str] = []
+        if "dynamo-wide-ep" in presets:
+            sup = self.support(
+                {
+                    "model": model,
+                    "gpuSku": gpu_sku,
+                    "engine": engines[0],
+                    "engineVersion": engine_version,
+                    "quantization": quantizations[0],
+                    "preset": "dynamo-wide-ep",
+                }
+            )
+            if not sup.get("supported"):
+                reason = sup.get("reason") or f"aisimulate {sdk.version} does not support dynamo-wide-ep estimation"
+                extra_warnings.append(reason)
+                if presets == ["dynamo-wide-ep"]:
+                    out_empty: dict[str, Any] = {
+                        "runtimeProfile": RUNTIME_PROFILE,
+                        "model": model,
+                        "gpuSku": gpu_sku,
+                        "objective": objective,
+                        "strategy": strategy,
+                        "candidates": [],
+                        "warnings": _dedupe_strings(extra_warnings),
+                    }
+                    if defaults_applied:
+                        out_empty["defaultsApplied"] = _dedupe_strings(defaults_applied)
+                    return out_empty
+                presets = [p for p in presets if p != "dynamo-wide-ep"]
         model_config = self._load_model_config(sdk, model, allow_fallback_none=False)
         host_offload_cfg, resolved_offload, _ = self._build_host_offload(
             sdk,
@@ -2075,6 +2197,7 @@ class AISimulateBridge:
                 "zero candidates satisfied the requested search space and constraints; no synthetic fallback or draft was fabricated"
             )
 
+        merged_warnings = [*extra_warnings, *warnings]
         out: dict[str, Any] = {
             "runtimeProfile": RUNTIME_PROFILE,
             "model": model,
@@ -2082,7 +2205,7 @@ class AISimulateBridge:
             "objective": objective,
             "strategy": strategy,
             "candidates": candidates,
-            "warnings": _dedupe_strings(warnings),
+            "warnings": _dedupe_strings(merged_warnings),
         }
         if excluded_candidates:
             out["excludedCandidates"] = excluded_candidates

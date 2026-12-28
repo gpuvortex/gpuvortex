@@ -37,6 +37,9 @@ type RoleConfig struct {
 	PipelineParallelSize int      `json:"pipelineParallelSize,omitempty"`
 	DataParallelSize     int      `json:"dataParallelSize,omitempty"`
 	ExpertParallelSize   int      `json:"expertParallelSize,omitempty"`
+	DPAttention          bool     `json:"dpAttention,omitempty"`
+	WideEPBackend        string   `json:"wideEpBackend,omitempty"`
+	WideEPNumSlots       int      `json:"wideEpNumSlots,omitempty"`
 	MaxModelLen          int      `json:"maxModelLen,omitempty"`
 	GPUMemoryUtilization float64  `json:"gpuMemoryUtilization,omitempty"`
 	EngineArgs           []string `json:"engineArgs,omitempty"`

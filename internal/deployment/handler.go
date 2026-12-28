@@ -306,6 +306,33 @@ func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, rendered)
 }
 
+func requiresFrozenPlan(preset string) bool {
+	return preset == PresetDisaggregated || preset == PresetWideEP
+}
+
+func planRequiredError(preset, field string) *APIError {
+	label := "disaggregated (dynamo-disagg)"
+	if preset == PresetWideEP {
+		label = "Wide-EP (dynamo-wide-ep)"
+	}
+	if field == "expected_digest" {
+		return &APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "plan_required",
+			Field:   "expected_digest",
+			Message: label + " deployments require expected_digest matching the frozen plan",
+			Hint:    "Pass plan_digest returned by deployment_plan as expected_digest.",
+		}
+	}
+	return &APIError{
+		Status:  http.StatusUnprocessableEntity,
+		Code:    "plan_required",
+		Field:   "plan_id",
+		Message: label + " deployments require a frozen plan",
+		Hint:    "Call deployment_plan first and pass plan_id and expected_digest to deployment_create.",
+	}
+}
+
 // CreateDeployment validates, gates capacity/preflight/plan, locks per cluster, applies, and persists a deployment.
 func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequest, opts CreateOptions) (DeploymentCreateResponse, error) {
 	clusterID := strings.TrimSpace(req.ClusterID)
@@ -337,24 +364,13 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 	}
 	req.ClusterID = cls.ID
 
-	if opts.RequirePlanForDisagg && strings.TrimSpace(req.Preset) == PresetDisaggregated {
+	if opts.RequirePlanForDisagg && requiresFrozenPlan(strings.TrimSpace(req.Preset)) {
+		preset := strings.TrimSpace(req.Preset)
 		if strings.TrimSpace(req.PlanID) == "" {
-			return DeploymentCreateResponse{}, &APIError{
-				Status:  http.StatusUnprocessableEntity,
-				Code:    "plan_required",
-				Field:   "plan_id",
-				Message: "disaggregated (dynamo-disagg) deployments require a frozen plan",
-				Hint:    "Call deployment_plan first and pass plan_id and expected_digest to deployment_create.",
-			}
+			return DeploymentCreateResponse{}, planRequiredError(preset, "plan_id")
 		}
 		if strings.TrimSpace(req.ExpectedDigest) == "" {
-			return DeploymentCreateResponse{}, &APIError{
-				Status:  http.StatusUnprocessableEntity,
-				Code:    "plan_required",
-				Field:   "expected_digest",
-				Message: "disaggregated (dynamo-disagg) deployments require expected_digest matching the frozen plan",
-				Hint:    "Pass plan_digest returned by deployment_plan as expected_digest.",
-			}
+			return DeploymentCreateResponse{}, planRequiredError(preset, "expected_digest")
 		}
 	}
 
@@ -415,24 +431,12 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 	if err != nil {
 		return DeploymentCreateResponse{}, err
 	}
-	if opts.RequirePlanForDisagg && norm.preset == PresetDisaggregated {
+	if opts.RequirePlanForDisagg && requiresFrozenPlan(norm.preset) {
 		if strings.TrimSpace(req.PlanID) == "" {
-			return DeploymentCreateResponse{}, &APIError{
-				Status:  http.StatusUnprocessableEntity,
-				Code:    "plan_required",
-				Field:   "plan_id",
-				Message: "disaggregated (dynamo-disagg) deployments require a frozen plan",
-				Hint:    "Call deployment_plan first and pass plan_id and expected_digest to deployment_create.",
-			}
+			return DeploymentCreateResponse{}, planRequiredError(norm.preset, "plan_id")
 		}
 		if strings.TrimSpace(req.ExpectedDigest) == "" {
-			return DeploymentCreateResponse{}, &APIError{
-				Status:  http.StatusUnprocessableEntity,
-				Code:    "plan_required",
-				Field:   "expected_digest",
-				Message: "disaggregated (dynamo-disagg) deployments require expected_digest matching the frozen plan",
-				Hint:    "Pass plan_digest returned by deployment_plan as expected_digest.",
-			}
+			return DeploymentCreateResponse{}, planRequiredError(norm.preset, "expected_digest")
 		}
 	}
 	vol, err := resolveModelCacheVolume(ctx, h.store, cls.ID, req.ModelCacheVolumeID)
@@ -476,11 +480,11 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 	}
 
 	// Authoritative server-side VRAM/KV capacity validation before touching Kubernetes.
-	gpuMemGiB := req.GPUMemoryGiB
-	if gpuMemGiB == 0 {
-		gpuMemGiB = inferClusterGPUMemoryGiB(ctx, h.k8s, cls.Kubeconfig)
+	gpuMemGiB, gpuSKU, _ := inferClusterGPUProfile(ctx, h.k8s, cls.Kubeconfig)
+	if req.GPUMemoryGiB > 0 {
+		gpuMemGiB = req.GPUMemoryGiB
 	}
-	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB))
+	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU))
 	if err != nil {
 		return DeploymentCreateResponse{}, &APIError{
 			Status:  http.StatusBadRequest,
@@ -649,8 +653,11 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 		Preflight:        &preflight,
 		Capacity:         &capRes,
 	}
-	if len(preflight.Warnings) > 0 {
-		resp.Warnings = preflight.Warnings
+	warnings := make([]string, 0, len(preflight.Warnings)+len(capRes.Warnings))
+	warnings = append(warnings, preflight.Warnings...)
+	warnings = append(warnings, capRes.Warnings...)
+	if len(warnings) > 0 {
+		resp.Warnings = warnings
 	}
 	return resp, nil
 }

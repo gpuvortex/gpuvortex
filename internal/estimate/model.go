@@ -12,6 +12,7 @@ const (
 	PresetAggregated    = "dynamo-agg"
 	PresetKVRouter      = "dynamo-kv-router"
 	PresetDisaggregated = "dynamo-disagg"
+	PresetWideEP        = "dynamo-wide-ep"
 
 	EngineVLLM   = "vllm"
 	EngineSGLang = "sglang"

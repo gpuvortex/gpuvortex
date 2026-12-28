@@ -16,6 +16,7 @@ const (
 	PresetAggregated    = "dynamo-agg"
 	PresetKVRouter      = "dynamo-kv-router"
 	PresetDisaggregated = "dynamo-disagg"
+	PresetWideEP        = "dynamo-wide-ep"
 )
 
 // Engine constants supported by Dynamo workers.
@@ -56,6 +57,7 @@ func (e *APIError) Error() string {
 
 // CreateOptions controls policy gates during deployment creation.
 type CreateOptions struct {
+	// RequirePlanForDisagg enforces frozen plan verification for dynamo-disagg and dynamo-wide-ep deployments.
 	RequirePlanForDisagg bool
 }
 
@@ -85,6 +87,7 @@ type CreateDeploymentRequest struct {
 	Quantization        string              `json:"quantization,omitempty"`
 	ModelParamsBillions float64             `json:"modelParamsBillions,omitempty"`
 	GPUMemoryGiB        float64             `json:"gpuMemoryGiB,omitempty"`
+	GPUSku              string              `json:"gpuSku,omitempty"`
 	RuntimeClassName    string              `json:"runtimeClassName,omitempty"`
 	EstimateRunID       string              `json:"estimateRunId,omitempty"`
 	Workload            json.RawMessage     `json:"workload,omitempty"`

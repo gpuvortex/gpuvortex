@@ -1136,3 +1136,195 @@ func TestDeploymentPlanMCPTools(t *testing.T) {
 		t.Fatalf("expected plan_stale creating from expired plan, got %+v", stale)
 	}
 }
+
+type a100NodesClient struct {
+	*k8s.StubClient
+}
+
+func (c *a100NodesClient) InspectNodes(_ context.Context, _ string) ([]k8s.NodeInfo, k8s.ClusterNodeSummary, error) {
+	nodes := []k8s.NodeInfo{
+		{Name: "a100-node-0", Ready: true, Schedulable: true, GPUSku: "NVIDIA-A100-SXM4-80GB", GPUCount: 4, AllocatableGPUs: 4},
+		{Name: "a100-node-1", Ready: true, Schedulable: true, GPUSku: "NVIDIA-A100-SXM4-80GB", GPUCount: 4, AllocatableGPUs: 4},
+	}
+	return nodes, k8s.ClusterNodeSummary{
+		TotalNodes:       2,
+		ReadyNodes:       2,
+		SchedulableNodes: 2,
+		GPUNodes:         2,
+		RuntimeClasses:   []string{"nvidia"},
+	}, nil
+}
+
+func (c *a100NodesClient) CheckPlacementPreflight(_ context.Context, _ string, _ k8s.PlacementPreflightRequest) (k8s.PlacementPreflightResult, error) {
+	fits := true
+	return k8s.PlacementPreflightResult{
+		TotalNodes:            2,
+		HealthyNodes:          2,
+		SchedulableGPUNodes:   2,
+		FitsNow:               &fits,
+		FitReason:             "all Wide-EP pods fit on A100 nodes",
+		AggregateCapacityFits: &fits,
+		InventoryLevel:        k8s.InventoryVerified,
+		AutoTolerations:       []k8s.NodeTaint{},
+		Warnings:              []string{},
+	}, nil
+}
+
+func TestWideEPPlanGateValidationAndNonHopperWarning(t *testing.T) {
+	env := newFullTestEnv(t, []string{"core"}, nil)
+
+	// 1. dynamo-wide-ep requires a frozen plan.
+	noPlanRes, noPlanErr := callTool(t, env.srv, "deployment_create", map[string]any{
+		"name":       "wideep-unplanned",
+		"cluster_id": env.clsID,
+		"model":      "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		"preset":     "dynamo-wide-ep",
+		"engine":     "vllm",
+	})
+	if !noPlanRes.IsError || noPlanErr["code"] != "plan_required" {
+		t.Fatalf("expected plan_required for dynamo-wide-ep without plan, got: %+v", noPlanErr)
+	}
+
+	// 2. Invalid EP divisibility is rejected with invalid_ep_divisibility.
+	badEPRes, badEPErr := callTool(t, env.srv, "deployment_plan", map[string]any{
+		"name":       "wideep-bad-ep",
+		"cluster_id": env.clsID,
+		"model":      "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		"preset":     "dynamo-wide-ep",
+		"engine":     "vllm",
+		"roles": map[string]any{
+			"worker": map[string]any{
+				"replicas":             1,
+				"tensor_parallel_size": 2,
+				"data_parallel_size":   2,
+				"expert_parallel_size": 3,
+			},
+		},
+	})
+	if !badEPRes.IsError || badEPErr["code"] != "invalid_ep_divisibility" {
+		t.Fatalf("expected invalid_ep_divisibility, got: %+v", badEPErr)
+	}
+
+	// 3. Valid Wide-EP plan + stale digest check + successful create.
+	wideArgs := map[string]any{
+		"name":       "wideep-alpha",
+		"cluster_id": env.clsID,
+		"model":      "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		"preset":     "dynamo-wide-ep",
+		"engine":     "vllm",
+		"roles": map[string]any{
+			"worker": map[string]any{
+				"replicas":             1,
+				"tensor_parallel_size": 2,
+				"data_parallel_size":   2,
+				"expert_parallel_size": 4,
+				"dp_attention":         true,
+				"wide_ep_backend":      "deepep",
+				"wide_ep_num_slots":    16,
+			},
+		},
+	}
+	planRes, planPayload := callTool(t, env.srv, "deployment_plan", wideArgs)
+	if planRes.IsError {
+		t.Fatalf("deployment_plan wide-ep failed: %+v", planPayload)
+	}
+	planID := planPayload["plan_id"].(string)
+	planDigest := planPayload["plan_digest"].(string)
+
+	staleRes, staleErr := callTool(t, env.srv, "deployment_create", map[string]any{
+		"cluster_id":      env.clsID,
+		"plan_id":         planID,
+		"expected_digest": "sha256:stale",
+	})
+	if !staleRes.IsError || staleErr["code"] != "plan_stale" {
+		t.Fatalf("expected plan_stale on wrong digest for wide-ep, got: %+v", staleErr)
+	}
+
+	createRes, createPayload := callTool(t, env.srv, "deployment_create", map[string]any{
+		"cluster_id":      env.clsID,
+		"plan_id":         planID,
+		"expected_digest": planDigest,
+	})
+	if createRes.IsError || createPayload["status"] == "" {
+		t.Fatalf("deployment_create wide-ep failed: %+v", createPayload)
+	}
+
+	// 4. Insufficient VRAM fails hard with capacity_insufficient.
+	oomPlanRes, oomPlan := callTool(t, env.srv, "deployment_plan", map[string]any{
+		"name":           "wideep-oom",
+		"cluster_id":     env.clsID,
+		"model":          "deepseek-ai/DeepSeek-R1",
+		"preset":         "dynamo-wide-ep",
+		"engine":         "vllm",
+		"quantization":   "fp8",
+		"gpu_memory_gib": 80,
+		"roles": map[string]any{
+			"worker": map[string]any{
+				"replicas":             1,
+				"tensor_parallel_size": 1,
+				"data_parallel_size":   4,
+				"expert_parallel_size": 4,
+			},
+		},
+	})
+	if oomPlanRes.IsError {
+		t.Fatalf("plan wideep-oom failed: %+v", oomPlan)
+	}
+	oomCreateRes, oomCreateErr := callTool(t, env.srv, "deployment_create", map[string]any{
+		"cluster_id":      env.clsID,
+		"plan_id":         oomPlan["plan_id"].(string),
+		"expected_digest": oomPlan["plan_digest"].(string),
+	})
+	if !oomCreateRes.IsError || oomCreateErr["code"] != "capacity_insufficient" {
+		t.Fatalf("expected capacity_insufficient for DeepSeek-R1 EP=4 on 80 GiB, got: %+v", oomCreateErr)
+	}
+
+	// 5. Non-Hopper/Blackwell cluster (A100) emits warning ONLY and allows plan + create.
+	a100Store := store.NewMemoryStore()
+	_ = a100Store.SaveCluster(context.Background(), store.ClusterRecord{
+		ID:             "cls-a100",
+		Name:           "a100-cluster",
+		Ready:          true,
+		InventoryLevel: k8s.InventoryVerified,
+		CreatedAt:      time.Now().UTC(),
+	})
+	a100Srv := NewServer(Options{
+		Store:    a100Store,
+		K8s:      &a100NodesClient{StubClient: k8s.NewStubClient()},
+		Profiles: []string{"core"},
+	})
+	a100PlanRes, a100Plan := callTool(t, a100Srv, "deployment_plan", map[string]any{
+		"name":       "wideep-a100",
+		"cluster_id": "cls-a100",
+		"model":      "Qwen/Qwen3-8B",
+		"preset":     "dynamo-wide-ep",
+		"engine":     "vllm",
+		"roles": map[string]any{
+			"worker": map[string]any{
+				"replicas":             1,
+				"tensor_parallel_size": 2,
+				"data_parallel_size":   2,
+				"expert_parallel_size": 4,
+			},
+		},
+	})
+	if a100PlanRes.IsError {
+		t.Fatalf("a100 wide-ep plan should succeed with warning, got: %+v", a100Plan)
+	}
+	planWarnings, _ := a100Plan["warnings"].([]any)
+	if len(planWarnings) == 0 {
+		t.Fatalf("expected non-Hopper/Blackwell advisory warning on A100 plan, got: %+v", a100Plan)
+	}
+	a100CreateRes, a100Create := callTool(t, a100Srv, "deployment_create", map[string]any{
+		"cluster_id":      "cls-a100",
+		"plan_id":         a100Plan["plan_id"].(string),
+		"expected_digest": a100Plan["plan_digest"].(string),
+	})
+	if a100CreateRes.IsError {
+		t.Fatalf("a100 wide-ep create should succeed (warning only), got: %+v", a100Create)
+	}
+	createWarnings, _ := a100Create["warnings"].([]any)
+	if len(createWarnings) == 0 {
+		t.Fatalf("expected non-Hopper/Blackwell advisory warning on A100 create, got: %+v", a100Create)
+	}
+}

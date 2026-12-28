@@ -20,10 +20,24 @@ const (
 )
 
 var (
-	moeParamsPattern      = regexp.MustCompile(`(?i)(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*b`)
-	standardParamsPattern = regexp.MustCompile(`(?i)(?:^|[-_/\s])(\d+(?:\.\d+)?)b(?:$|[-_/\s\.])`)
-	skuMemoryPattern      = regexp.MustCompile(`(?i)(\d+)\s*gb`)
+	moeParamsPattern          = regexp.MustCompile(`(?i)(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*b`)
+	standardParamsPattern     = regexp.MustCompile(`(?i)(?:^|[-_/\s])(\d+(?:\.\d+)?)b(?:$|[-_/\s\.])`)
+	skuMemoryPattern          = regexp.MustCompile(`(?i)(\d+)\s*gb`)
+	hopperBlackwellSKUPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(gb300|gb200|gh200|b300|b200|h800|h200|h100|h20)(?:$|[^0-9])`)
 )
+
+// IsHopperOrBlackwellSKU reports whether sku matches a target NVIDIA Hopper or Blackwell GPU architecture.
+func IsHopperOrBlackwellSKU(sku string) bool {
+	return hopperBlackwellSKUPattern.MatchString(strings.TrimSpace(sku))
+}
+
+func inferMoEExpertFraction(model string) float64 {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(lower, "deepseek-r1") || strings.Contains(lower, "deepseek-v3") {
+		return 0.92
+	}
+	return 0.85
+}
 
 // CapacityEstimateRequest describes a workload for pure-Go VRAM and KV-cache estimation.
 type CapacityEstimateRequest struct {
@@ -34,6 +48,7 @@ type CapacityEstimateRequest struct {
 	Quantization         string           `json:"quantization,omitempty"`
 	ModelParamsBillions  float64          `json:"modelParamsBillions,omitempty"`
 	GPUMemoryGiB         float64          `json:"gpuMemoryGiB,omitempty"`
+	GPUSku               string           `json:"gpuSku,omitempty"`
 	GPUMemoryUtilization float64          `json:"gpuMemoryUtilization,omitempty"`
 	MaxModelLen          int              `json:"maxModelLen,omitempty"`
 	Replicas             int              `json:"replicas,omitempty"`
@@ -61,10 +76,12 @@ type CapacityEstimateResponse struct {
 	Quantization           string                 `json:"quantization"`
 	InferredParamsBillions float64                `json:"inferredParamsBillions"`
 	GPUMemoryGiB           float64                `json:"gpuMemoryGiB"`
+	GPUSku                 string                 `json:"gpuSku,omitempty"`
 	TotalGPUsRequired      int                    `json:"totalGpusRequired"`
 	Valid                  bool                   `json:"valid"`
 	Roles                  []RoleCapacityEstimate `json:"roles"`
 	Recommendations        []string               `json:"recommendations"`
+	Warnings               []string               `json:"warnings,omitempty"`
 }
 
 // InferModelParamsBillions estimates parameter count in billions from a model identifier.
@@ -115,11 +132,15 @@ func InferGPUMemoryGiBFromSKU(sku string) float64 {
 	}
 	lower := strings.ToLower(s)
 	switch {
-	case strings.Contains(lower, "b200"):
+	case strings.Contains(lower, "gb300"), strings.Contains(lower, "b300"):
+		return 288.0
+	case strings.Contains(lower, "gb200"), strings.Contains(lower, "b200"):
 		return 192.0
 	case strings.Contains(lower, "h200"):
 		return 141.0
-	case strings.Contains(lower, "h100"), strings.Contains(lower, "a100"):
+	case strings.Contains(lower, "gh200"), strings.Contains(lower, "h20"):
+		return 96.0
+	case strings.Contains(lower, "h100"), strings.Contains(lower, "h800"), strings.Contains(lower, "a100"):
 		return 80.0
 	case strings.Contains(lower, "l40"), strings.Contains(lower, "a6000"), strings.Contains(lower, "a40"):
 		return 48.0
@@ -143,7 +164,7 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 	if preset == "" {
 		preset = PresetAggregated
 	}
-	if preset != PresetAggregated && preset != PresetKVRouter && preset != PresetDisaggregated {
+	if !isValidPreset(preset) {
 		return CapacityEstimateResponse{}, fmt.Errorf("unsupported preset %q", preset)
 	}
 
@@ -180,7 +201,11 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 	if paramsB == 0 {
 		paramsB = InferModelParamsBillions(model)
 	}
+	gpuSKU := strings.TrimSpace(req.GPUSku)
 	gpuMem := req.GPUMemoryGiB
+	if gpuMem == 0 && gpuSKU != "" {
+		gpuMem = InferGPUMemoryGiBFromSKU(gpuSKU)
+	}
 	if gpuMem == 0 {
 		gpuMem = defaultGPUMemoryGiB
 	}
@@ -250,6 +275,12 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 		topRecs = append(topRecs, rec)
 	}
 
+	expertFrac := inferMoEExpertFraction(model)
+	warnings := make([]string, 0)
+	if preset == PresetWideEP && gpuSKU != "" && !IsHopperOrBlackwellSKU(gpuSKU) {
+		warnings = append(warnings, fmt.Sprintf("dynamo-wide-ep is optimized for NVIDIA Hopper/Blackwell GPUs (H100, H200, H800, H20, GH200, B200, B300, GB200, GB300); detected GPU SKU %q may see degraded all-to-all performance (warning only)", gpuSKU))
+	}
+
 	allValid := true
 	totalGPUsRequired := 0
 
@@ -267,8 +298,31 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 		if pp < 1 {
 			pp = 1
 		}
+		dp := cfg.DataParallelSize
+		if dp < 1 {
+			dp = 1
+		}
+		ep := cfg.ExpertParallelSize
+		epDomain := tp * dp
+		epDivisible := true
+
+		issues := make([]string, 0)
+		recs := make([]string, 0)
+		if ep > 0 && (ep > epDomain || epDomain%ep != 0) {
+			epDivisible = false
+			issues = append(issues, fmt.Sprintf("%s expertParallelSize (%d) must divide tensorParallelSize * dataParallelSize (%d * %d = %d)", entry.name, ep, tp, dp, epDomain))
+			rec := fmt.Sprintf("set %s expertParallelSize to a divisor of %d (tp=%d * dp=%d)", entry.name, epDomain, tp, dp)
+			recs = append(recs, rec)
+			addTopRec(rec)
+		}
+
 		shardFactor := float64(tp * pp)
 		weightPerGPU := modelWeightGiB / shardFactor
+		if ep > 1 {
+			nonExpertGiB := modelWeightGiB * (1.0 - expertFrac)
+			expertGiB := modelWeightGiB * expertFrac
+			weightPerGPU = nonExpertGiB/shardFactor + expertGiB/float64(ep*pp)
+		}
 		runtimeOverheadGiB := 1.5 + 0.08*weightPerGPU
 		vramPerGPU := weightPerGPU + runtimeOverheadGiB
 
@@ -288,9 +342,8 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 			kvCacheGiB = 0
 		}
 
-		issues := make([]string, 0)
-		recs := make([]string, 0)
-		valid := vramPerGPU <= usable && kvCacheGiB >= minKVPerGPU
+		vramOK := vramPerGPU <= usable && kvCacheGiB >= minKVPerGPU
+		valid := epDivisible && vramOK
 
 		if vramPerGPU > usable {
 			issues = append(issues, fmt.Sprintf("%s requires %.2f GiB/GPU (weights + runtime overhead), exceeding %.2f GiB usable VRAM per GPU (%.0f%% of %.0f GiB)", entry.name, vramPerGPU, usable, util*100, gpuMem))
@@ -300,25 +353,27 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 
 		if !valid {
 			allValid = false
-			minTP := recommendedMinTP(modelWeightGiB, kvBytesPerToken, maxLen, usable, pp)
-			if minTP > tp {
-				rec := fmt.Sprintf("increase %s tensorParallelSize to at least %d", entry.name, minTP)
-				recs = append(recs, rec)
-				addTopRec(rec)
-			}
-			if quant == "fp16" || quant == "bf16" || quant == "fp32" {
-				rec := "use fp8 or int4 quantization to reduce model weight VRAM"
-				recs = append(recs, rec)
-				addTopRec(rec)
-			} else if quant == "fp8" || quant == "int8" {
-				rec := "consider int4 quantization to fit weights with larger KV-cache headroom"
-				recs = append(recs, rec)
-				addTopRec(rec)
-			}
-			if maxLen > 4096 {
-				rec := fmt.Sprintf("reduce %s maxModelLen below %d to lower KV-cache footprint", entry.name, maxLen)
-				recs = append(recs, rec)
-				addTopRec(rec)
+			if !vramOK {
+				minTP := recommendedMinTP(modelWeightGiB, kvBytesPerToken, maxLen, usable, pp)
+				if minTP > tp {
+					rec := fmt.Sprintf("increase %s tensorParallelSize to at least %d", entry.name, minTP)
+					recs = append(recs, rec)
+					addTopRec(rec)
+				}
+				if quant == "fp16" || quant == "bf16" || quant == "fp32" {
+					rec := "use fp8 or int4 quantization to reduce model weight VRAM"
+					recs = append(recs, rec)
+					addTopRec(rec)
+				} else if quant == "fp8" || quant == "int8" {
+					rec := "consider int4 quantization to fit weights with larger KV-cache headroom"
+					recs = append(recs, rec)
+					addTopRec(rec)
+				}
+				if maxLen > 4096 {
+					rec := fmt.Sprintf("reduce %s maxModelLen below %d to lower KV-cache footprint", entry.name, maxLen)
+					recs = append(recs, rec)
+					addTopRec(rec)
+				}
 			}
 		} else if usable > 0 && kvCacheGiB/usable < 0.15 {
 			rec := fmt.Sprintf("%s has tight KV-cache headroom (%.2f GiB/GPU); consider higher TP or fp8 quantization for long contexts", entry.name, kvCacheGiB)
@@ -340,16 +395,21 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 		})
 	}
 
-	return CapacityEstimateResponse{
+	resp := CapacityEstimateResponse{
 		Model:                  model,
 		Quantization:           quant,
 		InferredParamsBillions: round2(paramsB),
 		GPUMemoryGiB:           round2(gpuMem),
+		GPUSku:                 gpuSKU,
 		TotalGPUsRequired:      totalGPUsRequired,
 		Valid:                  allValid,
 		Roles:                  roleEstimates,
 		Recommendations:        topRecs,
-	}, nil
+	}
+	if len(warnings) > 0 {
+		resp.Warnings = warnings
+	}
+	return resp, nil
 }
 
 func recommendedMinTP(modelWeightGiB, kvBytesPerToken float64, maxLen int, usablePerGPU float64, pp int) int {

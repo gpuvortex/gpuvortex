@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -69,25 +70,48 @@ func preflightSummaryCounts(demands []k8s.RolePlacementDemand, norm normalizedDe
 	return totalPods, maxGPUs
 }
 
-func inferClusterGPUMemoryGiB(ctx context.Context, client k8s.ClusterClient, kubeconfig string) float64 {
+func inferClusterGPUProfile(ctx context.Context, client k8s.ClusterClient, kubeconfig string) (float64, string, []string) {
 	nodes, _, err := client.InspectNodes(ctx, kubeconfig)
 	if err != nil {
-		return defaultGPUMemoryGiB
+		return defaultGPUMemoryGiB, "", nil
 	}
 	minGiB := 0.0
+	firstSKU := ""
+	firstNonHopperSKU := ""
+	seenNonHopper := make(map[string]struct{})
+	nonHopper := make([]string, 0)
 	for _, n := range nodes {
 		if !n.Schedulable || n.AllocatableGPUs <= 0 {
 			continue
 		}
-		mem := InferGPUMemoryGiBFromSKU(n.GPUSku)
+		sku := strings.TrimSpace(n.GPUSku)
+		if sku != "" {
+			if firstSKU == "" {
+				firstSKU = sku
+			}
+			if !IsHopperOrBlackwellSKU(sku) {
+				if firstNonHopperSKU == "" {
+					firstNonHopperSKU = sku
+				}
+				if _, exists := seenNonHopper[sku]; !exists {
+					seenNonHopper[sku] = struct{}{}
+					nonHopper = append(nonHopper, sku)
+				}
+			}
+		}
+		mem := InferGPUMemoryGiBFromSKU(sku)
 		if mem > 0 && (minGiB == 0 || mem < minGiB) {
 			minGiB = mem
 		}
 	}
-	if minGiB > 0 {
-		return minGiB
+	if minGiB == 0 {
+		minGiB = defaultGPUMemoryGiB
 	}
-	return defaultGPUMemoryGiB
+	selectedSKU := firstSKU
+	if firstNonHopperSKU != "" {
+		selectedSKU = firstNonHopperSKU
+	}
+	return minGiB, selectedSKU, nonHopper
 }
 
 func resolveModelCacheVolume(ctx context.Context, st store.Store, clusterID, volumeID string) (*store.VolumeRecord, error) {
@@ -117,7 +141,11 @@ func collectCapacityIssues(capRes CapacityEstimateResponse) []string {
 	return issues
 }
 
-func buildCapacityRequest(req CreateDeploymentRequest, norm normalizedDeployment, gpuMemGiB float64) CapacityEstimateRequest {
+func buildCapacityRequest(req CreateDeploymentRequest, norm normalizedDeployment, gpuMemGiB float64, gpuSKU string) CapacityEstimateRequest {
+	resolvedSKU := strings.TrimSpace(req.GPUSku)
+	if resolvedSKU == "" {
+		resolvedSKU = strings.TrimSpace(gpuSKU)
+	}
 	return CapacityEstimateRequest{
 		ClusterID:           req.ClusterID,
 		Model:               norm.model,
@@ -126,6 +154,7 @@ func buildCapacityRequest(req CreateDeploymentRequest, norm normalizedDeployment
 		Quantization:        norm.quantization,
 		ModelParamsBillions: req.ModelParamsBillions,
 		GPUMemoryGiB:        gpuMemGiB,
+		GPUSku:              resolvedSKU,
 		Replicas:            norm.replicas,
 		TensorParallelSize:  norm.tp,
 		Roles:               &norm.roles,
@@ -137,7 +166,7 @@ func (h *Handler) EstimateCapacity(w http.ResponseWriter, r *http.Request) {
 	if !httpx.DecodeJSON(w, r, &req) {
 		return
 	}
-	if clusterID := strings.TrimSpace(req.ClusterID); clusterID != "" && req.GPUMemoryGiB == 0 {
+	if clusterID := strings.TrimSpace(req.ClusterID); clusterID != "" && (req.GPUMemoryGiB == 0 || strings.TrimSpace(req.GPUSku) == "") {
 		cls, ok, err := h.store.GetCluster(r.Context(), clusterID)
 		if err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
@@ -147,10 +176,21 @@ func (h *Handler) EstimateCapacity(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, "cluster_not_found", "target cluster not found")
 			return
 		}
-		req.GPUMemoryGiB = inferClusterGPUMemoryGiB(r.Context(), h.k8s, cls.Kubeconfig)
+		minGiB, sku, _ := inferClusterGPUProfile(r.Context(), h.k8s, cls.Kubeconfig)
+		if req.GPUMemoryGiB == 0 {
+			req.GPUMemoryGiB = minGiB
+		}
+		if strings.TrimSpace(req.GPUSku) == "" {
+			req.GPUSku = sku
+		}
 	}
 	res, err := EstimateCapacity(req)
 	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			writeDeploymentError(w, err)
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_capacity_request", err.Error())
 		return
 	}
@@ -207,11 +247,11 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 	}
 	req.ModelCacheVolume = vol
 
-	gpuMemGiB := req.GPUMemoryGiB
-	if gpuMemGiB == 0 {
-		gpuMemGiB = inferClusterGPUMemoryGiB(ctx, h.k8s, cls.Kubeconfig)
+	gpuMemGiB, gpuSKU, _ := inferClusterGPUProfile(ctx, h.k8s, cls.Kubeconfig)
+	if req.GPUMemoryGiB > 0 {
+		gpuMemGiB = req.GPUMemoryGiB
 	}
-	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB))
+	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU))
 	if err != nil {
 		return DeploymentPlanResponse{}, &APIError{
 			Status:  http.StatusBadRequest,
@@ -313,8 +353,9 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 		}
 	}
 
-	warnings := make([]string, 0, len(preflight.Warnings)+2)
+	warnings := make([]string, 0, len(preflight.Warnings)+len(capRes.Warnings)+2)
 	warnings = append(warnings, preflight.Warnings...)
+	warnings = append(warnings, capRes.Warnings...)
 	if !capRes.Valid {
 		warnings = append(warnings, collectCapacityIssues(capRes)...)
 	}

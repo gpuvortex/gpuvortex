@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
 func intPtr(v int) *int           { return &v }
@@ -257,4 +259,85 @@ func assertAPIError(t *testing.T, err error, wantStatus int, wantCode string) {
 	if apiErr.Status != wantStatus || apiErr.Code != wantCode {
 		t.Fatalf("got APIError(%d, %s), want (%d, %s): %s", apiErr.Status, apiErr.Code, wantStatus, wantCode, apiErr.Message)
 	}
+}
+
+func TestRuntimeConfigPreservesCacheHardeningAndWideEP(t *testing.T) {
+	vol := &store.VolumeRecord{
+		ID:        "vol-wideep-cache",
+		Name:      "wideep-pvc",
+		Namespace: "gpuvortex-storage",
+		Kind:      "pvc",
+		Path:      "/cache/models",
+	}
+	rendered, err := RenderDynamoGraph(CreateDeploymentRequest{
+		Name:               "wideep-rt",
+		Model:              "mistralai/Mixtral-8x7B-Instruct-v0.1",
+		Preset:             PresetWideEP,
+		Engine:             EngineVLLM,
+		ModelCacheVolumeID: vol.ID,
+		ModelCacheVolume:   vol,
+		Roles: &DeploymentRoles{
+			Worker: &RoleConfig{
+				Replicas:           1,
+				TensorParallelSize: 2,
+				DataParallelSize:   2,
+				ExpertParallelSize: 4,
+				DPAttention:        true,
+				WideEPBackend:      "deepep",
+				WideEPNumSlots:     16,
+			},
+		},
+	}, "gpuvortex-run-")
+	if err != nil {
+		t.Fatalf("RenderDynamoGraph wide-ep: %v", err)
+	}
+
+	// Patching replicas/env/tuning preserves hf-modules-scratch, model-cache, HF_*, DYN_*, and Secret valueFrom.
+	res, _, _, err := applyRuntimeConfigPatch(rendered.Manifest, EngineVLLM, RuntimeConfigPatchRequest{
+		Components: map[string]ComponentRuntimePatch{
+			"worker": {
+				Replicas:    intPtr(2),
+				MaxModelLen: intPtr(16384),
+				Env:         map[string]string{"VLLM_LOGGING_LEVEL": "INFO"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("applyRuntimeConfigPatch: %v", err)
+	}
+	for _, want := range []string{
+		`"name": "hf-modules-scratch"`,
+		`"emptyDir": {}`,
+		`"mountPath": "/tmp/hf-modules"`,
+		`"name": "model-cache"`,
+		`"mountPath": "/cache/models"`,
+		`"HF_HOME"`,
+		`"HF_HUB_CACHE"`,
+		`"HF_HUB_OFFLINE"`,
+		`"TRANSFORMERS_OFFLINE"`,
+		`"HF_MODULES_CACHE"`,
+		`"DYN_EXPERT_PARALLEL_SIZE"`,
+		`"gpuvortex-hf-token"`,
+		`"VLLM_LOGGING_LEVEL"`,
+	} {
+		if !strings.Contains(res.AfterManifest, want) {
+			t.Fatalf("patched manifest missing %s:\n%s", want, res.AfterManifest)
+		}
+	}
+
+	// Reject unsetting read-only model-cache HF_* env keys or clearing HF_MODULES_CACHE.
+	for _, key := range []string{"HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_MODULES_CACHE"} {
+		_, _, _, err := applyRuntimeConfigPatch(rendered.Manifest, EngineVLLM, RuntimeConfigPatchRequest{
+			Components: map[string]ComponentRuntimePatch{
+				"worker": {UnsetEnv: []string{key}},
+			},
+		})
+		assertAPIError(t, err, http.StatusUnprocessableEntity, "protected_env_immutable")
+	}
+	_, _, _, err = applyRuntimeConfigPatch(rendered.Manifest, EngineVLLM, RuntimeConfigPatchRequest{
+		Components: map[string]ComponentRuntimePatch{
+			"worker": {Env: map[string]string{"HF_MODULES_CACHE": ""}},
+		},
+	})
+	assertAPIError(t, err, http.StatusUnprocessableEntity, "protected_env_immutable")
 }
