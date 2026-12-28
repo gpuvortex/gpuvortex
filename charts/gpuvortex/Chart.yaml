@@ -1,0 +1,19 @@
+apiVersion: v2
+name: gpuvortex
+description: GPUVortex Kubernetes-native GPU inference control plane
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+home: https://github.com/gpuvortex/gpuvortex
+sources:
+  - https://github.com/gpuvortex/gpuvortex
+keywords:
+  - gpu
+  - inference
+  - kubernetes
+  - ai
+  - mcp
+maintainers:
+  - name: GPUVortex Authors
+annotations:
+  licenses: Apache-2.0

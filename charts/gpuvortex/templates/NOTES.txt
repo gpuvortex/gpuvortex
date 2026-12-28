@@ -1,0 +1,33 @@
+GPUVortex has been deployed in namespace {{ .Release.Namespace }}.
+
+1. Access the control plane UI / API locally:
+{{- if contains "NodePort" .Values.service.type }}
+  export NODE_PORT=$(kubectl get --namespace {{ .Release.Namespace }} -o jsonpath="{.spec.ports[0].nodePort}" services {{ include "gpuvortex.fullname" . }})
+  export NODE_IP=$(kubectl get nodes --namespace {{ .Release.Namespace }} -o jsonpath="{.items[0].status.addresses[0].address}")
+  echo "http://$NODE_IP:$NODE_PORT"
+{{- else if contains "LoadBalancer" .Values.service.type }}
+  NOTE: It may take a few minutes for the LoadBalancer IP to become available.
+  kubectl get --namespace {{ .Release.Namespace }} svc {{ include "gpuvortex.fullname" . }} -w
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "gpuvortex.fullname" . }} 8080:{{ .Values.service.port }}
+  Visit http://127.0.0.1:8080
+{{- end }}
+
+2. Admin login credentials:
+   Username: {{ .Values.auth.adminUsername | default "admin" }}
+{{- if .Values.auth.existingSecret }}
+   Password: sourced from existing Secret "{{ .Values.auth.existingSecret }}" (key "{{ .Values.auth.existingSecretKey | default "admin-password" }}").
+{{- else }}
+   Retrieve the generated/configured password with:
+   kubectl get secret --namespace {{ .Release.Namespace }} {{ include "gpuvortex.secretName" . }} -o jsonpath="{.data['{{ .Values.auth.existingSecretKey | default "admin-password" }}']}" | base64 --decode && echo
+   Tip: For production and GitOps upgrades, manage credentials in your own Secret and pass --set auth.existingSecret=<secret-name>.
+{{- end }}
+
+3. Optional integrations:
+{{- if .Values.aisimulateSidecar.enabled }}
+   AISimulate sidecar: enabled (127.0.0.1:{{ int .Values.aisimulateSidecar.port }}).
+{{- else }}
+   AISimulate sidecar: disabled (enable with --set aisimulateSidecar.enabled=true).
+{{- end }}
+   MCP profiles: {{ .Values.config.mcpProfiles | default "core" }}
+   Enable all MCP profiles with: --set 'config.mcpProfiles=core\,storage\,estimate\,simulation'

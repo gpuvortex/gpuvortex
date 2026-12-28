@@ -1,0 +1,214 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gpuvortex.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "gpuvortex.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- if and .Values.persistence.enabled (or (has "ReadWriteOnce" .Values.persistence.accessModes) (has "ReadWriteOncePod" .Values.persistence.accessModes)) }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "gpuvortex.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "gpuvortex.labels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "gpuvortex.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: gpuvortex
+          image: "{{ .Values.image.repository }}:{{ include "gpuvortex.imageTag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+          env:
+            - name: GPUVORTEX_ADDR
+              value: ":8080"
+            - name: GPUVORTEX_K8S_MODE
+              value: {{ .Values.config.k8sMode | default "kube" | quote }}
+            - name: GPUVORTEX_STORE_MODE
+              value: "sqlite"
+            - name: GPUVORTEX_SQLITE_PATH
+              value: {{ printf "%s/gpuvortex.db" (trimSuffix "/" .Values.persistence.mountPath) | quote }}
+            - name: GPUVORTEX_NAMESPACE_PREFIX
+              value: {{ .Values.config.namespacePrefix | default "gpuvortex-run-" | quote }}
+            - name: GPUVORTEX_NAMESPACE_POOL_MODE
+              value: {{ .Values.config.namespacePoolMode | default "dynamic" | quote }}
+            {{- if .Values.config.namespacePoolPrefix }}
+            - name: GPUVORTEX_NAMESPACE_POOL_PREFIX
+              value: {{ .Values.config.namespacePoolPrefix | quote }}
+            {{- end }}
+            - name: GPUVORTEX_STORAGE_NAMESPACE
+              value: {{ .Values.config.storageNamespace | default "gpuvortex-storage" | quote }}
+            - name: GPUVORTEX_ADMIN_USERNAME
+              value: {{ .Values.auth.adminUsername | default "admin" | quote }}
+            - name: GPUVORTEX_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "gpuvortex.secretName" . }}
+                  key: {{ .Values.auth.existingSecretKey | default "admin-password" }}
+            - name: GPUVORTEX_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "gpuvortex.secretName" . }}
+                  key: {{ .Values.auth.existingSessionSecretKey | default "session-secret" }}
+                  optional: true
+            {{- if .Values.config.mcpProfiles }}
+            - name: GPUVORTEX_MCP_PROFILES
+              value: {{ .Values.config.mcpProfiles | quote }}
+            {{- end }}
+            {{- if .Values.config.mcpStoragePathPrefixes }}
+            - name: GPUVORTEX_MCP_STORAGE_PATH_PREFIXES
+              value: {{ .Values.config.mcpStoragePathPrefixes | quote }}
+            {{- end }}
+            {{- if .Values.config.prometheusUrl }}
+            - name: GPUVORTEX_PROMETHEUS_URL
+              value: {{ .Values.config.prometheusUrl | quote }}
+            {{- end }}
+            {{- if .Values.config.corsOrigins }}
+            - name: GPUVORTEX_CORS_ORIGINS
+              value: {{ .Values.config.corsOrigins | quote }}
+            {{- end }}
+            {{- if .Values.config.simulationMode }}
+            - name: GPUVORTEX_SIMULATION_MODE
+              value: {{ .Values.config.simulationMode | quote }}
+            {{- end }}
+            {{- if .Values.config.aiperfImage }}
+            - name: GPUVORTEX_AIPERF_IMAGE
+              value: {{ .Values.config.aiperfImage | quote }}
+            {{- end }}
+            {{- if .Values.aisimulateSidecar.enabled }}
+            - name: GPUVORTEX_AISIMULATE_MODE
+              value: "http"
+            - name: GPUVORTEX_AISIMULATE_URL
+              value: {{ printf "http://127.0.0.1:%d" (int .Values.aisimulateSidecar.port) | quote }}
+            {{- if .Values.aisimulateSidecar.tokenSecret.name }}
+            - name: GPUVORTEX_AISIMULATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.aisimulateSidecar.tokenSecret.name }}
+                  key: {{ .Values.aisimulateSidecar.tokenSecret.key | default "token" }}
+                  optional: true
+            {{- end }}
+            {{- else }}
+            {{- if .Values.config.aisimulateMode }}
+            - name: GPUVORTEX_AISIMULATE_MODE
+              value: {{ .Values.config.aisimulateMode | quote }}
+            {{- end }}
+            {{- if .Values.config.aisimulateUrl }}
+            - name: GPUVORTEX_AISIMULATE_URL
+              value: {{ .Values.config.aisimulateUrl | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.persistence.mountPath | quote }}
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- if .Values.aisimulateSidecar.enabled }}
+        - name: aisimulate-bridge
+          image: "{{ .Values.aisimulateSidecar.image.repository }}:{{ include "gpuvortex.aisimulateImageTag" . }}"
+          imagePullPolicy: {{ .Values.aisimulateSidecar.image.pullPolicy }}
+          args:
+            - serve
+            - --host
+            - 127.0.0.1
+            - --port
+            - {{ .Values.aisimulateSidecar.port | int | quote }}
+          ports:
+            - containerPort: {{ int .Values.aisimulateSidecar.port }}
+              name: aisimulate
+              protocol: TCP
+          {{- if .Values.aisimulateSidecar.tokenSecret.name }}
+          env:
+            - name: AISIMULATE_BRIDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.aisimulateSidecar.tokenSecret.name }}
+                  key: {{ .Values.aisimulateSidecar.tokenSecret.key | default "token" }}
+                  optional: true
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.aisimulateSidecar.securityContext | nindent 12 }}
+          {{- with .Values.aisimulateSidecar.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # Exec probe runs inside the pod loopback namespace because the sidecar binds strictly to 127.0.0.1.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - {{ printf "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:%d/health', timeout=2); sys.exit(0 if r.status == 200 else 1)" (int .Values.aisimulateSidecar.port) | quote }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - {{ printf "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:%d/health', timeout=2); sys.exit(0 if r.status == 200 else 1)" (int .Values.aisimulateSidecar.port) | quote }}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+        {{- end }}
+      volumes:
+        - name: state
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "gpuvortex.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
