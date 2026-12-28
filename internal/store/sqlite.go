@@ -17,6 +17,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// sqlitePlanTimeLayout formats UTC timestamps with fixed 9-digit fractional seconds
+// (valid RFC3339Nano) so SQLite lexicographic ORDER BY created_at DESC matches chronological order.
+const sqlitePlanTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
 // SQLiteStore implements Store using pure-Go modernc.org/sqlite (CGO_ENABLED=0).
 type SQLiteStore struct {
 	db *sql.DB
@@ -264,6 +268,55 @@ var sqliteMigrations = []migration{
 				created_at TEXT NOT NULL
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_api_tokens_prefix ON api_tokens(prefix);`,
+		},
+	},
+	{
+		version: 8,
+		stmts: []string{
+			`CREATE INDEX IF NOT EXISTS idx_deployments_plan_id ON deployments(plan_id);`,
+			`CREATE INDEX IF NOT EXISTS idx_deployment_plans_created ON deployment_plans(created_at);`,
+		},
+		columns: []columnAddition{
+			{
+				table:  "deployment_plans",
+				column: "name",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN name TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "status",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN status TEXT NOT NULL DEFAULT 'planned';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "deployment_id",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN deployment_id TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "estimate_run_id",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN estimate_run_id TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "workload_json",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN workload_json TEXT NOT NULL DEFAULT '{}';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "candidates_json",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN candidates_json TEXT NOT NULL DEFAULT '[]';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "selected_candidate_id",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN selected_candidate_id TEXT NOT NULL DEFAULT '';`,
+			},
+			{
+				table:  "deployment_plans",
+				column: "updated_at",
+				stmt:   `ALTER TABLE deployment_plans ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';`,
+			},
 		},
 	},
 }
@@ -588,68 +641,169 @@ func (s *SQLiteStore) DeleteDeployment(ctx context.Context, id string) (bool, er
 }
 
 func (s *SQLiteStore) CreateDeploymentPlan(ctx context.Context, p DeploymentPlan) error {
+	norm := cloneDeploymentPlan(p)
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO deployment_plans (id, cluster_id, digest, request_json, manifest, preflight_json, capacity_json, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			cluster_id = excluded.cluster_id,
-			digest = excluded.digest,
-			request_json = excluded.request_json,
-			manifest = excluded.manifest,
-			preflight_json = excluded.preflight_json,
-			capacity_json = excluded.capacity_json,
-			created_at = excluded.created_at,
-			expires_at = excluded.expires_at
+		INSERT INTO deployment_plans (
+			id, cluster_id, name, status, deployment_id, estimate_run_id,
+			digest, request_json, manifest, preflight_json, capacity_json,
+			workload_json, candidates_json, selected_candidate_id,
+			created_at, expires_at, updated_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		p.ID,
-		p.ClusterID,
-		p.Digest,
-		p.RequestJSON,
-		p.Manifest,
-		p.PreflightJSON,
-		p.CapacityJSON,
-		p.CreatedAt.UTC().Format(time.RFC3339Nano),
-		p.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		norm.ID,
+		norm.ClusterID,
+		norm.Name,
+		norm.Status,
+		norm.DeploymentID,
+		norm.EstimateRunID,
+		norm.Digest,
+		norm.RequestJSON,
+		norm.Manifest,
+		norm.PreflightJSON,
+		norm.CapacityJSON,
+		norm.WorkloadJSON,
+		norm.CandidatesJSON,
+		norm.SelectedCandidateID,
+		norm.CreatedAt.UTC().Format(sqlitePlanTimeLayout),
+		norm.ExpiresAt.UTC().Format(sqlitePlanTimeLayout),
+		norm.UpdatedAt,
 	)
 	return err
 }
 
 func (s *SQLiteStore) GetDeploymentPlan(ctx context.Context, id string) (DeploymentPlan, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, cluster_id, digest, request_json, manifest, preflight_json, capacity_json, created_at, expires_at
+		SELECT id, cluster_id, name, status, deployment_id, estimate_run_id,
+		       digest, request_json, manifest, preflight_json, capacity_json,
+		       workload_json, candidates_json, selected_candidate_id,
+		       created_at, expires_at, updated_at
 		FROM deployment_plans
 		WHERE id = ?
 	`, id)
-	var p DeploymentPlan
-	var createdRaw, expiresRaw string
-	err := row.Scan(
-		&p.ID,
-		&p.ClusterID,
-		&p.Digest,
-		&p.RequestJSON,
-		&p.Manifest,
-		&p.PreflightJSON,
-		&p.CapacityJSON,
-		&createdRaw,
-		&expiresRaw,
-	)
+	p, err := scanDeploymentPlan(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeploymentPlan{}, false, nil
 	}
 	if err != nil {
 		return DeploymentPlan{}, false, err
 	}
-	createdAt, err := time.Parse(time.RFC3339Nano, createdRaw)
-	if err != nil {
-		return DeploymentPlan{}, false, fmt.Errorf("parse deployment_plan created_at: %w", err)
-	}
-	expiresAt, err := time.Parse(time.RFC3339Nano, expiresRaw)
-	if err != nil {
-		return DeploymentPlan{}, false, fmt.Errorf("parse deployment_plan expires_at: %w", err)
-	}
-	p.CreatedAt = createdAt
-	p.ExpiresAt = expiresAt
 	return p, true, nil
+}
+
+func (s *SQLiteStore) ListDeploymentPlans(ctx context.Context, clusterID string, limit int) ([]DeploymentPlan, error) {
+	filter := strings.TrimSpace(clusterID)
+	limit = normalizeDeploymentPlanLimit(limit)
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if filter != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, cluster_id, name, status, deployment_id, estimate_run_id,
+			       digest, request_json, manifest, preflight_json, capacity_json,
+			       workload_json, candidates_json, selected_candidate_id,
+			       created_at, expires_at, updated_at
+			FROM deployment_plans
+			WHERE cluster_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, filter, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, cluster_id, name, status, deployment_id, estimate_run_id,
+			       digest, request_json, manifest, preflight_json, capacity_json,
+			       workload_json, candidates_json, selected_candidate_id,
+			       created_at, expires_at, updated_at
+			FROM deployment_plans
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]DeploymentPlan, 0)
+	for rows.Next() {
+		p, err := scanDeploymentPlan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateDeploymentPlan(ctx context.Context, p DeploymentPlan) (bool, error) {
+	norm := cloneDeploymentPlan(p)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE deployment_plans
+		SET name = ?, status = ?, deployment_id = ?, estimate_run_id = ?,
+		    workload_json = ?, candidates_json = ?, selected_candidate_id = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`,
+		norm.Name,
+		norm.Status,
+		norm.DeploymentID,
+		norm.EstimateRunID,
+		norm.WorkloadJSON,
+		norm.CandidatesJSON,
+		norm.SelectedCandidateID,
+		norm.UpdatedAt,
+		norm.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *SQLiteStore) GetDeploymentStatusesByIDs(ctx context.Context, ids []string) (map[string]string, error) {
+	out := make(map[string]string)
+	unique := dedupeNonEmptyStrings(ids)
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		batch := unique[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := fmt.Sprintf(`SELECT id, status FROM deployments WHERE id IN (%s)`, strings.Join(placeholders, ","))
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, status string
+			if err := rows.Scan(&id, &status); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[id] = status
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *SQLiteStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
@@ -1263,6 +1417,43 @@ func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (bool, 
 		}
 	}
 	return false, rows.Err()
+}
+
+func scanDeploymentPlan(row rowScanner) (DeploymentPlan, error) {
+	var p DeploymentPlan
+	var createdRaw, expiresRaw string
+	if err := row.Scan(
+		&p.ID,
+		&p.ClusterID,
+		&p.Name,
+		&p.Status,
+		&p.DeploymentID,
+		&p.EstimateRunID,
+		&p.Digest,
+		&p.RequestJSON,
+		&p.Manifest,
+		&p.PreflightJSON,
+		&p.CapacityJSON,
+		&p.WorkloadJSON,
+		&p.CandidatesJSON,
+		&p.SelectedCandidateID,
+		&createdRaw,
+		&expiresRaw,
+		&p.UpdatedAt,
+	); err != nil {
+		return DeploymentPlan{}, err
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return DeploymentPlan{}, fmt.Errorf("parse deployment_plan created_at: %w", err)
+	}
+	expiresAt, err := time.Parse(time.RFC3339Nano, expiresRaw)
+	if err != nil {
+		return DeploymentPlan{}, fmt.Errorf("parse deployment_plan expires_at: %w", err)
+	}
+	p.CreatedAt = createdAt
+	p.ExpiresAt = expiresAt
+	return cloneDeploymentPlan(p), nil
 }
 
 func scanDeployment(row rowScanner) (DeploymentRecord, error) {

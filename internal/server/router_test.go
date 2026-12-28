@@ -3128,7 +3128,7 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	var apiTok struct{ Token string `json:"token"` }
 	_ = json.Unmarshal(tokRes.Body.Bytes(), &apiTok)
 
-	// tools/list advertises all 26 tools.
+	// tools/list advertises all 28 tools.
 	listReq := httptest.NewRequest(http.MethodPost, "/api/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	listReq.Header.Set("Authorization", "Bearer "+apiTok.Token)
 	listRR := httptest.NewRecorder()
@@ -3142,8 +3142,8 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 26 {
-		t.Fatalf("expected 26 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 28 {
+		t.Fatalf("expected 28 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
 	}
 
 	// Estimate chain: support -> replay -> recommend.
@@ -3281,5 +3281,221 @@ func TestSPAHandlerServesFaviconSVG(t *testing.T) {
 	}
 	if got := fallbackRec.Body.String(); got != indexHTML {
 		t.Fatalf("GET /clusters/unknown-route body=%q, want SPA index.html", got)
+	}
+}
+
+func TestSavedDeploymentPlansHTTPAndRestartRecovery(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "saved-plans.db")
+	st, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	cfg := config.Config{
+		AdminUsername:            "admin",
+		AdminPassword:            "secret",
+		SessionSecret:            []byte("saved-plans-http-secret"),
+		NamespacePrefix:          "gpuvortex-run-",
+		StorageNamespace:         "gpuvortex-storage",
+		DeleteSyncTimeoutSeconds: 2,
+	}
+	kc := k8s.NewStubClient()
+	authSvc := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, st)
+	h := NewRouter(cfg, authSvc, st, kc, nil)
+
+	// Auth guard: unauthenticated requests rejected with 401.
+	for _, path := range []string{"/api/v1/deployments/plans", "/api/v1/deployments/plans/pln-any"} {
+		unauth := httptest.NewRecorder()
+		h.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, path, nil))
+		if unauth.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated GET %s, got %d", path, unauth.Code)
+		}
+	}
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "secret"})
+	var sess struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+	if sess.Token == "" {
+		t.Fatalf("expected session token, got %d %s", login.Code, login.Body.String())
+	}
+
+	clsRes := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]string{"name": "plans-h100"})
+	if clsRes.Code != http.StatusCreated {
+		t.Fatalf("create cluster: %d %s", clsRes.Code, clsRes.Body.String())
+	}
+	var cls store.ClusterRecord
+	_ = json.Unmarshal(clsRes.Body.Bytes(), &cls)
+	cls2Res := doJSON(t, h, http.MethodPost, "/api/v1/clusters", sess.Token, map[string]string{"name": "plans-other"})
+	var cls2 store.ClusterRecord
+	_ = json.Unmarshal(cls2Res.Body.Bytes(), &cls2)
+
+	// Create saved plan with optional estimate metadata.
+	planPayload := map[string]any{
+		"name":                "http-saved-plan",
+		"clusterId":           cls.ID,
+		"model":               "Qwen/Qwen3-8B",
+		"preset":              "dynamo-disagg",
+		"engine":              "vllm",
+		"estimateRunId":       "est-http-1",
+		"workload":            map[string]any{"inputTokens": 512, "outputTokens": 256},
+		"candidates":          []map[string]any{{"id": "cand-http-1", "preset": "dynamo-disagg"}},
+		"selectedCandidateId": "cand-http-1",
+		"roles": map[string]any{
+			"prefill": map[string]any{"replicas": 1, "tensorParallelSize": 2},
+			"decode":  map[string]any{"replicas": 1, "tensorParallelSize": 2},
+		},
+	}
+	planRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments/plan", sess.Token, planPayload)
+	if planRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/deployments/plan: %d %s", planRes.Code, planRes.Body.String())
+	}
+	var plan struct {
+		PlanID     string `json:"planId"`
+		PlanDigest string `json:"planDigest"`
+		Manifest   string `json:"manifest"`
+		Status     string `json:"status"`
+	}
+	_ = json.Unmarshal(planRes.Body.Bytes(), &plan)
+	if plan.PlanID == "" || plan.PlanDigest == "" || plan.Status != "planned" {
+		t.Fatalf("unexpected plan response: %+v", plan)
+	}
+
+	// Seed an expired plan on second cluster.
+	_ = st.CreateDeploymentPlan(ctx, store.DeploymentPlan{
+		ID:        "pln-http-expired",
+		ClusterID: cls2.ID,
+		Name:      "expired-http-plan",
+		Digest:    "sha256:httpexp",
+		Manifest:  `{"kind":"DynamoGraphDeployment","expired":true}`,
+		CreatedAt: time.Now().UTC().Add(-2 * time.Hour),
+		ExpiresAt: time.Now().UTC().Add(-1 * time.Hour),
+	})
+
+	// List validates limit, filters by clusterId, omits manifest.
+	badLimit := doJSON(t, h, http.MethodGet, "/api/v1/deployments/plans?limit=-1", sess.Token, nil)
+	if badLimit.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative limit, got %d %s", badLimit.Code, badLimit.Body.String())
+	}
+	listRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/plans?clusterId="+cls.ID+"&limit=10", sess.Token, nil)
+	if listRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/deployments/plans: %d %s", listRes.Code, listRes.Body.String())
+	}
+	if strings.Contains(listRes.Body.String(), `"manifest"`) {
+		t.Fatalf("list plans must omit manifest: %s", listRes.Body.String())
+	}
+	var listBody struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.Unmarshal(listRes.Body.Bytes(), &listBody)
+	if len(listBody.Items) != 1 || listBody.Items[0]["id"] != plan.PlanID || listBody.Items[0]["status"] != "planned" {
+		t.Fatalf("unexpected filtered plan list: %+v", listBody.Items)
+	}
+
+	// 404 on unknown plan ID; 200 full snapshot on known plan ID.
+	missRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/plans/pln-missing", sess.Token, nil)
+	if missRes.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown plan ID, got %d %s", missRes.Code, missRes.Body.String())
+	}
+	getRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/plans/"+plan.PlanID, sess.Token, nil)
+	if getRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/deployments/plans/{id}: %d %s", getRes.Code, getRes.Body.String())
+	}
+	var detail map[string]any
+	_ = json.Unmarshal(getRes.Body.Bytes(), &detail)
+	if detail["manifest"] != plan.Manifest || detail["digest"] != plan.PlanDigest || detail["estimateRunId"] != "est-http-1" || detail["selectedCandidateId"] != "cand-http-1" {
+		t.Fatalf("unexpected plan detail: %+v", detail)
+	}
+
+	// Consume plan -> plan GET projects succeeded/ready while preserving frozen snapshot.
+	createPayload := map[string]any{
+		"clusterId":      cls.ID,
+		"planId":         plan.PlanID,
+		"expectedDigest": plan.PlanDigest,
+	}
+	depRes := doJSON(t, h, http.MethodPost, "/api/v1/deployments", sess.Token, createPayload)
+	if depRes.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/deployments from plan: %d %s", depRes.Code, depRes.Body.String())
+	}
+	var dep store.DeploymentRecord
+	_ = json.Unmarshal(depRes.Body.Bytes(), &dep)
+
+	// Confirm /api/v1/deployments/{id}/status route still works without mux conflict.
+	statusRes := doJSON(t, h, http.MethodGet, "/api/v1/deployments/"+dep.ID+"/status", sess.Token, nil)
+	if statusRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/deployments/{id}/status: %d %s", statusRes.Code, statusRes.Body.String())
+	}
+
+	afterDeploy := doJSON(t, h, http.MethodGet, "/api/v1/deployments/plans/"+plan.PlanID, sess.Token, nil)
+	if afterDeploy.Code != http.StatusOK {
+		t.Fatalf("GET plan after deploy: %d %s", afterDeploy.Code, afterDeploy.Body.String())
+	}
+	var afterDetail map[string]any
+	_ = json.Unmarshal(afterDeploy.Body.Bytes(), &afterDetail)
+	if afterDetail["status"] != "succeeded" || afterDetail["deploymentStatus"] != "ready" || afterDetail["deploymentId"] != dep.ID || afterDetail["isTerminal"] != true {
+		t.Fatalf("unexpected projected status after deploy: %+v", afterDetail)
+	}
+	if afterDetail["manifest"] != plan.Manifest || afterDetail["digest"] != plan.PlanDigest {
+		t.Fatalf("frozen snapshot mutated after deploy")
+	}
+
+	// Simulate server restart by closing and reopening the same SQLite DB file.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close sqlite before restart: %v", err)
+	}
+	reopened, err := store.NewSQLiteStore(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite after restart: %v", err)
+	}
+	defer reopened.Close()
+	authSvc2 := auth.NewServiceWithStore(cfg.AdminUsername, cfg.AdminPassword, cfg.SessionSecret, reopened)
+	h2 := NewRouter(cfg, authSvc2, reopened, kc, nil)
+
+	restartList := doJSON(t, h2, http.MethodGet, "/api/v1/deployments/plans", sess.Token, nil)
+	if restartList.Code != http.StatusOK {
+		t.Fatalf("GET plans after restart: %d %s", restartList.Code, restartList.Body.String())
+	}
+	var rList struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.Unmarshal(restartList.Body.Bytes(), &rList)
+	if len(rList.Items) != 2 {
+		t.Fatalf("expected 2 saved plans after restart, got %+v", rList.Items)
+	}
+	restartDetailRes := doJSON(t, h2, http.MethodGet, "/api/v1/deployments/plans/"+plan.PlanID, sess.Token, nil)
+	var restartDetail map[string]any
+	_ = json.Unmarshal(restartDetailRes.Body.Bytes(), &restartDetail)
+	if restartDetail["status"] != "succeeded" || restartDetail["manifest"] != plan.Manifest || restartDetail["digest"] != plan.PlanDigest {
+		t.Fatalf("unexpected plan detail after restart: %+v", restartDetail)
+	}
+
+	// Expired plan remains readable via GET after restart, but still returns 409 plan_stale on deploy.
+	expGet := doJSON(t, h2, http.MethodGet, "/api/v1/deployments/plans/pln-http-expired", sess.Token, nil)
+	if expGet.Code != http.StatusOK {
+		t.Fatalf("GET expired plan after restart: %d %s", expGet.Code, expGet.Body.String())
+	}
+	var expDetail map[string]any
+	_ = json.Unmarshal(expGet.Body.Bytes(), &expDetail)
+	if expDetail["status"] != "expired" || expDetail["isTerminal"] != true {
+		t.Fatalf("unexpected expired plan projection: %+v", expDetail)
+	}
+	staleCreate := doJSON(t, h2, http.MethodPost, "/api/v1/deployments", sess.Token, map[string]any{
+		"clusterId":      cls2.ID,
+		"planId":         "pln-http-expired",
+		"expectedDigest": "sha256:httpexp",
+	})
+	if staleCreate.Code != http.StatusConflict || !strings.Contains(staleCreate.Body.String(), "plan_stale") {
+		t.Fatalf("expected 409 plan_stale on expired plan after restart, got %d %s", staleCreate.Code, staleCreate.Body.String())
+	}
+
+	// Deleting linked deployment projects deleted terminal state on the saved plan.
+	delRes := doJSON(t, h2, http.MethodDelete, "/api/v1/deployments/"+dep.ID, sess.Token, nil)
+	if delRes.Code != http.StatusOK {
+		t.Fatalf("DELETE deployment: %d %s", delRes.Code, delRes.Body.String())
+	}
+	afterDel := doJSON(t, h2, http.MethodGet, "/api/v1/deployments/plans/"+plan.PlanID, sess.Token, nil)
+	var afterDelDetail map[string]any
+	_ = json.Unmarshal(afterDel.Body.Bytes(), &afterDelDetail)
+	if afterDelDetail["status"] != "deleted" || afterDelDetail["isTerminal"] != true {
+		t.Fatalf("expected deleted terminal projection after deployment delete, got %+v", afterDelDetail)
 	}
 }

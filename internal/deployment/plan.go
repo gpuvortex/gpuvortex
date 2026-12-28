@@ -4,9 +4,11 @@
 package deployment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,6 +188,15 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 	}
 	req.ClusterID = cls.ID
 
+	workloadJSON, err := normalizePlanJSONObject(req.Workload, "workload")
+	if err != nil {
+		return DeploymentPlanResponse{}, err
+	}
+	candidatesJSON, err := normalizePlanJSONArray(req.Candidates, "candidates")
+	if err != nil {
+		return DeploymentPlanResponse{}, err
+	}
+
 	norm, err := normalizeDeploymentRequest(req)
 	if err != nil {
 		return DeploymentPlanResponse{}, err
@@ -244,6 +255,10 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 	storedReq := req
 	storedReq.PlanID = ""
 	storedReq.ExpectedDigest = ""
+	storedReq.EstimateRunID = ""
+	storedReq.Workload = nil
+	storedReq.Candidates = nil
+	storedReq.SelectedCandidateID = ""
 	storedReq.Tolerations = nil
 	storedReq.ModelCacheVolume = nil
 	reqJSON, err := json.Marshal(storedReq)
@@ -273,15 +288,22 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 
 	now := time.Now().UTC()
 	plan := store.DeploymentPlan{
-		ID:            newID("pln"),
-		ClusterID:     cls.ID,
-		Digest:        digest,
-		RequestJSON:   string(reqJSON),
-		Manifest:      rendered.Manifest,
-		PreflightJSON: string(preflightJSON),
-		CapacityJSON:  string(capacityJSON),
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(planTTL),
+		ID:                  newID("pln"),
+		ClusterID:           cls.ID,
+		Name:                norm.name,
+		Status:              "planned",
+		EstimateRunID:       strings.TrimSpace(req.EstimateRunID),
+		Digest:              digest,
+		RequestJSON:         string(reqJSON),
+		Manifest:            rendered.Manifest,
+		PreflightJSON:       string(preflightJSON),
+		CapacityJSON:        string(capacityJSON),
+		WorkloadJSON:        workloadJSON,
+		CandidatesJSON:      candidatesJSON,
+		SelectedCandidateID: strings.TrimSpace(req.SelectedCandidateID),
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(planTTL),
+		UpdatedAt:           now.Format(time.RFC3339Nano),
 	}
 	if err := h.store.CreateDeploymentPlan(ctx, plan); err != nil {
 		return DeploymentPlanResponse{}, &APIError{
@@ -298,19 +320,290 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 	}
 
 	resp := DeploymentPlanResponse{
-		PlanID:     plan.ID,
-		PlanDigest: plan.Digest,
-		ClusterID:  plan.ClusterID,
-		Namespace:  rendered.Namespace,
-		ExpiresAt:  plan.ExpiresAt,
-		Capacity:   capRes,
-		Preflight:  &preflight,
-		Manifest:   rendered.Manifest,
+		PlanID:              plan.ID,
+		PlanDigest:          plan.Digest,
+		ClusterID:           plan.ClusterID,
+		Namespace:           rendered.Namespace,
+		Name:                plan.Name,
+		Status:              plan.Status,
+		EstimateRunID:       plan.EstimateRunID,
+		SelectedCandidateID: plan.SelectedCandidateID,
+		CreatedAt:           plan.CreatedAt,
+		ExpiresAt:           plan.ExpiresAt,
+		Capacity:            capRes,
+		Preflight:           &preflight,
+		Manifest:            rendered.Manifest,
 	}
 	if len(warnings) > 0 {
 		resp.Warnings = warnings
 	}
 	return resp, nil
+}
+
+func normalizePlanJSONObject(raw json.RawMessage, field string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "{}", nil
+	}
+	if !json.Valid(trimmed) || trimmed[0] != '{' {
+		return "", &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   field,
+			Message: field + " must be a JSON object",
+		}
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err != nil {
+		return "", &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   field,
+			Message: field + " must be a valid JSON object",
+		}
+	}
+	return compacted.String(), nil
+}
+
+func normalizePlanJSONArray(raw json.RawMessage, field string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "[]", nil
+	}
+	if !json.Valid(trimmed) || trimmed[0] != '[' {
+		return "", &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   field,
+			Message: field + " must be a JSON array",
+		}
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err != nil {
+		return "", &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   field,
+			Message: field + " must be a valid JSON array",
+		}
+	}
+	return compacted.String(), nil
+}
+
+// ProjectPlanStatus derives a plan's effective read-time status from its linked deployment status and TTL.
+func ProjectPlanStatus(plan DeploymentPlan, depStatuses map[string]string, now time.Time) (effectiveStatus string, deploymentStatus string, isTerminal bool) {
+	if depID := strings.TrimSpace(plan.DeploymentID); depID != "" {
+		rawStatus, ok := depStatuses[depID]
+		if !ok {
+			return "deleted", "", true
+		}
+		depStatus := strings.TrimSpace(rawStatus)
+		switch strings.ToLower(depStatus) {
+		case "ready", "running":
+			return "succeeded", depStatus, true
+		case "failed":
+			return "failed", depStatus, true
+		case "deleting":
+			return "deleting", depStatus, false
+		case "delete_failed":
+			return "delete_failed", depStatus, true
+		default:
+			return "deploying", depStatus, false
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if !plan.ExpiresAt.IsZero() && now.After(plan.ExpiresAt) {
+		return "expired", "", true
+	}
+	return "planned", "", false
+}
+
+func buildDeploymentPlanSummary(plan DeploymentPlan, depStatuses map[string]string, now time.Time) DeploymentPlanSummary {
+	effectiveStatus, depStatus, isTerminal := ProjectPlanStatus(plan, depStatuses, now)
+	storedStatus := strings.TrimSpace(plan.Status)
+	if storedStatus == "" {
+		storedStatus = "planned"
+	}
+	summary := DeploymentPlanSummary{
+		ID:                  plan.ID,
+		Name:                plan.Name,
+		ClusterID:           plan.ClusterID,
+		Digest:              plan.Digest,
+		Status:              effectiveStatus,
+		StoredStatus:        storedStatus,
+		DeploymentID:        plan.DeploymentID,
+		DeploymentStatus:    depStatus,
+		IsTerminal:          isTerminal,
+		EstimateRunID:       plan.EstimateRunID,
+		SelectedCandidateID: plan.SelectedCandidateID,
+		CreatedAt:           plan.CreatedAt,
+		ExpiresAt:           plan.ExpiresAt,
+		UpdatedAt:           plan.UpdatedAt,
+	}
+	if trimmed := strings.TrimSpace(plan.RequestJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var meta struct {
+			Model  string `json:"model"`
+			Preset string `json:"preset"`
+			Engine string `json:"engine"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &meta); err == nil {
+			summary.Model = meta.Model
+			summary.Preset = meta.Preset
+			summary.Engine = meta.Engine
+		}
+	}
+	return summary
+}
+
+func buildDeploymentPlanDetail(plan DeploymentPlan, depStatuses map[string]string, now time.Time, includeManifest bool) DeploymentPlanDetail {
+	detail := DeploymentPlanDetail{
+		DeploymentPlanSummary: buildDeploymentPlanSummary(plan, depStatuses, now),
+		RequestJSON:           plan.RequestJSON,
+		PreflightJSON:         plan.PreflightJSON,
+		CapacityJSON:          plan.CapacityJSON,
+		WorkloadJSON:          plan.WorkloadJSON,
+		CandidatesJSON:        plan.CandidatesJSON,
+	}
+	if includeManifest {
+		detail.Manifest = plan.Manifest
+	}
+	if trimmed := strings.TrimSpace(plan.RequestJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var req CreateDeploymentRequest
+		if err := json.Unmarshal([]byte(trimmed), &req); err == nil {
+			detail.Request = &req
+		}
+	}
+	if trimmed := strings.TrimSpace(plan.PreflightJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var pf k8s.PlacementPreflightResult
+		if err := json.Unmarshal([]byte(trimmed), &pf); err == nil {
+			detail.Preflight = &pf
+		}
+	}
+	if trimmed := strings.TrimSpace(plan.CapacityJSON); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var capRes CapacityEstimateResponse
+		if err := json.Unmarshal([]byte(trimmed), &capRes); err == nil {
+			detail.Capacity = &capRes
+		}
+	}
+	if trimmed := strings.TrimSpace(plan.WorkloadJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		detail.Workload = json.RawMessage(trimmed)
+	}
+	if trimmed := strings.TrimSpace(plan.CandidatesJSON); trimmed != "" && json.Valid([]byte(trimmed)) {
+		detail.Candidates = json.RawMessage(trimmed)
+	}
+	return detail
+}
+
+// ListDeploymentPlans returns saved deployment plans ordered newest-first with read-time projected status.
+func (h *Handler) ListDeploymentPlans(ctx context.Context, clusterID string, limit int) ([]DeploymentPlanSummary, error) {
+	plans, err := h.store.ListDeploymentPlans(ctx, strings.TrimSpace(clusterID), limit)
+	if err != nil {
+		return nil, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	depIDs := make([]string, 0, len(plans))
+	for _, p := range plans {
+		if id := strings.TrimSpace(p.DeploymentID); id != "" {
+			depIDs = append(depIDs, id)
+		}
+	}
+	var depStatuses map[string]string
+	if len(depIDs) > 0 {
+		depStatuses, err = h.store.GetDeploymentStatusesByIDs(ctx, depIDs)
+		if err != nil {
+			return nil, &APIError{
+				Status:  http.StatusInternalServerError,
+				Code:    "store_error",
+				Message: err.Error(),
+			}
+		}
+	}
+	now := time.Now().UTC()
+	items := make([]DeploymentPlanSummary, 0, len(plans))
+	for _, p := range plans {
+		items = append(items, buildDeploymentPlanSummary(p, depStatuses, now))
+	}
+	return items, nil
+}
+
+// GetDeploymentPlan fetches one saved deployment plan with read-time projected status and optional manifest inclusion.
+func (h *Handler) GetDeploymentPlan(ctx context.Context, id string, includeManifest bool) (DeploymentPlanDetail, error) {
+	planID := strings.TrimSpace(id)
+	if planID == "" {
+		return DeploymentPlanDetail{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_argument",
+			Field:   "plan_id",
+			Message: "plan_id is required",
+			Hint:    "Call deployment_plan_list to find a saved plan ID.",
+		}
+	}
+	plan, found, err := h.store.GetDeploymentPlan(ctx, planID)
+	if err != nil {
+		return DeploymentPlanDetail{}, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if !found {
+		return DeploymentPlanDetail{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "deployment_plan_not_found",
+			Field:   "plan_id",
+			Message: "deployment plan not found",
+			Hint:    "Call deployment_plan_list to verify saved plan IDs.",
+		}
+	}
+	var depStatuses map[string]string
+	if depID := strings.TrimSpace(plan.DeploymentID); depID != "" {
+		depStatuses, err = h.store.GetDeploymentStatusesByIDs(ctx, []string{depID})
+		if err != nil {
+			return DeploymentPlanDetail{}, &APIError{
+				Status:  http.StatusInternalServerError,
+				Code:    "store_error",
+				Message: err.Error(),
+			}
+		}
+	}
+	return buildDeploymentPlanDetail(plan, depStatuses, time.Now().UTC(), includeManifest), nil
+}
+
+func (h *Handler) ListPlans(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	clusterID := strings.TrimSpace(q.Get("clusterId"))
+	if clusterID == "" {
+		clusterID = strings.TrimSpace(q.Get("cluster_id"))
+	}
+	limit := 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "limit must be a non-negative integer")
+			return
+		}
+		limit = parsed
+	}
+	items, err := h.ListDeploymentPlans(r.Context(), clusterID, limit)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) GetPlan(w http.ResponseWriter, r *http.Request) {
+	detail, err := h.GetDeploymentPlan(r.Context(), r.PathValue("id"), true)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, detail)
 }
 
 func (h *Handler) Plan(w http.ResponseWriter, r *http.Request) {

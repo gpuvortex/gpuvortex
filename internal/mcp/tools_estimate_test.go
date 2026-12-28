@@ -99,8 +99,8 @@ func TestFourProfileFilteringAndScopeRequired(t *testing.T) {
 		ID:      json.RawMessage(`1`),
 		Method:  "tools/list",
 	}).Result.(ListToolsResult)
-	if len(coreList.Tools) != 13 {
-		t.Fatalf("expected 13 core tools, got %d", len(coreList.Tools))
+	if len(coreList.Tools) != 15 {
+		t.Fatalf("expected 15 core tools, got %d", len(coreList.Tools))
 	}
 	for _, spec := range coreList.Tools {
 		switch spec.Name {
@@ -141,8 +141,8 @@ func TestFourProfileFilteringAndScopeRequired(t *testing.T) {
 		ID:      json.RawMessage(`2`),
 		Method:  "tools/list",
 	}).Result.(ListToolsResult)
-	if len(allList.Tools) != 26 {
-		t.Fatalf("expected 26 tools across all 4 profiles, got %d", len(allList.Tools))
+	if len(allList.Tools) != 28 {
+		t.Fatalf("expected 28 tools across all 4 profiles, got %d", len(allList.Tools))
 	}
 	byName := make(map[string]ToolSpec, len(allList.Tools))
 	for _, spec := range allList.Tools {
