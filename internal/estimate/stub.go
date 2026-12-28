@@ -89,6 +89,9 @@ func NewStubProviderWithOptions(opts StubOptions) *StubProvider {
 }
 
 func (p *StubProvider) waitAndHook(ctx context.Context, kind string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.opts.Started != nil {
 		select {
 		case p.opts.Started <- kind:
@@ -103,9 +106,6 @@ func (p *StubProvider) waitAndHook(ctx context.Context, kind string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	if p.opts.Hook != nil {
 		if err := p.opts.Hook(ctx, kind); err != nil {
