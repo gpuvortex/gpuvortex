@@ -103,6 +103,93 @@ export interface DynamoPlatformStatus {
   message: string;
 }
 
+export interface ReusablePVCInfo {
+  name: string;
+  capacity: string;
+  storageClass?: string;
+  phase: string;
+  accessModes: string[];
+}
+
+export interface StorageReuseProbe {
+  namespace: string;
+  namespaceExists: boolean;
+  accessLevel: InventoryLevel;
+  hfTokenSecretPresent: boolean | null;
+  hfTokenSecretName: string;
+  pvcs: ReusablePVCInfo[];
+  warnings: string[];
+}
+
+export interface MonitoringProbeStatus {
+  stackComponents: StackComponent[];
+  prometheus?: PrometheusStatus;
+  warnings?: string[];
+}
+
+export interface SetupHint {
+  component: string;
+  severity: 'required' | 'recommended' | 'info' | string;
+  title: string;
+  summary: string;
+  command: string;
+  docsUrl?: string;
+}
+
+export interface ClusterProbeRequest {
+  kubeconfig: string;
+  storageNamespace?: string;
+  prometheusUrl?: string;
+}
+
+export interface ClusterProbeResponse {
+  ready: boolean;
+  k8sVersion?: string;
+  gpus: GPUGroup[];
+  nodeSummary: ClusterNodeSummary;
+  inventoryLevel: InventoryLevel;
+  dynamo: DynamoPlatformStatus;
+  storageReuse: StorageReuseProbe;
+  monitoring: MonitoringProbeStatus;
+  setupHints: SetupHint[];
+  warnings: string[];
+}
+
+export interface AdoptVolumeSpec {
+  name: string;
+  kind?: 'local-disk' | 'nfs' | 'pvc' | string;
+  capacity?: string;
+  storageClass?: string;
+  path?: string;
+  namespace?: string;
+}
+
+export interface CreateClusterRequest {
+  name: string;
+  description: string;
+  kubeconfig: string;
+  adoptVolumes?: AdoptVolumeSpec[];
+  scanAdoptedVolumes?: boolean;
+}
+
+export interface AdoptedVolumeScanSummary {
+  volumeId: string;
+  volumeName: string;
+  scannedAt?: string;
+  artifactsFound: number;
+  updatedEntries: number;
+  healedCount: number;
+  staleCount: number;
+  warning?: string;
+}
+
+export interface CreateClusterResponse extends ClusterRecord {
+  adoptedVolumeIds?: string[];
+  adoptedVolumes?: VolumeRecord[];
+  scanResults?: AdoptedVolumeScanSummary[];
+  scanWarnings?: string[];
+}
+
 export interface RoleConfig {
   replicas: number;
   tensorParallelSize: number;
@@ -1128,8 +1215,17 @@ export const api = {
     }),
   session: () => request<{ username: string; role: 'admin'; expiresAt: number }>('/api/v1/auth/session'),
   listClusters: () => request<{ items: ClusterRecord[] }>('/api/v1/clusters'),
-  createCluster: (payload: { name: string; description: string; kubeconfig: string }) =>
-    request<ClusterRecord>('/api/v1/clusters', { method: 'POST', body: JSON.stringify(payload) }),
+  probeCluster: (payload: ClusterProbeRequest, signal?: AbortSignal) =>
+    request<ClusterProbeResponse>('/api/v1/clusters/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  createCluster: (payload: CreateClusterRequest) =>
+    request<CreateClusterResponse>('/api/v1/clusters', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteCluster: (id: string) =>
     request<{ deleted: string }>(`/api/v1/clusters/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clusterDynamo: (id: string) =>

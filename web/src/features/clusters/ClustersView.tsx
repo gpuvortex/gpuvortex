@@ -1,12 +1,13 @@
 // Copyright 2026 GPUVortex Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw, Server, Trash2, TriangleAlert } from 'lucide-react';
 import {
   api,
   type ClusterNodesResponse,
   type ClusterRecord,
+  type CreateClusterResponse,
   type DynamoPlatformStatus,
   type NodeInfo,
   type NodeTaint,
@@ -15,13 +16,11 @@ import {
   Badge,
   Button,
   EmptyState,
-  FieldLabel,
   FormError,
   Panel,
   StatusBadge,
-  TextArea,
-  TextInput,
 } from '../../ui';
+import { ClusterRegisterWizard } from './ClusterRegisterWizard';
 
 function formatTaint(t: NodeTaint): string {
   return t.value ? `${t.key}=${t.value}:${t.effect}` : `${t.key}:${t.effect}`;
@@ -41,11 +40,7 @@ export function ClustersView() {
   const [nodeErrors, setNodeErrors] = useState<Record<string, string>>({});
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
   const [refreshingNodes, setRefreshingNodes] = useState<Record<string, boolean>>({});
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [kubeconfig, setKubeconfig] = useState('');
   const [error, setError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
 
   const refresh = useCallback(async () => {
     const res = await api.listClusters();
@@ -109,22 +104,13 @@ export function ClustersView() {
     setCollapsedNodes((prev) => ({ ...prev, [id]: !prev[id] }));
   }
 
-  async function handleCreate(event: FormEvent) {
-    event.preventDefault();
-    setError('');
-    setSubmitting(true);
-    try {
-      await api.createCluster({ name, description, kubeconfig });
-      setName('');
-      setDescription('');
-      setKubeconfig('');
+  const handleClusterCreated = useCallback(
+    async (_created: CreateClusterResponse) => {
+      setError('');
       await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Create failed');
-    } finally {
-      setSubmitting(false);
-    }
-  }
+    },
+    [refresh],
+  );
 
   async function handleDelete(id: string) {
     await api.deleteCluster(id);
@@ -133,53 +119,9 @@ export function ClustersView() {
 
   return (
     <div className="space-y-6">
-      <Panel
-        title="Register Kubernetes Cluster"
-        subtitle="Connect a cluster via kubeconfig or in-cluster context and probe NVIDIA Dynamo platform readiness."
-      >
-        <form onSubmit={handleCreate} className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            <div>
-              <FieldLabel htmlFor="cluster-name">Cluster Name</FieldLabel>
-              <TextInput
-                id="cluster-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="prod-h100"
-                required
-              />
-            </div>
-            <div>
-              <FieldLabel htmlFor="cluster-desc">Description</FieldLabel>
-              <TextInput
-                id="cluster-desc"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Optional region or rack note"
-              />
-            </div>
-          </div>
+      <FormError message={error} />
 
-          <div>
-            <FieldLabel htmlFor="cluster-kubeconfig">Kubeconfig YAML (Optional)</FieldLabel>
-            <TextArea
-              id="cluster-kubeconfig"
-              rows={2}
-              value={kubeconfig}
-              onChange={(e) => setKubeconfig(e.target.value)}
-              placeholder="Leave blank for local stub or in-cluster registration"
-            />
-          </div>
-
-          <FormError message={error} />
-
-          <div className="flex justify-end">
-            <Button type="submit" variant="primary" size="md" isLoading={submitting}>
-              Register Cluster
-            </Button>
-          </div>
-        </form>
-      </Panel>
+      <ClusterRegisterWizard onClusterCreated={handleClusterCreated} />
 
       <Panel
         title="Registered Clusters"

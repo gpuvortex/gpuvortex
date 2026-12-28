@@ -867,3 +867,134 @@ test('dynamo-wide-ep preset options, EP divisibility capacity feedback, frozen p
 
   assertCleanRuntime(tracker);
 });
+
+test('cluster registration wizard basic/advanced mode switching, auto-probe, PVC adoption, and auto-scan', async ({
+  page,
+}) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Open Clusters and verify Basic (Quick Setup) mode and stepper are active by default.
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+  await expect(page.getByTestId('wizard-mode-basic')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('wizard-stepper')).toBeVisible();
+
+  // 2. Enter cluster details and assert auto-triggered stateless POST /api/v1/clusters/probe.
+  const [probeRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/clusters/probe') && res.request().method() === 'POST',
+    ),
+    (async () => {
+      await page.locator('#cluster-name').fill('wizard-h100');
+      await page.locator('#cluster-desc').fill('Basic-to-Advanced E2E cluster');
+    })(),
+  ]);
+  expect(probeRes.status()).toBe(200);
+
+  const probePanel = page.getByTestId('wizard-probe-results');
+  await expect(probePanel).toBeVisible();
+  await expect(probePanel.getByText('v1.31.0-stub', { exact: true })).toBeVisible();
+  await expect(probePanel.getByText('Verified', { exact: true }).first()).toBeVisible();
+  await expect(probePanel.getByText('8/8 allocatable · 8x nvidia (2 nodes)')).toBeVisible();
+  await expect(probePanel.getByText(/Dynamo v0\.3\.2 · dynamo-system/)).toBeVisible();
+
+  const hfTokenBadge = probePanel.getByTestId('probe-hf-token-status');
+  await expect(hfTokenBadge.getByText('gpuvortex-hf-token', { exact: true })).toBeVisible();
+  await expect(hfTokenBadge.getByText('Present', { exact: true })).toBeVisible();
+  await expect(probePanel).not.toContainText('hf_');
+
+  await expect(probePanel.getByText('monitoring/prometheus-operated', { exact: true })).toBeVisible();
+  await expect(probePanel.getByText('gpu-operator/nvidia-dcgm-exporter', { exact: true })).toBeVisible();
+  await expect(probePanel.getByText('monitoring/grafana', { exact: true })).toBeVisible();
+
+  const pvcCheckbox = probePanel.locator('#adopt-pvc-gpuvortex-model-cache');
+  await expect(pvcCheckbox).toBeVisible();
+  await expect(pvcCheckbox).not.toBeChecked();
+  await expect(probePanel.getByText('500Gi · standard-rwx · ReadWriteMany')).toBeVisible();
+  await expect(probePanel.locator('#cluster-scan-adopted')).toBeDisabled();
+
+  // 3. Switch Basic -> Advanced, enter non-default override, confirm preservation across Basic <-> Advanced.
+  await page.getByTestId('wizard-mode-advanced').click();
+  await expect(page.getByTestId('wizard-advanced-overrides')).toBeVisible();
+  await expect(page.locator('#cluster-name')).toHaveValue('wizard-h100');
+  await expect(page.locator('#cluster-desc')).toHaveValue('Basic-to-Advanced E2E cluster');
+
+  await page.locator('#cluster-prometheus-url').fill('http://127.0.0.1:1');
+  await page.getByTestId('wizard-mode-basic').click();
+  const confirmBanner = page.getByTestId('wizard-mode-switch-confirm');
+  await expect(confirmBanner).toBeVisible();
+  await expect(confirmBanner).toContainText('Prometheus URL');
+  await expect(confirmBanner).toContainText('http://127.0.0.1:1');
+
+  const [overrideProbeRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/clusters/probe') && res.request().method() === 'POST',
+    ),
+    confirmBanner.getByRole('button', { name: 'Switch to Basic (Preserve Values)' }).click(),
+  ]);
+  expect(overrideProbeRes.status()).toBe(200);
+  expect(overrideProbeRes.request().postDataJSON()).toMatchObject({
+    prometheusUrl: 'http://127.0.0.1:1',
+  });
+  await expect(page.getByTestId('wizard-mode-basic')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#cluster-name')).toHaveValue('wizard-h100');
+  await expect(page.locator('#cluster-desc')).toHaveValue('Basic-to-Advanced E2E cluster');
+  await expect(page.getByTestId('wizard-preserved-advanced-note')).toContainText('http://127.0.0.1:1');
+
+  await page.getByTestId('wizard-mode-advanced').click();
+  await expect(page.locator('#cluster-prometheus-url')).toHaveValue('http://127.0.0.1:1');
+  await page.locator('#cluster-prometheus-url').fill('');
+
+  const [restoredProbeRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/clusters/probe') && res.request().method() === 'POST',
+    ),
+    page.getByTestId('wizard-mode-basic').click(),
+  ]);
+  expect(restoredProbeRes.status()).toBe(200);
+  await expect(page.getByTestId('wizard-mode-switch-confirm')).toHaveCount(0);
+  await expect(page.getByTestId('wizard-preserved-advanced-note')).toHaveCount(0);
+
+  // 4. Select reusable PVC (auto-scan defaults ON), review summary, and register cluster.
+  await page.locator('#adopt-pvc-gpuvortex-model-cache').check();
+  await expect(page.locator('#cluster-scan-adopted')).toBeEnabled();
+  await expect(page.locator('#cluster-scan-adopted')).toBeChecked();
+
+  await page.getByTestId('wizard-step-review-btn').click();
+  const review = page.getByTestId('wizard-review-summary');
+  await expect(review).toBeVisible();
+  await expect(review).toContainText('wizard-h100');
+  await expect(review).toContainText('gpuvortex-model-cache');
+  await expect(review).toContainText('Auto-scan enabled');
+
+  const [createRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/clusters') && res.request().method() === 'POST',
+    ),
+    page.getByTestId('wizard-register-btn').click(),
+  ]);
+  expect(createRes.status()).toBe(201);
+  await expect(page.getByTestId('wizard-register-result')).toContainText('gpuvortex-model-cache');
+  await expect(page.getByText('wizard-h100', { exact: true })).toBeVisible();
+
+  // 5. Verify adopted volume and post-registration scan timestamp under Storage & Cache.
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  const volumesPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Storage Volumes' }) });
+  await expect(volumesPanel.getByText('gpuvortex-model-cache', { exact: true })).toBeVisible();
+  await expect(volumesPanel.getByText('gpuvortex-storage', { exact: true })).toBeVisible();
+  await expect(volumesPanel.getByText('pvc', { exact: true })).toBeVisible();
+  await expect(volumesPanel.getByText(/500Gi.*Last scan: \d{4}-\d{2}-\d{2}/)).toBeVisible();
+
+  // 6. Clean teardown.
+  await volumesPanel.getByRole('button', { name: 'Delete volume gpuvortex-model-cache' }).click();
+  await expect(volumesPanel.getByText('No storage volumes yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster wizard-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
+
+  assertCleanRuntime(tracker);
+});
