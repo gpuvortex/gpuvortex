@@ -184,7 +184,7 @@ func (h *Handler) EstimateCapacity(w http.ResponseWriter, r *http.Request) {
 			req.GPUSku = sku
 		}
 	}
-	res, err := EstimateCapacity(req)
+	res, err := EstimateCapacityWithCatalog(r.Context(), req, h.store)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
@@ -251,7 +251,7 @@ func (h *Handler) PlanDeployment(ctx context.Context, req CreateDeploymentReques
 	if req.GPUMemoryGiB > 0 {
 		gpuMemGiB = req.GPUMemoryGiB
 	}
-	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU))
+	capRes, err := EstimateCapacityWithCatalog(ctx, buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU), h.store)
 	if err != nil {
 		return DeploymentPlanResponse{}, &APIError{
 			Status:  http.StatusBadRequest,

@@ -3490,7 +3490,7 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	var apiTok struct{ Token string `json:"token"` }
 	_ = json.Unmarshal(tokRes.Body.Bytes(), &apiTok)
 
-	// tools/list advertises all 29 tools.
+	// tools/list advertises all 30 tools.
 	listReq := httptest.NewRequest(http.MethodPost, "/api/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	listReq.Header.Set("Authorization", "Bearer "+apiTok.Token)
 	listRR := httptest.NewRecorder()
@@ -3504,8 +3504,8 @@ func TestMCPEstimateAndSimulationOverHTTP(t *testing.T) {
 	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 29 {
-		t.Fatalf("expected 29 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 30 {
+		t.Fatalf("expected 30 tools across 4 profiles over HTTP, got %d", len(listResp.Result.Tools))
 	}
 
 	// Estimate chain: support -> replay -> recommend.
@@ -3859,5 +3859,145 @@ func TestSavedDeploymentPlansHTTPAndRestartRecovery(t *testing.T) {
 	_ = json.Unmarshal(afterDel.Body.Bytes(), &afterDelDetail)
 	if afterDelDetail["status"] != "deleted" || afterDelDetail["isTerminal"] != true {
 		t.Fatalf("expected deleted terminal projection after deployment delete, got %+v", afterDelDetail)
+	}
+}
+
+func TestCatalogRoutesAuthCRUDAndCapacityEstimate(t *testing.T) {
+	h := newTestHandler()
+
+	// Unauthenticated requests are rejected.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/catalog/models"},
+		{http.MethodPost, "/api/v1/catalog/models"},
+		{http.MethodPut, "/api/v1/catalog/models/cat-1"},
+		{http.MethodDelete, "/api/v1/catalog/models/cat-1"},
+	} {
+		rr := doJSON(t, h, tc.method, tc.path, "", nil)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s expected 401 without auth, got %d", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	login := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "secret",
+	})
+	var sess struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(login.Body.Bytes(), &sess)
+
+	// Invalid maxOutputTokens > contextLength -> 400.
+	badRes := doJSON(t, h, http.MethodPost, "/api/v1/catalog/models", sess.Token, map[string]any{
+		"name":            "Bad Output",
+		"repoId":          "acme/bad-out",
+		"contextLength":   4096,
+		"maxOutputTokens": 8192,
+		"parametersB":     24,
+		"inputTypes":      []string{"text"},
+		"outputTypes":     []string{"text"},
+	})
+	if badRes.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid maxOutputTokens, got %d: %s", badRes.Code, badRes.Body.String())
+	}
+
+	// Create custom model -> 201.
+	createRes := doJSON(t, h, http.MethodPost, "/api/v1/catalog/models", sess.Token, map[string]any{
+		"name":            "Acme Custom 24B",
+		"repoId":          "acme/custom-titan",
+		"publisher":       "Acme AI",
+		"task":            "Text Generation",
+		"dtype":           "bf16",
+		"weightGiB":       48,
+		"contextLength":   32768,
+		"maxOutputTokens": 4096,
+		"parametersB":     24,
+		"inputTypes":      []string{"text"},
+		"outputTypes":     []string{"text"},
+		"defaultEngine":   "sglang",
+		"defaultPreset":   "dynamo-disagg",
+	})
+	if createRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating custom model, got %d: %s", createRes.Code, createRes.Body.String())
+	}
+	var created store.ModelCatalogEntry
+	_ = json.Unmarshal(createRes.Body.Bytes(), &created)
+
+	// Duplicate repoId -> 409.
+	dupRes := doJSON(t, h, http.MethodPost, "/api/v1/catalog/models", sess.Token, map[string]any{
+		"name":            "Dup",
+		"repoId":          "acme/custom-titan",
+		"contextLength":   8192,
+		"maxOutputTokens": 2048,
+		"parametersB":     24,
+		"inputTypes":      []string{"text"},
+		"outputTypes":     []string{"text"},
+	})
+	if dupRes.Code != http.StatusConflict {
+		t.Fatalf("expected 409 duplicate repoId, got %d: %s", dupRes.Code, dupRes.Body.String())
+	}
+
+	// Capacity estimate picks up custom parametersB when omitted.
+	capRes := doJSON(t, h, http.MethodPost, "/api/v1/capacity/estimate", sess.Token, map[string]any{
+		"model":        "acme/custom-titan",
+		"quantization": "bf16",
+		"gpuMemoryGiB": 80,
+	})
+	if capRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 capacity estimate, got %d: %s", capRes.Code, capRes.Body.String())
+	}
+	var capBody struct {
+		InferredParamsBillions float64 `json:"inferredParamsBillions"`
+	}
+	_ = json.Unmarshal(capRes.Body.Bytes(), &capBody)
+	if capBody.InferredParamsBillions != 24 {
+		t.Fatalf("expected catalog parametersB=24 in capacity estimate, got %v", capBody.InferredParamsBillions)
+	}
+
+	// Update custom model -> 200 and capacity estimate reflects updated parametersB.
+	updRes := doJSON(t, h, http.MethodPut, "/api/v1/catalog/models/"+created.ID, sess.Token, map[string]any{
+		"name":            "Acme Custom 30B",
+		"repoId":          "acme/custom-titan",
+		"publisher":       "Acme AI",
+		"task":            "Text Generation",
+		"dtype":           "bf16",
+		"weightGiB":       60,
+		"contextLength":   32768,
+		"maxOutputTokens": 4096,
+		"parametersB":     30,
+		"inputTypes":      []string{"text"},
+		"outputTypes":     []string{"text"},
+		"defaultEngine":   "sglang",
+		"defaultPreset":   "dynamo-disagg",
+	})
+	if updRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 update, got %d: %s", updRes.Code, updRes.Body.String())
+	}
+	capRes2 := doJSON(t, h, http.MethodPost, "/api/v1/capacity/estimate", sess.Token, map[string]any{
+		"model":        "acme/custom-titan",
+		"quantization": "bf16",
+		"gpuMemoryGiB": 80,
+	})
+	_ = json.Unmarshal(capRes2.Body.Bytes(), &capBody)
+	if capBody.InferredParamsBillions != 30 {
+		t.Fatalf("expected updated catalog parametersB=30, got %v", capBody.InferredParamsBillions)
+	}
+
+	// Delete custom model -> capacity estimate reverts to regex fallback (8B).
+	delRes := doJSON(t, h, http.MethodDelete, "/api/v1/catalog/models/"+created.ID, sess.Token, nil)
+	if delRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 delete, got %d: %s", delRes.Code, delRes.Body.String())
+	}
+	capRes3 := doJSON(t, h, http.MethodPost, "/api/v1/capacity/estimate", sess.Token, map[string]any{
+		"model":        "acme/custom-titan",
+		"quantization": "bf16",
+		"gpuMemoryGiB": 80,
+	})
+	_ = json.Unmarshal(capRes3.Body.Bytes(), &capBody)
+	if capBody.InferredParamsBillions != 8 {
+		t.Fatalf("expected fallback 8B after delete, got %v", capBody.InferredParamsBillions)
 	}
 }

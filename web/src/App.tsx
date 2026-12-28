@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState } from 'react';
-import { api, getToken, setToken, type EstimateDeployPrefill } from './api/client';
+import { api, getToken, setToken, type CatalogModelPrefill, type EstimateDeployPrefill } from './api/client';
 import { AdminShell, type AdminView, type ThemeMode } from './components/AdminShell';
 import { LoginView } from './features/auth/LoginView';
+import { ModelCatalogView } from './features/catalog/ModelCatalogView';
 import { ClustersView } from './features/clusters/ClustersView';
 import { DeploymentsView } from './features/deployments/DeploymentsView';
 import { EstimateView } from './features/estimate/EstimateView';
@@ -24,6 +25,8 @@ export function App() {
   const [view, setView] = useState<AdminView>('telemetry');
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [deployPrefill, setDeployPrefill] = useState<EstimateDeployPrefill | null>(null);
+  const [estimatePrefill, setEstimatePrefill] = useState<CatalogModelPrefill | null>(null);
+  const [storagePrefill, setStoragePrefill] = useState<CatalogModelPrefill | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -48,11 +51,45 @@ export function App() {
     setToken(null);
     setUsername(null);
     setDeployPrefill(null);
+    setEstimatePrefill(null);
+    setStoragePrefill(null);
   }
 
   function handleApplyEstimateToDeploy(prefill: EstimateDeployPrefill) {
     setDeployPrefill(prefill);
     setView('deployments');
+  }
+
+  function handleEstimateFromCatalog(prefill: CatalogModelPrefill) {
+    setEstimatePrefill(prefill);
+    setView('estimate');
+  }
+
+  function handleDeployFromCatalog(prefill: CatalogModelPrefill) {
+    const quant =
+      prefill.dtype === 'bf16' ||
+      prefill.dtype === 'fp16' ||
+      prefill.dtype === 'fp8' ||
+      prefill.dtype === 'int8' ||
+      prefill.dtype === 'int4'
+        ? prefill.dtype
+        : undefined;
+    setDeployPrefill({
+      id: prefill.id,
+      sourceKind: 'catalog',
+      model: prefill.repoId,
+      preset: prefill.defaultPreset || 'dynamo-agg',
+      engine: prefill.defaultEngine || 'vllm',
+      quantization: quant,
+      roles: {},
+      summary: prefill.name,
+    });
+    setView('deployments');
+  }
+
+  function handlePrewarmFromCatalog(prefill: CatalogModelPrefill) {
+    setStoragePrefill(prefill);
+    setView('storage');
   }
 
   if (checking) {
@@ -78,7 +115,20 @@ export function App() {
     >
       {view === 'telemetry' && <TelemetryView />}
       {view === 'clusters' && <ClustersView />}
-      {view === 'estimate' && <EstimateView onApplyToDeploy={handleApplyEstimateToDeploy} />}
+      {view === 'catalog' && (
+        <ModelCatalogView
+          onEstimateModel={handleEstimateFromCatalog}
+          onDeployModel={handleDeployFromCatalog}
+          onPrewarmModel={handlePrewarmFromCatalog}
+        />
+      )}
+      {view === 'estimate' && (
+        <EstimateView
+          onApplyToDeploy={handleApplyEstimateToDeploy}
+          prefill={estimatePrefill}
+          onPrefillConsumed={() => setEstimatePrefill(null)}
+        />
+      )}
       {view === 'deployments' && (
         <DeploymentsView
           prefill={deployPrefill}
@@ -86,7 +136,12 @@ export function App() {
         />
       )}
       {view === 'simulations' && <SimulationsView />}
-      {view === 'storage' && <StorageView />}
+      {view === 'storage' && (
+        <StorageView
+          prefill={storagePrefill}
+          onPrefillConsumed={() => setStoragePrefill(null)}
+        />
+      )}
     </AdminShell>
   );
 }

@@ -998,3 +998,176 @@ test('cluster registration wizard basic/advanced mode switching, auto-probe, PVC
 
   assertCleanRuntime(tracker);
 });
+
+test('model catalog browse, filters drawer, custom model CRUD validation, capacity lookup, and cross-view handoffs', async ({
+  page,
+}) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Open Model Catalog and verify built-in cards render with inline SVG logos (zero external img URLs).
+  await page.getByRole('button', { name: 'Model Catalog' }).click();
+  await expect(page.getByRole('heading', { name: 'Model Catalog' })).toBeVisible();
+  const qwenCard = page.locator('[data-repo-id="Qwen/Qwen3-8B"]');
+  const r1Card = page.locator('[data-repo-id="deepseek-ai/DeepSeek-R1"]');
+  await expect(qwenCard).toBeVisible();
+  await expect(r1Card).toBeVisible();
+  await expect(qwenCard.getByText('Built-in', { exact: true })).toBeVisible();
+  await expect(qwenCard.locator('svg').first()).toBeVisible();
+  expect(await page.locator('[data-testid^="catalog-card-"] img').count()).toBe(0);
+
+  // 2. Filter via top search input.
+  await page.locator('#catalog-search').fill('DeepSeek-R1');
+  await expect(r1Card).toBeVisible();
+  await expect(qwenCard).toHaveCount(0);
+  await page.locator('#catalog-search').fill('');
+  await expect(qwenCard).toBeVisible();
+
+  // 3. Open All Filters drawer, verify live counts, filter by publisher + image modality, adjust DualRangeSlider, and reset.
+  await page.getByTestId('catalog-all-filters-btn').click();
+  const drawer = page.getByRole('dialog', { name: 'All Catalog Filters' });
+  await expect(drawer).toBeVisible();
+  await drawer.getByRole('button', { name: /Mistral AI/ }).click();
+  await drawer.getByTestId('filter-input-image').click();
+  await expect(drawer.getByText('Showing 1 of')).toBeVisible();
+  await drawer.getByRole('button', { name: /Done \(1\)/ }).click();
+  await expect(drawer).toHaveCount(0);
+  await expect(page.locator('[data-repo-id="mistralai/Mistral-Small-3.1-24B-Instruct-2503"]')).toBeVisible();
+  await expect(qwenCard).toHaveCount(0);
+
+  await page.getByTestId('catalog-all-filters-btn').click();
+  const drawer2 = page.getByRole('dialog', { name: 'All Catalog Filters' });
+  await drawer2.getByRole('button', { name: 'Reset All Filters' }).click();
+  await drawer2.locator('#catalog-filter-params-min').fill('100');
+  await expect(drawer2.getByTestId('catalog-filter-params-range-label')).toContainText('100B');
+  await drawer2.getByRole('button', { name: 'Reset All Filters' }).click();
+  await drawer2.getByRole('button', { name: /Done \(/ }).click();
+  await expect(qwenCard).toBeVisible();
+
+  // 4. Open Add Custom Model modal and verify inline rejection of maxOutputTokens > contextLength.
+  await page.getByTestId('catalog-add-custom-btn').click();
+  const modal = page.getByRole('dialog', { name: 'Add Custom Model' });
+  await expect(modal).toBeVisible();
+  await modal.locator('#custom-model-name').fill('Acme Custom 24B');
+  await modal.locator('#custom-model-repo-id').fill('acme/custom-titan');
+  await modal.locator('#custom-model-publisher').fill('Acme AI');
+  await modal.locator('#custom-model-task').fill('Text Generation');
+  await modal.locator('#custom-model-dtype').selectOption('bf16');
+  await modal.locator('#custom-model-parameters-b').fill('24');
+  await modal.locator('#custom-model-weight-gib').fill('48');
+  await modal.locator('#custom-model-context-length').fill('8192');
+  await modal.locator('#custom-model-max-output-tokens').fill('16384');
+  await modal.locator('#custom-model-default-engine').selectOption('sglang');
+  await modal.locator('#custom-model-default-preset').selectOption('dynamo-disagg');
+  await modal.getByRole('button', { name: 'Create Model' }).click();
+  await expect(modal.getByRole('alert')).toContainText('Max output tokens cannot exceed context length.');
+
+  // 5. Fix maxOutputTokens and create the custom entry (POST 201).
+  await modal.locator('#custom-model-context-length').fill('32768');
+  await modal.locator('#custom-model-max-output-tokens').fill('4096');
+  const [createRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/catalog/models') && res.request().method() === 'POST',
+    ),
+    modal.getByRole('button', { name: 'Create Model' }).click(),
+  ]);
+  expect(createRes.status()).toBe(201);
+  await expect(modal).toHaveCount(0);
+
+  const customCard = page.locator('[data-repo-id="acme/custom-titan"]');
+  await expect(customCard).toBeVisible();
+  await expect(customCard.getByText('Custom', { exact: true })).toBeVisible();
+  await expect(customCard.getByText('Acme Custom 24B', { exact: true })).toBeVisible();
+
+  // Verify backend validation (400), duplicate repoId (409), and capacity estimate lookup via page.request.
+  const token = await page.evaluate(() => localStorage.getItem('gpuvortex_admin_token') || '');
+  const capRes = await page.request.post('/api/v1/capacity/estimate', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: { model: 'acme/custom-titan', quantization: 'bf16', gpuMemoryGiB: 80 },
+  });
+  expect(capRes.status()).toBe(200);
+  expect(((await capRes.json()) as { inferredParamsBillions: number }).inferredParamsBillions).toBe(24);
+
+  const badOutRes = await page.request.post('/api/v1/catalog/models', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: {
+      name: 'Invalid Out',
+      repoId: 'acme/invalid-out',
+      contextLength: 4096,
+      maxOutputTokens: 8192,
+      parametersB: 8,
+      inputTypes: ['text'],
+      outputTypes: ['text'],
+    },
+  });
+  expect(badOutRes.status()).toBe(400);
+
+  const dupRes = await page.request.post('/api/v1/catalog/models', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: {
+      name: 'Dup Titan',
+      repoId: 'acme/custom-titan',
+      contextLength: 8192,
+      maxOutputTokens: 2048,
+      parametersB: 24,
+      inputTypes: ['text'],
+      outputTypes: ['text'],
+    },
+  });
+  expect(dupRes.status()).toBe(409);
+
+  // 6. Edit the custom model (PUT 200) and verify updated card values.
+  await customCard.getByRole('button', { name: 'Edit custom model Acme Custom 24B' }).click();
+  const editModal = page.getByRole('dialog', { name: 'Edit Custom Model' });
+  await expect(editModal).toBeVisible();
+  await editModal.locator('#custom-model-name').fill('Acme Custom 30B');
+  await editModal.locator('#custom-model-parameters-b').fill('30');
+  const [updateRes] = await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().includes('/api/v1/catalog/models/') && res.request().method() === 'PUT',
+    ),
+    editModal.getByRole('button', { name: 'Save Changes' }).click(),
+  ]);
+  expect(updateRes.status()).toBe(200);
+  await expect(editModal).toHaveCount(0);
+  await expect(customCard.getByText('Acme Custom 30B', { exact: true })).toBeVisible();
+  await expect(customCard.getByText('30B', { exact: true })).toBeVisible();
+
+  // 7. Quick action: Estimate -> prefilled Estimator + Browse Catalog picker swap.
+  await customCard.getByRole('button', { name: 'Estimate' }).click();
+  await expect(page.getByRole('heading', { name: 'AISimulate Estimator & Topology Advisor' })).toBeVisible();
+  await expect(page.locator('#est-support-model')).toHaveValue('acme/custom-titan');
+  await page.getByRole('button', { name: 'Browse Catalog' }).click();
+  const estPicker = page.getByRole('dialog', { name: 'Browse Model Catalog' });
+  await expect(estPicker).toBeVisible();
+  await estPicker.getByTestId('picker-select-Qwen/Qwen3-14B').click();
+  await expect(estPicker).toHaveCount(0);
+  await expect(page.locator('#est-support-model')).toHaveValue('Qwen/Qwen3-14B');
+
+  // 8. Quick action: Deploy -> prefilled Dynamo Deployments + Browse Catalog picker open/close.
+  await page.getByRole('button', { name: 'Model Catalog' }).click();
+  await customCard.getByRole('button', { name: 'Deploy' }).click();
+  await expect(page.getByRole('heading', { name: 'NVIDIA Dynamo Deployments' })).toBeVisible();
+  await expect(page.locator('#dep-model')).toHaveValue('acme/custom-titan');
+  await expect(page.locator('#dep-engine')).toHaveValue('sglang');
+  await expect(page.locator('#dep-preset')).toHaveValue('dynamo-disagg');
+  await page.getByRole('button', { name: 'Browse Catalog' }).click();
+  const depPicker = page.getByRole('dialog', { name: 'Browse Model Catalog' });
+  await expect(depPicker).toBeVisible();
+  await depPicker.getByRole('button', { name: 'Close model picker' }).click();
+  await expect(depPicker).toHaveCount(0);
+
+  // 9. Quick action: Pre-warm Cache -> prefilled Storage & Cache repoId.
+  await page.getByRole('button', { name: 'Model Catalog' }).click();
+  await customCard.getByRole('button', { name: 'Pre-warm Cache' }).click();
+  await expect(page.getByRole('heading', { name: 'Storage & Model Cache' })).toBeVisible();
+  await expect(page.locator('#cache-repo')).toHaveValue('acme/custom-titan');
+
+  // 10. Clean up custom entry.
+  await page.getByRole('button', { name: 'Model Catalog' }).click();
+  await customCard.getByRole('button', { name: 'Delete custom model Acme Custom 30B' }).click();
+  await expect(customCard).toHaveCount(0);
+
+  assertCleanRuntime(tracker);
+});

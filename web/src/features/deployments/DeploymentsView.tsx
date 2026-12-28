@@ -20,6 +20,7 @@ import {
   api,
   type AutoscalingConfig,
   type CapacityEstimateResponse,
+  type CatalogModelPrefill,
   type CleanOrphansResponse,
   type ClusterRecord,
   type DeploymentPlanResponse,
@@ -41,6 +42,7 @@ import {
   StatusBadge,
   TextInput,
 } from '../../ui';
+import { ModelPickerModal } from '../catalog/ModelPickerModal';
 import { DiagnosticsDrawer } from './DiagnosticsDrawer';
 import { RuntimeConfigDrawer } from './RuntimeConfigDrawer';
 
@@ -245,13 +247,14 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
   const [prefillRole, setPrefillRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
   const [decodeRole, setDecodeRole] = useState<RoleConfig>({ ...DEFAULT_ROLE });
   const [appliedPrefillBanner, setAppliedPrefillBanner] = useState<{
-    sourceKind: 'replay' | 'recommend';
+    sourceKind: 'replay' | 'recommend' | 'catalog';
     runId?: string;
     model: string;
     preset: string;
     engine: string;
     summary?: string;
   } | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
   const [autoscalingEnabled, setAutoscalingEnabled] = useState(false);
   const [autoscaleMin, setAutoscaleMin] = useState(1);
@@ -655,7 +658,9 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
             >
               <div className="space-y-0.5 min-w-0">
                 <div className="font-semibold">
-                  Pre-filled from AISimulate {appliedPrefillBanner.sourceKind === 'recommend' ? 'recommendation' : 'replay'}
+                  {appliedPrefillBanner.sourceKind === 'catalog'
+                    ? 'Pre-filled from Model Catalog'
+                    : `Pre-filled from AISimulate ${appliedPrefillBanner.sourceKind === 'recommend' ? 'recommendation' : 'replay'}`}
                   {appliedPrefillBanner.runId ? ` (${appliedPrefillBanner.runId})` : ''}
                 </div>
                 <div className="font-mono text-theme-text">
@@ -709,7 +714,16 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
             </div>
 
             <div>
-              <FieldLabel htmlFor="dep-model">HuggingFace Model ID</FieldLabel>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <FieldLabel htmlFor="dep-model" className="mb-0">HuggingFace Model ID</FieldLabel>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(true)}
+                  className="text-xs font-semibold text-accent hover:underline"
+                >
+                  Browse Catalog
+                </button>
+              </div>
               <TextInput
                 id="dep-model"
                 value={model}
@@ -1398,6 +1412,26 @@ export function DeploymentsView({ prefill, onPrefillConsumed }: DeploymentsViewP
           onClose={() => setDiagnosticsDep(null)}
         />
       )}
+
+      <ModelPickerModal
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        onSelect={(picked: CatalogModelPrefill) => {
+          setModel(picked.repoId);
+          setName(deriveDeploymentName(picked.repoId));
+          if (picked.defaultEngine) setEngine(picked.defaultEngine);
+          if (picked.defaultPreset) setPreset(picked.defaultPreset);
+          if (
+            picked.dtype === 'bf16' ||
+            picked.dtype === 'fp16' ||
+            picked.dtype === 'fp8' ||
+            picked.dtype === 'int8' ||
+            picked.dtype === 'int4'
+          ) {
+            setQuantization(picked.dtype);
+          }
+        }}
+      />
     </div>
   );
 }

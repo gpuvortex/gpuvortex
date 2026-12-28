@@ -151,6 +151,7 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 		"storage_volume_scan",
 		"model_cache_create",
 		"model_cache_delete",
+		"catalog_model_list",
 	}
 	estimateTools := []string{
 		"estimate_support",
@@ -229,6 +230,10 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 	}
 	if !fullMap["model_cache_delete"].Annotations.DestructiveHint {
 		t.Fatal("model_cache_delete must set destructiveHint=true")
+	}
+	catAnn := fullMap["catalog_model_list"].Annotations
+	if !catAnn.ReadOnlyHint || !catAnn.IdempotentHint || catAnn.DestructiveHint || catAnn.OpenWorldHint {
+		t.Fatalf("unexpected catalog_model_list annotations: %+v", catAnn)
 	}
 }
 
@@ -1326,5 +1331,49 @@ func TestWideEPPlanGateValidationAndNonHopperWarning(t *testing.T) {
 	createWarnings, _ := a100Create["warnings"].([]any)
 	if len(createWarnings) == 0 {
 		t.Fatalf("expected non-Hopper/Blackwell advisory warning on A100 create, got: %+v", a100Create)
+	}
+}
+
+func TestCatalogModelListMCPTool(t *testing.T) {
+	ctx := context.Background()
+	coreEnv := newFullTestEnv(t, []string{"core"}, nil)
+	deniedRes, deniedPayload := callTool(t, coreEnv.srv, "catalog_model_list", map[string]any{})
+	if !deniedRes.IsError || deniedPayload["code"] != ErrCodeScopeRequired {
+		t.Fatalf("expected scope_required for catalog_model_list under core profile, got %+v", deniedPayload)
+	}
+
+	env := newFullTestEnv(t, []string{"core", "storage"}, nil)
+	emptyRes, emptyPayload := callTool(t, env.srv, "catalog_model_list", map[string]any{})
+	if emptyRes.IsError || emptyPayload["count"] != float64(0) {
+		t.Fatalf("expected empty catalog_model_list, got %+v", emptyPayload)
+	}
+
+	now := time.Now().UTC()
+	_, _ = env.store.CreateModelCatalogEntry(ctx, store.ModelCatalogEntry{
+		ID: "cat-1", Name: "Acme Chat 12B", RepoID: "acme/chat-12b", Publisher: "Acme",
+		Task: "Text Generation", Dtype: "bf16", ParametersB: 12, ContextLength: 16384, MaxOutputTokens: 4096,
+		InputTypes: []string{"text"}, OutputTypes: []string{"text"}, CreatedAt: now, UpdatedAt: now,
+	})
+	_, _ = env.store.CreateModelCatalogEntry(ctx, store.ModelCatalogEntry{
+		ID: "cat-2", Name: "Beta Vision 8B", RepoID: "beta/vision-8b", Publisher: "Beta",
+		Task: "Vision-Language", Dtype: "fp8", ParametersB: 8, ContextLength: 32768, MaxOutputTokens: 4096,
+		InputTypes: []string{"text", "image"}, OutputTypes: []string{"text"}, CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+	})
+
+	allRes, allPayload := callTool(t, env.srv, "catalog_model_list", map[string]any{})
+	if allRes.IsError || allPayload["count"] != float64(2) {
+		t.Fatalf("expected 2 catalog models, got %+v", allPayload)
+	}
+	pubRes, pubPayload := callTool(t, env.srv, "catalog_model_list", map[string]any{"publisher": "acme"})
+	if pubRes.IsError || pubPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 model for publisher=acme, got %+v", pubPayload)
+	}
+	taskRes, taskPayload := callTool(t, env.srv, "catalog_model_list", map[string]any{"task": "vision-language"})
+	if taskRes.IsError || taskPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 model for task=vision-language, got %+v", taskPayload)
+	}
+	queryRes, queryPayload := callTool(t, env.srv, "catalog_model_list", map[string]any{"query": "VISION"})
+	if queryRes.IsError || queryPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 model for query=VISION, got %+v", queryPayload)
 	}
 }

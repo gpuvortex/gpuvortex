@@ -4,12 +4,20 @@
 package deployment
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/gpuvortex/gpuvortex/internal/store"
 )
+
+// ModelCatalogLookup resolves optional custom model catalog metadata by repository ID.
+type ModelCatalogLookup interface {
+	GetModelCatalogEntryByRepoID(ctx context.Context, repoID string) (store.ModelCatalogEntry, bool, error)
+}
 
 const (
 	defaultGPUMemoryGiB         = 80.0
@@ -155,6 +163,11 @@ func InferGPUMemoryGiBFromSKU(sku string) float64 {
 
 // EstimateCapacity computes per-role VRAM requirements, KV-cache headroom, and recommendations.
 func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, error) {
+	return EstimateCapacityWithCatalog(context.Background(), req, nil)
+}
+
+// EstimateCapacityWithCatalog computes per-role VRAM requirements, preferring custom catalog parameter counts when unmatched by explicit input.
+func EstimateCapacityWithCatalog(ctx context.Context, req CapacityEstimateRequest, catalogLookup ModelCatalogLookup) (CapacityEstimateResponse, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		return CapacityEstimateResponse{}, fmt.Errorf("model is required")
@@ -198,6 +211,11 @@ func EstimateCapacity(req CapacityEstimateRequest) (CapacityEstimateResponse, er
 	}
 
 	paramsB := req.ModelParamsBillions
+	if paramsB == 0 && catalogLookup != nil {
+		if entry, found, lookupErr := catalogLookup.GetModelCatalogEntryByRepoID(ctx, model); lookupErr == nil && found && entry.ParametersB > 0 {
+			paramsB = entry.ParametersB
+		}
+	}
 	if paramsB == 0 {
 		paramsB = InferModelParamsBillions(model)
 	}

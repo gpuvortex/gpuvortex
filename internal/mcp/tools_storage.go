@@ -148,6 +148,31 @@ func (s *Server) registerStorageTools() {
 		},
 		Handler: s.handleModelCacheDelete,
 	})
+
+	_ = s.registry.Register(ToolDefinition{
+		Profile: ProfileStorage,
+		Spec: ToolSpec{
+			Name:        "catalog_model_list",
+			Description: "List user-defined custom model catalog entries stored in GPUVortex.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"publisher": map[string]any{"type": "string", "description": "Optional case-insensitive publisher filter."},
+					"task":      map[string]any{"type": "string", "description": "Optional case-insensitive task filter."},
+					"query":     map[string]any{"type": "string", "description": "Optional case-insensitive substring match over name, repoId, publisher, and task."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "List Custom Catalog Models",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		Handler: s.handleCatalogModelList,
+	})
 }
 
 func (s *Server) handleStorageVolumeList(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
@@ -350,6 +375,47 @@ func (s *Server) handleModelCacheDelete(ctx context.Context, raw json.RawMessage
 		return mapDomainError(err), nil
 	}
 	return ToolResultJSON(resp), nil
+}
+
+func (s *Server) handleCatalogModelList(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
+	var args struct {
+		Publisher string `json:"publisher"`
+		Task      string `json:"task"`
+		Query     string `json:"query"`
+	}
+	if errRes := decodeArgs(raw, &args); errRes != nil {
+		return *errRes, nil
+	}
+	if s.store == nil {
+		return ToolErrorResult("service_unavailable", "store is not configured", "Start GPUVortex with a store configured."), nil
+	}
+	items, err := s.store.ListModelCatalogEntries(ctx)
+	if err != nil {
+		return mapDomainError(err), nil
+	}
+	pubFilter := strings.ToLower(strings.TrimSpace(args.Publisher))
+	taskFilter := strings.ToLower(strings.TrimSpace(args.Task))
+	queryFilter := strings.ToLower(strings.TrimSpace(args.Query))
+	filtered := make([]store.ModelCatalogEntry, 0, len(items))
+	for _, e := range items {
+		if pubFilter != "" && strings.ToLower(strings.TrimSpace(e.Publisher)) != pubFilter {
+			continue
+		}
+		if taskFilter != "" && strings.ToLower(strings.TrimSpace(e.Task)) != taskFilter {
+			continue
+		}
+		if queryFilter != "" {
+			haystack := strings.ToLower(e.Name + " " + e.RepoID + " " + e.Publisher + " " + e.Task)
+			if !strings.Contains(haystack, queryFilter) {
+				continue
+			}
+		}
+		filtered = append(filtered, e)
+	}
+	return ToolResultJSON(map[string]any{
+		"items": filtered,
+		"count": len(filtered),
+	}), nil
 }
 
 func normalizeStoragePrefixes(raw []string) []string {

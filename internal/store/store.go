@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/gpuvortex/gpuvortex/internal/k8s"
 )
+
+// ErrDuplicateRepoID is returned when creating or updating a custom model catalog entry whose repoId already exists.
+var ErrDuplicateRepoID = errors.New("model catalog entry with repoId already exists")
 
 // ClusterRecord persists registered Kubernetes cluster metadata.
 type ClusterRecord struct {
@@ -139,6 +143,26 @@ type ModelCacheRecord struct {
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
+// ModelCatalogEntry persists a user-defined custom model catalog entry.
+type ModelCatalogEntry struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	RepoID          string    `json:"repoId"`
+	Publisher       string    `json:"publisher"`
+	Task            string    `json:"task"`
+	Dtype           string    `json:"dtype"`
+	WeightGiB       float64   `json:"weightGiB"`
+	ContextLength   int       `json:"contextLength"`
+	MaxOutputTokens int       `json:"maxOutputTokens"`
+	ParametersB     float64   `json:"parametersB"`
+	InputTypes      []string  `json:"inputTypes"`
+	OutputTypes     []string  `json:"outputTypes"`
+	DefaultEngine   string    `json:"defaultEngine,omitempty"`
+	DefaultPreset   string    `json:"defaultPreset,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
 // EstimateRun persists a single AISimulate support, replay, or recommendation run.
 type EstimateRun struct {
 	ID             string    `json:"id"`
@@ -245,6 +269,13 @@ type Store interface {
 	UpdateModelCache(ctx context.Context, m ModelCacheRecord) (bool, error)
 	DeleteModelCache(ctx context.Context, id string) (bool, error)
 
+	ListModelCatalogEntries(ctx context.Context) ([]ModelCatalogEntry, error)
+	GetModelCatalogEntry(ctx context.Context, id string) (ModelCatalogEntry, bool, error)
+	GetModelCatalogEntryByRepoID(ctx context.Context, repoID string) (ModelCatalogEntry, bool, error)
+	CreateModelCatalogEntry(ctx context.Context, e ModelCatalogEntry) (ModelCatalogEntry, error)
+	UpdateModelCatalogEntry(ctx context.Context, e ModelCatalogEntry) (ModelCatalogEntry, bool, error)
+	DeleteModelCatalogEntry(ctx context.Context, id string) (bool, error)
+
 	CreateEstimateRun(ctx context.Context, run EstimateRun) error
 	GetEstimateRun(ctx context.Context, id string) (EstimateRun, bool, error)
 	ListEstimateRuns(ctx context.Context) ([]EstimateRun, error)
@@ -273,6 +304,8 @@ type MemoryStore struct {
 	plans            map[string]DeploymentPlan
 	volumes          map[string]VolumeRecord
 	models           map[string]ModelCacheRecord
+	catalogEntries   map[string]ModelCatalogEntry
+	catalogByRepoID  map[string]string
 	estimateRuns     map[string]EstimateRun
 	simulationRuns   map[string]SimulationRun
 	apiTokens        map[string]APIToken
@@ -287,6 +320,8 @@ func NewMemoryStore() *MemoryStore {
 		plans:            make(map[string]DeploymentPlan),
 		volumes:          make(map[string]VolumeRecord),
 		models:           make(map[string]ModelCacheRecord),
+		catalogEntries:   make(map[string]ModelCatalogEntry),
+		catalogByRepoID:  make(map[string]string),
 		estimateRuns:     make(map[string]EstimateRun),
 		simulationRuns:   make(map[string]SimulationRun),
 		apiTokens:        make(map[string]APIToken),
@@ -536,6 +571,102 @@ func (s *MemoryStore) DeleteModelCache(_ context.Context, id string) (bool, erro
 		delete(s.models, id)
 	}
 	return ok, nil
+}
+
+func (s *MemoryStore) ListModelCatalogEntries(_ context.Context) ([]ModelCatalogEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ModelCatalogEntry, 0, len(s.catalogEntries))
+	for _, e := range s.catalogEntries {
+		out = append(out, cloneModelCatalogEntry(e))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+func (s *MemoryStore) GetModelCatalogEntry(_ context.Context, id string) (ModelCatalogEntry, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.catalogEntries[id]
+	if !ok {
+		return ModelCatalogEntry{}, false, nil
+	}
+	return cloneModelCatalogEntry(e), true, nil
+}
+
+func (s *MemoryStore) GetModelCatalogEntryByRepoID(_ context.Context, repoID string) (ModelCatalogEntry, bool, error) {
+	key := strings.TrimSpace(repoID)
+	if key == "" {
+		return ModelCatalogEntry{}, false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.catalogByRepoID[key]
+	if !ok {
+		return ModelCatalogEntry{}, false, nil
+	}
+	e, ok := s.catalogEntries[id]
+	if !ok {
+		return ModelCatalogEntry{}, false, nil
+	}
+	return cloneModelCatalogEntry(e), true, nil
+}
+
+func (s *MemoryStore) CreateModelCatalogEntry(_ context.Context, e ModelCatalogEntry) (ModelCatalogEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	norm := cloneModelCatalogEntry(e)
+	if _, exists := s.catalogEntries[norm.ID]; exists {
+		return ModelCatalogEntry{}, fmt.Errorf("model catalog entry id %q already exists", norm.ID)
+	}
+	if _, exists := s.catalogByRepoID[norm.RepoID]; exists {
+		return ModelCatalogEntry{}, fmt.Errorf("%w: %s", ErrDuplicateRepoID, norm.RepoID)
+	}
+	s.catalogEntries[norm.ID] = norm
+	s.catalogByRepoID[norm.RepoID] = norm.ID
+	return cloneModelCatalogEntry(norm), nil
+}
+
+func (s *MemoryStore) UpdateModelCatalogEntry(_ context.Context, e ModelCatalogEntry) (ModelCatalogEntry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	norm := cloneModelCatalogEntry(e)
+	existing, ok := s.catalogEntries[norm.ID]
+	if !ok {
+		return ModelCatalogEntry{}, false, nil
+	}
+	if otherID, exists := s.catalogByRepoID[norm.RepoID]; exists && otherID != norm.ID {
+		return ModelCatalogEntry{}, false, fmt.Errorf("%w: %s", ErrDuplicateRepoID, norm.RepoID)
+	}
+	norm.CreatedAt = existing.CreatedAt
+	if e.UpdatedAt.IsZero() {
+		norm.UpdatedAt = time.Now().UTC()
+	}
+	if existing.RepoID != norm.RepoID {
+		delete(s.catalogByRepoID, existing.RepoID)
+	}
+	s.catalogEntries[norm.ID] = norm
+	s.catalogByRepoID[norm.RepoID] = norm.ID
+	return cloneModelCatalogEntry(norm), true, nil
+}
+
+func (s *MemoryStore) DeleteModelCatalogEntry(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.catalogEntries[id]
+	if !ok {
+		return false, nil
+	}
+	delete(s.catalogEntries, id)
+	if mappedID, exists := s.catalogByRepoID[existing.RepoID]; exists && mappedID == id {
+		delete(s.catalogByRepoID, existing.RepoID)
+	}
+	return true, nil
 }
 
 func (s *MemoryStore) CreateEstimateRun(_ context.Context, run EstimateRun) error {
@@ -840,6 +971,37 @@ func cloneModelCache(m ModelCacheRecord) ModelCacheRecord {
 		m.ScannedNodes = []string{}
 	}
 	return m
+}
+
+func cloneModelCatalogEntry(e ModelCatalogEntry) ModelCatalogEntry {
+	e.ID = strings.TrimSpace(e.ID)
+	e.RepoID = strings.TrimSpace(e.RepoID)
+	if e.InputTypes != nil {
+		in := make([]string, len(e.InputTypes))
+		copy(in, e.InputTypes)
+		e.InputTypes = in
+	} else {
+		e.InputTypes = []string{}
+	}
+	if e.OutputTypes != nil {
+		out := make([]string, len(e.OutputTypes))
+		copy(out, e.OutputTypes)
+		e.OutputTypes = out
+	} else {
+		e.OutputTypes = []string{}
+	}
+	now := time.Now().UTC()
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = now
+	} else {
+		e.CreatedAt = e.CreatedAt.UTC()
+	}
+	if e.UpdatedAt.IsZero() {
+		e.UpdatedAt = e.CreatedAt
+	} else {
+		e.UpdatedAt = e.UpdatedAt.UTC()
+	}
+	return e
 }
 
 func cloneEstimateRun(r EstimateRun) EstimateRun {

@@ -812,7 +812,7 @@ export interface EstimateListRunsParams {
 
 export interface EstimateDeployPrefill {
   id: string;
-  sourceKind: 'replay' | 'recommend';
+  sourceKind: 'replay' | 'recommend' | 'catalog';
   runId?: string;
   clusterId?: string;
   model: string;
@@ -821,6 +821,54 @@ export interface EstimateDeployPrefill {
   quantization?: 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
   roles: DeploymentRoles;
   summary?: string;
+}
+
+export type CatalogModalityInput = 'text' | 'image' | 'audio' | 'video';
+export type CatalogModalityOutput = 'text' | 'image' | 'audio' | 'video' | 'embedding' | 'score';
+
+export interface CustomModelCatalogEntry {
+  id: string;
+  name: string;
+  repoId: string;
+  publisher: string;
+  task: string;
+  dtype: string;
+  weightGiB: number;
+  contextLength: number;
+  maxOutputTokens: number;
+  parametersB: number;
+  inputTypes: CatalogModalityInput[];
+  outputTypes: CatalogModalityOutput[];
+  defaultEngine?: EstimateEngine | '';
+  defaultPreset?: EstimatePreset | '';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertModelCatalogPayload {
+  name: string;
+  repoId: string;
+  publisher: string;
+  task: string;
+  dtype: string;
+  weightGiB: number;
+  contextLength: number;
+  maxOutputTokens: number;
+  parametersB: number;
+  inputTypes: CatalogModalityInput[];
+  outputTypes: CatalogModalityOutput[];
+  defaultEngine?: EstimateEngine | '';
+  defaultPreset?: EstimatePreset | '';
+}
+
+export interface CatalogModelPrefill {
+  id: string;
+  name: string;
+  repoId: string;
+  dtype?: string;
+  parametersB?: number;
+  defaultEngine?: EstimateEngine | '';
+  defaultPreset?: EstimatePreset | '';
 }
 
 export type SimulationStatus = 'pending' | 'starting' | 'running' | 'succeeded' | 'failed' | 'stopped' | string;
@@ -1344,6 +1392,19 @@ export const api = {
     request<ModelCacheRecord>('/api/v1/storage/models', { method: 'POST', body: JSON.stringify(payload) }),
   deleteModelCache: (id: string) =>
     request<DeleteModelCacheResponse>(`/api/v1/storage/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listCatalogModels: () => request<{ items: CustomModelCatalogEntry[] }>('/api/v1/catalog/models'),
+  createCatalogModel: (payload: UpsertModelCatalogPayload) =>
+    request<CustomModelCatalogEntry>('/api/v1/catalog/models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCatalogModel: (id: string, payload: UpsertModelCatalogPayload) =>
+    request<CustomModelCatalogEntry>(`/api/v1/catalog/models/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteCatalogModel: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/catalog/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   telemetryOverview: () => request<TelemetryOverview>('/api/v1/telemetry/overview'),
   listTraces: () => request<{ items: TraceDataset[] }>('/api/v1/traces'),
   listSimulations: (deploymentId?: string) => {

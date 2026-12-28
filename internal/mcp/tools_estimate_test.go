@@ -106,13 +106,14 @@ func TestFourProfileFilteringAndScopeRequired(t *testing.T) {
 		switch spec.Name {
 		case "estimate_support", "estimate_replay", "estimate_recommend",
 			"trace_list", "simulation_start", "simulation_get", "simulation_stop", "evaluation_compare",
-			"storage_volume_list":
+			"storage_volume_list", "catalog_model_list":
 			t.Fatalf("out-of-profile tool %q must not appear in core tools/list", spec.Name)
 		}
 	}
 
 	for name, wantProfile := range map[string]string{
 		"storage_volume_list": "storage",
+		"catalog_model_list":  "storage",
 		"estimate_support":    "estimate",
 		"estimate_replay":     "estimate",
 		"estimate_recommend":  "estimate",
@@ -141,8 +142,8 @@ func TestFourProfileFilteringAndScopeRequired(t *testing.T) {
 		ID:      json.RawMessage(`2`),
 		Method:  "tools/list",
 	}).Result.(ListToolsResult)
-	if len(allList.Tools) != 29 {
-		t.Fatalf("expected 29 tools across all 4 profiles, got %d", len(allList.Tools))
+	if len(allList.Tools) != 30 {
+		t.Fatalf("expected 30 tools across all 4 profiles, got %d", len(allList.Tools))
 	}
 	byName := make(map[string]ToolSpec, len(allList.Tools))
 	for _, spec := range allList.Tools {
@@ -408,14 +409,14 @@ func TestEstimateRecommendJointSearchSchemaDefaultsAndErrors(t *testing.T) {
 		Estimate: estSvc,
 	})
 
-	// 1. Tool count stays 29 total, schema exposes joint_search, validate_adaptations, and 5 strategies.
+	// 1. Tool count stays 30 total, schema exposes joint_search, validate_adaptations, and 5 strategies.
 	listRes := srv.HandleRequest(ctx, Request{
 		JSONRPC: JSONRPCVersion,
 		ID:      json.RawMessage(`99`),
 		Method:  "tools/list",
 	}).Result.(ListToolsResult)
-	if len(listRes.Tools) != 29 {
-		t.Fatalf("expected 29 tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 30 {
+		t.Fatalf("expected 30 tools, got %d", len(listRes.Tools))
 	}
 	var recSpec *ToolSpec
 	for i := range listRes.Tools {
@@ -512,8 +513,8 @@ func TestEstimateToolsWideEPSchemaAndRoundTrip(t *testing.T) {
 		ID:      json.RawMessage(`99`),
 		Method:  "tools/list",
 	}).Result.(ListToolsResult)
-	if len(list.Tools) != 29 {
-		t.Fatalf("expected 29 total tools, got %d", len(list.Tools))
+	if len(list.Tools) != 30 {
+		t.Fatalf("expected 30 total tools, got %d", len(list.Tools))
 	}
 
 	byName := make(map[string]ToolSpec, len(list.Tools))
