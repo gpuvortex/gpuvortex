@@ -180,6 +180,7 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out, errOut i
 		Profiles:            cfg.MCPProfiles,
 		StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
 		StorageNamespace:    cfg.StorageNamespace,
+		PrometheusURL:       cfg.PrometheusURL,
 		DeploymentOptions: deployment.Options{
 			NamespacePrefix:   cfg.NamespacePrefix,
 			PoolMode:          cfg.NamespacePoolMode,

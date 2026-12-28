@@ -35,6 +35,7 @@ type Options struct {
 	Profiles            []string
 	StoragePathPrefixes []string
 	StorageNamespace    string
+	PrometheusURL       string
 	DeploymentOptions   deployment.Options
 	Clusters            *cluster.Handler
 	Deployments         *deployment.Handler
@@ -71,9 +72,21 @@ func NewServer(opts Options) *Server {
 	if strings.TrimSpace(info.Commit) == "" {
 		info.Commit = "dev"
 	}
+	stgNS := strings.TrimSpace(opts.StorageNamespace)
+	if stgNS == "" {
+		stgNS = strings.TrimSpace(opts.DeploymentOptions.StorageNamespace)
+	}
+	stg := opts.Storage
+	if stg == nil && opts.Store != nil && opts.K8s != nil {
+		stg = storage.NewHandler(opts.Store, opts.K8s, stgNS)
+	}
 	clusters := opts.Clusters
 	if clusters == nil && opts.Store != nil && opts.K8s != nil {
-		clusters = cluster.NewHandler(opts.Store, opts.K8s)
+		clusters = cluster.NewHandlerWithOptions(opts.Store, opts.K8s, cluster.Options{
+			StorageNamespace: stgNS,
+			PrometheusURL:    opts.PrometheusURL,
+			Storage:          stg,
+		})
 	}
 	deployments := opts.Deployments
 	if deployments == nil && opts.Store != nil && opts.K8s != nil {
@@ -82,14 +95,6 @@ func NewServer(opts Options) *Server {
 			depOpts.StorageNamespace = opts.StorageNamespace
 		}
 		deployments = deployment.NewHandlerWithOptions(opts.Store, opts.K8s, depOpts)
-	}
-	stg := opts.Storage
-	if stg == nil && opts.Store != nil && opts.K8s != nil {
-		stgNS := strings.TrimSpace(opts.StorageNamespace)
-		if stgNS == "" {
-			stgNS = strings.TrimSpace(opts.DeploymentOptions.StorageNamespace)
-		}
-		stg = storage.NewHandler(opts.Store, opts.K8s, stgNS)
 	}
 	evalH := opts.Evaluation
 	if evalH == nil && opts.Store != nil {

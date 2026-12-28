@@ -36,6 +36,13 @@ type PrometheusStatus struct {
 	NodeMetrics []NodeGPUMetrics `json:"nodeMetrics,omitempty"`
 }
 
+// MonitoringProbeStatus summarizes a single-cluster observability stack and Prometheus readiness probe.
+type MonitoringProbeStatus struct {
+	StackComponents []StackComponent  `json:"stackComponents"`
+	Prometheus      *PrometheusStatus `json:"prometheus,omitempty"`
+	Warnings        []string          `json:"warnings,omitempty"`
+}
+
 // OverviewResponse summarizes cluster, GPU, deployment, and live monitoring state.
 type OverviewResponse struct {
 	Clusters        int               `json:"clusters"`

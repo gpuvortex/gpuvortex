@@ -107,6 +107,33 @@ func (s *Server) registerClusterTools() {
 	_ = s.registry.Register(ToolDefinition{
 		Profile: ProfileCore,
 		Spec: ToolSpec{
+			Name:        "cluster_readiness_probe",
+			Description: "Run a read-only readiness probe for a registered cluster (Dynamo platform, reusable storage PVCs, HF token Secret existence only, monitoring stack, setup hints, and redacted warnings wrapped as untrustedText).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cluster_id":        map[string]any{"type": "string", "description": "Registered cluster ID returned by cluster_list. Raw kubeconfig is never accepted."},
+					"clusterId":         map[string]any{"type": "string", "description": "Alias for cluster_id."},
+					"id":                map[string]any{"type": "string", "description": "Alias for cluster_id."},
+					"storage_namespace": map[string]any{"type": "string", "description": "Optional storage namespace to inspect for reusable PVCs (defaults to configured storage namespace)."},
+					"storageNamespace":  map[string]any{"type": "string", "description": "Alias for storage_namespace."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "Cluster Readiness Probe",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		Handler: s.handleClusterReadinessProbe,
+	})
+
+	_ = s.registry.Register(ToolDefinition{
+		Profile: ProfileCore,
+		Spec: ToolSpec{
 			Name:        "placement_probe",
 			Description: "Run placement preflight and return tri-state fits_now, aggregate_capacity_fits, auto_tolerations, resolved_runtime_class, inventory_level, and warnings.",
 			InputSchema: map[string]any{
@@ -225,6 +252,80 @@ func (s *Server) handleClusterNodesGet(ctx context.Context, raw json.RawMessage)
 		return mapDomainError(err), nil
 	}
 	return ToolResultJSON(resp), nil
+}
+
+func (s *Server) handleClusterReadinessProbe(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
+	var args struct {
+		ClusterIDSnake string `json:"cluster_id"`
+		ClusterIDCamel string `json:"clusterId"`
+		ID             string `json:"id"`
+		StorageNSSnake string `json:"storage_namespace"`
+		StorageNSCamel string `json:"storageNamespace"`
+	}
+	if errRes := decodeArgs(raw, &args); errRes != nil {
+		return *errRes, nil
+	}
+	if s.clusters == nil {
+		return ToolErrorResult("service_unavailable", "cluster service is not configured", "Start GPUVortex with store and Kubernetes client configured."), nil
+	}
+	clusterID := firstNonEmpty(args.ClusterIDSnake, args.ClusterIDCamel, args.ID)
+	storageNS := firstNonEmpty(args.StorageNSSnake, args.StorageNSCamel)
+	probe, cls, err := s.clusters.ProbeRegisteredCluster(ctx, clusterID, storageNS)
+	if err != nil {
+		return mapDomainError(err), nil
+	}
+
+	wrapWarnings := func(source string, items []string) []map[string]any {
+		out := make([]map[string]any, 0, len(items))
+		for _, w := range items {
+			out = append(out, WrapUntrustedText(source, w))
+		}
+		return out
+	}
+
+	pvcs := probe.StorageReuse.PVCs
+	if pvcs == nil {
+		pvcs = []k8s.ReusablePVCInfo{}
+	}
+	storageReuseView := map[string]any{
+		"namespace":            probe.StorageReuse.Namespace,
+		"namespaceExists":      probe.StorageReuse.NamespaceExists,
+		"accessLevel":          probe.StorageReuse.AccessLevel,
+		"hfTokenSecretPresent": probe.StorageReuse.HFTokenSecretPresent,
+		"hfTokenSecretName":    probe.StorageReuse.HFTokenSecretName,
+		"pvcs":                 pvcs,
+		"warnings":             wrapWarnings("cluster:storage-warning", probe.StorageReuse.Warnings),
+	}
+
+	monitoringView := map[string]any{
+		"stackComponents": probe.Monitoring.StackComponents,
+		"prometheus":      probe.Monitoring.Prometheus,
+		"warnings":        wrapWarnings("cluster:monitoring-warning", probe.Monitoring.Warnings),
+	}
+
+	gpus := probe.GPUs
+	if gpus == nil {
+		gpus = []k8s.GPUGroup{}
+	}
+	hints := probe.SetupHints
+	if hints == nil {
+		hints = []cluster.SetupHint{}
+	}
+
+	return ToolResultJSON(map[string]any{
+		"clusterId":      cls.ID,
+		"clusterName":    cls.Name,
+		"ready":          probe.Ready,
+		"k8sVersion":     probe.K8sVersion,
+		"inventoryLevel": probe.InventoryLevel,
+		"gpus":           gpus,
+		"nodeSummary":    probe.NodeSummary,
+		"dynamo":         probe.Dynamo,
+		"storageReuse":   storageReuseView,
+		"monitoring":     monitoringView,
+		"setupHints":     hints,
+		"warnings":       wrapWarnings("cluster:readiness-warning", probe.Warnings),
+	}), nil
 }
 
 type roleDemandArg struct {

@@ -318,7 +318,7 @@ func TestRunMCPStdioEstimateAndSimulationChain(t *testing.T) {
 		"--mcp-profiles=core,storage,estimate,simulation",
 	}
 
-	// Verify initialize + tools/list emits exactly 2 clean JSON-RPC lines with 28 tools.
+	// Verify initialize + tools/list emits exactly 2 clean JSON-RPC lines with 29 tools.
 	listLines := runRPC(allArgs, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
@@ -336,8 +336,8 @@ func TestRunMCPStdioEstimateAndSimulationChain(t *testing.T) {
 	if err := json.Unmarshal([]byte(listLines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 28 {
-		t.Fatalf("expected 28 tools across 4 profiles over stdio, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 29 {
+		t.Fatalf("expected 29 tools across 4 profiles over stdio, got %d", len(listResp.Result.Tools))
 	}
 
 	// Run full estimate + simulation + expanded get + compare + stop chain inside a single interactive stdio pipe

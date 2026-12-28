@@ -181,6 +181,131 @@ func (h *Handler) CreateVolumeRecord(ctx context.Context, req CreateVolumeReques
 	return record, nil
 }
 
+// ValidateAdoptVolumeRequest validates and normalizes an existing storage volume adoption request.
+func (h *Handler) ValidateAdoptVolumeRequest(req AdoptVolumeRequest) (AdoptVolumeRequest, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return AdoptVolumeRequest{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_volume",
+			Field:   "name",
+			Message: "volume name is required",
+			Hint:    "Provide a non-empty volume name.",
+		}
+	}
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" {
+		kind = "pvc"
+	}
+	if kind != "local-disk" && kind != "nfs" && kind != "pvc" {
+		return AdoptVolumeRequest{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_kind",
+			Field:   "kind",
+			Message: "kind must be local-disk, nfs, or pvc",
+			Hint:    "Set kind to one of: local-disk, nfs, pvc.",
+		}
+	}
+	cleanPath, err := ValidateVolumePath(req.Path)
+	if err != nil {
+		return AdoptVolumeRequest{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_path",
+			Field:   "path",
+			Message: err.Error(),
+			Hint:    "Provide a clean absolute path without traversal segments or shell characters.",
+		}
+	}
+	ns := strings.TrimSpace(req.Namespace)
+	if ns == "" {
+		ns = h.defaultNamespace
+	}
+	if ns != h.defaultNamespace {
+		return AdoptVolumeRequest{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_namespace",
+			Field:   "namespace",
+			Message: "storage volumes must use " + h.defaultNamespace,
+			Hint:    "Omit namespace or set it to " + h.defaultNamespace + ".",
+		}
+	}
+	capacity := strings.TrimSpace(req.Capacity)
+	if capacity == "" {
+		capacity = "100Gi"
+	}
+	return AdoptVolumeRequest{
+		ClusterID:    strings.TrimSpace(req.ClusterID),
+		Name:         name,
+		Kind:         kind,
+		Namespace:    ns,
+		Capacity:     capacity,
+		StorageClass: strings.TrimSpace(req.StorageClass),
+		Path:         cleanPath,
+	}, nil
+}
+
+// AdoptVolumeRecord registers an existing storage volume in the store without creating a namespace or PVC in Kubernetes.
+// It returns created=false and the existing record when the same (clusterId, name) is already registered.
+func (h *Handler) AdoptVolumeRecord(ctx context.Context, req AdoptVolumeRequest) (store.VolumeRecord, bool, error) {
+	normalized, err := h.ValidateAdoptVolumeRequest(req)
+	if err != nil {
+		return store.VolumeRecord{}, false, err
+	}
+	cls, ok, err := h.store.GetCluster(ctx, normalized.ClusterID)
+	if err != nil {
+		return store.VolumeRecord{}, false, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	if !ok {
+		return store.VolumeRecord{}, false, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    "cluster_not_found",
+			Field:   "cluster_id",
+			Message: "cluster not found",
+			Hint:    "Call cluster_list to verify registered cluster IDs.",
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	existing, err := h.store.ListVolumes(ctx)
+	if err != nil {
+		return store.VolumeRecord{}, false, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	for _, v := range existing {
+		if v.ClusterID == cls.ID && v.Name == normalized.Name {
+			return v, false, nil
+		}
+	}
+
+	record := store.VolumeRecord{
+		ID:        newID("vol"),
+		ClusterID: cls.ID,
+		Name:      normalized.Name,
+		Kind:      normalized.Kind,
+		Namespace: normalized.Namespace,
+		Capacity:  normalized.Capacity,
+		Path:      normalized.Path,
+		Status:    StatusReady,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := h.store.SaveVolume(ctx, record); err != nil {
+		return store.VolumeRecord{}, false, &APIError{
+			Status:  http.StatusInternalServerError,
+			Code:    "store_error",
+			Message: err.Error(),
+		}
+	}
+	return record, true, nil
+}
+
 func (h *Handler) ListVolumes(w http.ResponseWriter, r *http.Request) {
 	items, err := h.Volumes(r.Context())
 	if err != nil {

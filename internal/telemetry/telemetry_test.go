@@ -271,3 +271,45 @@ func TestTelemetryOverviewLiveProbingAndGracefulDegradation(t *testing.T) {
 		t.Fatal("expected RBAC warnings on 403 overview")
 	}
 }
+
+func TestProbeClusterMonitoring(t *testing.T) {
+	ctx := context.Background()
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1700000000,"1"]}}`))
+	}))
+	defer promSrv.Close()
+
+	// Reachable Prometheus with empty cluster (all components not_found).
+	emptyKC := k8s.NewKubeClientWithFactory("gpuvortex-run-", "gpuvortex-storage", func(_ string) (k8s.ClientBundle, error) {
+		return k8s.ClientBundle{
+			Typed:   kubefake.NewSimpleClientset(),
+			Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+		}, nil
+	})
+	status := ProbeClusterMonitoring(ctx, emptyKC, "", promSrv.URL)
+	if status.Prometheus == nil || !status.Prometheus.Reachable || status.Prometheus.Status != "ready" {
+		t.Fatalf("expected ready Prometheus, got %+v", status.Prometheus)
+	}
+	for _, comp := range status.StackComponents {
+		if comp.Status != "not_found" || comp.Detected {
+			t.Fatalf("expected not_found component on empty cluster, got %+v", comp)
+		}
+	}
+
+	// Unreachable Prometheus with URL credentials must redact credentials from endpoint/detail/warnings.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	deadURL := strings.Replace(deadSrv.URL, "http://", "http://promuser:supersecretpass@", 1)
+	deadSrv.Close()
+
+	degraded := ProbeClusterMonitoring(ctx, k8s.NewStubClient(), "", deadURL)
+	if degraded.Prometheus == nil || degraded.Prometheus.Reachable || degraded.Prometheus.Status != "degraded" {
+		t.Fatalf("expected degraded Prometheus, got %+v", degraded.Prometheus)
+	}
+	raw, _ := json.Marshal(degraded)
+	if strings.Contains(string(raw), "supersecretpass") || strings.Contains(string(raw), "promuser") {
+		t.Fatalf("ProbeClusterMonitoring leaked Prometheus URL credentials: %s", string(raw))
+	}
+}

@@ -40,6 +40,17 @@ type CreateVolumeRequest struct {
 	Path      string `json:"path"`
 }
 
+// AdoptVolumeRequest describes an existing cluster storage volume to register without creating a PVC.
+type AdoptVolumeRequest struct {
+	ClusterID    string `json:"clusterId"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind,omitempty"`
+	Namespace    string `json:"namespace,omitempty"`
+	Capacity     string `json:"capacity,omitempty"`
+	StorageClass string `json:"storageClass,omitempty"`
+	Path         string `json:"path,omitempty"`
+}
+
 // CreateModelCacheRequest defines a HuggingFace model cache entry request.
 type CreateModelCacheRequest struct {
 	ClusterID string `json:"clusterId"`

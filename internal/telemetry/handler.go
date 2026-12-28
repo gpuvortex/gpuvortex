@@ -4,6 +4,7 @@
 package telemetry
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -35,6 +36,105 @@ func NewHandler(st store.Store, k8sClient k8s.ClusterClient, prometheusURL strin
 		k8s:        k8sClient,
 		promClient: prom,
 	}
+}
+
+// ProbeClusterMonitoring executes a read-only single-cluster probe of in-cluster monitoring
+// components and an optional Prometheus endpoint without writing to Kubernetes or SQLite.
+func ProbeClusterMonitoring(ctx context.Context, client k8s.ClusterClient, kubeconfig, prometheusURL string) MonitoringProbeStatus {
+	warnings := make([]string, 0)
+	aggregated := make(map[string]StackComponent, len(stackComponentOrder))
+	for _, name := range stackComponentOrder {
+		aggregated[name] = StackComponent{
+			Name:     name,
+			Status:   "not_found",
+			Source:   "cluster",
+			Detected: false,
+			Detail:   fmt.Sprintf("no %s Service or Deployment detected in cluster", name),
+		}
+	}
+
+	if client != nil {
+		probed, probeWarnings, probeErr := client.ProbeMonitoringStack(ctx, kubeconfig)
+		for _, pw := range probeWarnings {
+			warnings = append(warnings, redact.Sanitize(pw))
+		}
+		if probeErr != nil {
+			redactedErr := redact.Sanitize(probeErr.Error())
+			warnings = append(warnings, "monitoring probe failed: "+redactedErr)
+			for _, name := range stackComponentOrder {
+				cur := aggregated[name]
+				cur.Status = "unverified"
+				cur.Detail = "monitoring probe failed: " + redactedErr
+				aggregated[name] = cur
+			}
+		} else {
+			for _, comp := range probed {
+				cur, ok := aggregated[comp.Name]
+				if !ok {
+					continue
+				}
+				candidate := StackComponent{
+					Name:        comp.Name,
+					Status:      comp.Status,
+					Source:      inferComponentSource(comp),
+					Detected:    comp.Detected,
+					Namespace:   comp.Namespace,
+					ServiceName: comp.ServiceName,
+					Endpoint:    comp.Endpoint,
+					Detail:      redact.Sanitize(comp.Detail),
+				}
+				if componentPriority(candidate.Status) > componentPriority(cur.Status) ||
+					(candidate.Status == cur.Status && !cur.Detected && candidate.Detected) {
+					aggregated[comp.Name] = candidate
+				}
+			}
+		}
+	}
+
+	var promStatus *PrometheusStatus
+	if trimmed := strings.TrimSpace(prometheusURL); trimmed != "" {
+		prom := NewPrometheusClient(trimmed, defaultPromTimeout)
+		if _, err := prom.Query(ctx, "1"); err != nil {
+			redactedErr := redact.Sanitize(err.Error())
+			warnings = append(warnings, "Prometheus unreachable: "+redactedErr)
+			promStatus = &PrometheusStatus{
+				Configured: true,
+				Reachable:  false,
+				Status:     "degraded",
+				Endpoint:   prom.BaseURL(),
+				Detail:     redactedErr,
+			}
+		} else {
+			promStatus = &PrometheusStatus{
+				Configured: true,
+				Reachable:  true,
+				Status:     "ready",
+				Endpoint:   prom.BaseURL(),
+				Detail:     "reachable",
+			}
+		}
+	} else {
+		promStatus = &PrometheusStatus{
+			Configured: false,
+			Reachable:  false,
+			Status:     "not_configured",
+			Detail:     "Prometheus URL not configured",
+		}
+	}
+
+	components := make([]StackComponent, 0, len(stackComponentOrder))
+	for _, name := range stackComponentOrder {
+		components = append(components, aggregated[name])
+	}
+	res := MonitoringProbeStatus{
+		StackComponents: components,
+		Prometheus:      promStatus,
+		Warnings:        dedupeWarnings(warnings),
+	}
+	if res.Warnings == nil {
+		res.Warnings = []string{}
+	}
+	return res
 }
 
 func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {

@@ -56,7 +56,12 @@ func NewRouterWithOptions(
 	if authSvc != nil && !authSvc.HasStore() && st != nil {
 		authSvc = authSvc.WithStore(st)
 	}
-	clusters := cluster.NewHandler(st, k8sClient)
+	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
+	clusters := cluster.NewHandlerWithOptions(st, k8sClient, cluster.Options{
+		StorageNamespace: cfg.StorageNamespace,
+		PrometheusURL:    cfg.PrometheusURL,
+		Storage:          storageHandler,
+	})
 	depOpts := deployment.Options{
 		NamespacePrefix:   cfg.NamespacePrefix,
 		PoolMode:          cfg.NamespacePoolMode,
@@ -66,7 +71,6 @@ func NewRouterWithOptions(
 		DeleteSyncTimeout: time.Duration(cfg.DeleteSyncTimeoutSeconds) * time.Second,
 	}
 	deployments := deployment.NewHandlerWithOptions(st, k8sClient, depOpts)
-	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
 	telemetryHandler := telemetry.NewHandler(st, k8sClient, cfg.PrometheusURL)
 
 	estimateProvider := estimate.NewProviderFromConfig(cfg)
@@ -110,6 +114,7 @@ func NewRouterWithOptions(
 			Profiles:            cfg.MCPProfiles,
 			StoragePathPrefixes: cfg.MCPStoragePathPrefixes,
 			StorageNamespace:    cfg.StorageNamespace,
+			PrometheusURL:       cfg.PrometheusURL,
 			DeploymentOptions:   depOpts,
 			Clusters:            clusters,
 			Deployments:         deployments,
@@ -133,6 +138,7 @@ func NewRouterWithOptions(
 
 	protected.HandleFunc("GET /api/v1/clusters", clusters.List)
 	protected.HandleFunc("POST /api/v1/clusters", clusters.Create)
+	protected.HandleFunc("POST /api/v1/clusters/probe", clusters.Probe)
 	protected.HandleFunc("GET /api/v1/clusters/{id}", clusters.Get)
 	protected.HandleFunc("DELETE /api/v1/clusters/{id}", clusters.Delete)
 	protected.HandleFunc("GET /api/v1/clusters/{id}/dynamo", clusters.DynamoStatus)

@@ -132,6 +132,7 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 		"cluster_list",
 		"cluster_get",
 		"cluster_nodes_get",
+		"cluster_readiness_probe",
 		"placement_probe",
 		"deployment_list",
 		"deployment_plan",
@@ -194,14 +195,18 @@ func TestToolInventoryAndAnnotations(t *testing.T) {
 	if !coreMap["cluster_list"].Annotations.ReadOnlyHint || !coreMap["cluster_list"].Annotations.IdempotentHint {
 		t.Fatal("cluster_list must set readOnlyHint=true and idempotentHint=true")
 	}
-	if len(coreList.Tools) != 15 {
-		t.Fatalf("expected 15 core tools, got %d", len(coreList.Tools))
+	if len(coreList.Tools) != 16 {
+		t.Fatalf("expected 16 core tools, got %d", len(coreList.Tools))
 	}
 	if !coreMap["deployment_plan_list"].Annotations.ReadOnlyHint || !coreMap["deployment_plan_list"].Annotations.IdempotentHint || coreMap["deployment_plan_list"].Annotations.DestructiveHint || coreMap["deployment_plan_list"].Annotations.OpenWorldHint {
 		t.Fatalf("unexpected deployment_plan_list annotations: %+v", coreMap["deployment_plan_list"].Annotations)
 	}
 	if !coreMap["deployment_plan_get"].Annotations.ReadOnlyHint || !coreMap["deployment_plan_get"].Annotations.IdempotentHint || coreMap["deployment_plan_get"].Annotations.DestructiveHint || coreMap["deployment_plan_get"].Annotations.OpenWorldHint {
 		t.Fatalf("unexpected deployment_plan_get annotations: %+v", coreMap["deployment_plan_get"].Annotations)
+	}
+	probeAnn := coreMap["cluster_readiness_probe"].Annotations
+	if !probeAnn.ReadOnlyHint || !probeAnn.IdempotentHint || probeAnn.DestructiveHint || probeAnn.OpenWorldHint {
+		t.Fatalf("unexpected cluster_readiness_probe annotations: %+v", probeAnn)
 	}
 	if !coreMap["deployment_get"].Annotations.ReadOnlyHint {
 		t.Fatal("deployment_get must set readOnlyHint=true")
@@ -351,6 +356,109 @@ func TestClusterToolsAndRBACUnverified(t *testing.T) {
 	}
 	if fbProbe["inventory_level"] != k8s.InventoryUnverified {
 		t.Fatalf("expected inventory_level=unverified, got: %+v", fbProbe)
+	}
+}
+
+func TestClusterReadinessProbeToolAndSecretGuard(t *testing.T) {
+	env := newFullTestEnv(t, []string{"core"}, nil)
+
+	// Happy path returns readiness details without leaking stored kubeconfig.
+	res, payload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{"cluster_id": env.clsID})
+	if res.IsError {
+		t.Fatalf("cluster_readiness_probe failed: %+v", payload)
+	}
+	raw := res.Content[0].Text
+	if strings.Contains(raw, "super-secret-kubeconfig-value") || strings.Contains(raw, `"kubeconfig"`) {
+		t.Fatalf("cluster_readiness_probe leaked kubeconfig: %s", raw)
+	}
+	if payload["clusterId"] != env.clsID || payload["ready"] != true || payload["inventoryLevel"] != k8s.InventoryVerified {
+		t.Fatalf("unexpected cluster_readiness_probe header: %+v", payload)
+	}
+	if _, ok := payload["dynamo"].(map[string]any); !ok {
+		t.Fatalf("expected dynamo object, got %+v", payload["dynamo"])
+	}
+	storageReuse, ok := payload["storageReuse"].(map[string]any)
+	if !ok || storageReuse["hfTokenSecretPresent"] != true {
+		t.Fatalf("expected storageReuse with hfTokenSecretPresent=true, got %+v", payload["storageReuse"])
+	}
+	if _, ok := payload["monitoring"].(map[string]any); !ok {
+		t.Fatalf("expected monitoring object, got %+v", payload["monitoring"])
+	}
+	if _, ok := payload["setupHints"].([]any); !ok {
+		t.Fatalf("expected setupHints slice, got %+v", payload["setupHints"])
+	}
+
+	// Secret-bearing warnings are redacted and wrapped as untrustedText=true.
+	env.k8s.SetStorageReuseProbeResult(k8s.StorageReuseProbe{
+		Namespace:            "gpuvortex-storage",
+		NamespaceExists:      true,
+		AccessLevel:          k8s.InventoryUnverified,
+		HFTokenSecretPresent: nil,
+		HFTokenSecretName:    "gpuvortex-hf-token",
+		PVCs:                 []k8s.ReusablePVCInfo{},
+		Warnings:             []string{"secret check failed HF_TOKEN=hf_LeakedTokenValue999"},
+	}, nil)
+	env.k8s.SetMonitoringProbeResult(nil, []string{"probe saw Bearer SuperSecretBearer999"}, nil)
+	env.k8s.SetDynamoPlatformStatus(k8s.DynamoPlatformStatus{
+		Installed: false,
+		Namespace: "dynamo-system",
+		Version:   "unknown",
+		Message:   "dynamo-system namespace not found",
+	}, nil)
+
+	warnRes, warnPayload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{"cluster_id": env.clsID})
+	if warnRes.IsError {
+		t.Fatalf("cluster_readiness_probe warning case failed: %+v", warnPayload)
+	}
+	warnText := warnRes.Content[0].Text
+	if strings.Contains(warnText, "hf_LeakedTokenValue999") || strings.Contains(warnText, "SuperSecretBearer999") {
+		t.Fatalf("cluster_readiness_probe leaked secret in warnings: %s", warnText)
+	}
+	warns, ok := warnPayload["warnings"].([]any)
+	if !ok || len(warns) < 2 {
+		t.Fatalf("expected wrapped warnings slice, got %+v", warnPayload["warnings"])
+	}
+	for _, item := range warns {
+		wObj, ok := item.(map[string]any)
+		if !ok || wObj["untrustedText"] != true {
+			t.Fatalf("expected warning wrapped with untrustedText=true, got %+v", item)
+		}
+	}
+	if !strings.Contains(warnText, `"hfTokenSecretPresent":null`) {
+		t.Fatalf("expected explicit null hfTokenSecretPresent, got %s", warnText)
+	}
+	hints, _ := warnPayload["setupHints"].([]any)
+	if len(hints) == 0 {
+		t.Fatalf("expected setupHints when dynamo is missing, got %+v", warnPayload["setupHints"])
+	}
+
+	// Unknown and missing cluster_id return structured errors.
+	missingRes, missingPayload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{})
+	if !missingRes.IsError || missingPayload["code"] != "invalid_argument" {
+		t.Fatalf("expected invalid_argument for empty cluster_id, got %+v", missingPayload)
+	}
+	notFoundRes, notFoundPayload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{"cluster_id": "cls-missing"})
+	if !notFoundRes.IsError || notFoundPayload["code"] != "cluster_not_found" {
+		t.Fatalf("expected cluster_not_found, got %+v", notFoundPayload)
+	}
+
+	// Secret-argument guard rejects raw kubeconfig and embedded client-key-data without echoing secret values.
+	kcRes, kcPayload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{
+		"cluster_id": env.clsID,
+		"kubeconfig": "apiVersion: v1\nkind: Config\nclusters: []",
+	})
+	if !kcRes.IsError || kcPayload["code"] != ErrCodeSecretInArgument {
+		t.Fatalf("expected secret_in_argument for kubeconfig arg, got %+v", kcPayload)
+	}
+	const keyDataSecret = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ=="
+	tokRes, tokPayload := callTool(t, env.srv, "cluster_readiness_probe", map[string]any{
+		"cluster_id": "client-key-data: " + keyDataSecret,
+	})
+	if !tokRes.IsError || tokPayload["code"] != ErrCodeSecretInArgument {
+		t.Fatalf("expected secret_in_argument for client-key-data in cluster_id, got %+v", tokPayload)
+	}
+	if strings.Contains(tokRes.Content[0].Text, keyDataSecret) {
+		t.Fatalf("secret_in_argument response leaked secret value: %s", tokRes.Content[0].Text)
 	}
 }
 

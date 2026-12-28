@@ -244,6 +244,26 @@ type PVCRequest struct {
 	Labels    map[string]string
 }
 
+// ReusablePVCInfo summarizes an existing PersistentVolumeClaim discovered during read-only storage probing.
+type ReusablePVCInfo struct {
+	Name         string   `json:"name"`
+	Capacity     string   `json:"capacity"`
+	StorageClass string   `json:"storageClass,omitempty"`
+	Phase        string   `json:"phase"`
+	AccessModes  []string `json:"accessModes"`
+}
+
+// StorageReuseProbe reports existing storage namespace, PVC, and HF token Secret existence without exposing Secret values.
+type StorageReuseProbe struct {
+	Namespace            string            `json:"namespace"`
+	NamespaceExists      bool              `json:"namespaceExists"`
+	AccessLevel          string            `json:"accessLevel"`
+	HFTokenSecretPresent *bool             `json:"hfTokenSecretPresent"`
+	HFTokenSecretName    string            `json:"hfTokenSecretName"`
+	PVCs                 []ReusablePVCInfo `json:"pvcs"`
+	Warnings             []string          `json:"warnings"`
+}
+
 // ModelCacheJobRequest describes a batch/v1 Job for downloading or deleting cached model artifacts.
 type ModelCacheJobRequest struct {
 	JobName           string      `json:"jobName"`
@@ -339,6 +359,7 @@ type ClusterClient interface {
 	ReleasePoolNamespace(ctx context.Context, kubeconfig string, claim NamespaceClaim) error
 	ListManagedNamespaces(ctx context.Context, kubeconfig, dynamicPrefix, poolPrefix string) ([]ManagedNamespace, error)
 	ProbeMonitoringStack(ctx context.Context, kubeconfig string) ([]MonitoringComponentStatus, []string, error)
+	ProbeStorageReuse(ctx context.Context, kubeconfig, storageNamespace string) (StorageReuseProbe, error)
 	CreateRunnerPod(ctx context.Context, kubeconfig string, req RunnerPodRequest) (RunnerPodStatus, error)
 	WaitRunnerStarted(ctx context.Context, kubeconfig, namespace, podName string, timeout time.Duration) (RunnerPodStatus, error)
 	CopyPodArtifacts(ctx context.Context, kubeconfig, namespace, podName, destDir string) ([]string, error)
@@ -371,6 +392,12 @@ type StubClient struct {
 	monitoringWarnings   []string
 	monitoringErr        error
 	monitoringSet        bool
+	storageReuseProbe    StorageReuseProbe
+	storageReuseErr      error
+	storageReuseSet      bool
+	dynamoStatus         DynamoPlatformStatus
+	dynamoErr            error
+	dynamoSet            bool
 
 	runnerPods            map[string]RunnerPodStatus
 	runnerPodRequests     []RunnerPodRequest
@@ -476,6 +503,24 @@ func (c *StubClient) SetMonitoringProbeResult(components []MonitoringComponentSt
 	c.monitoringWarnings = cloneStrings(warnings)
 	c.monitoringErr = err
 	c.monitoringSet = true
+	c.mu.Unlock()
+}
+
+// SetStorageReuseProbeResult overrides ProbeStorageReuse output in StubClient tests.
+func (c *StubClient) SetStorageReuseProbeResult(probe StorageReuseProbe, err error) {
+	c.mu.Lock()
+	c.storageReuseProbe = cloneStorageReuseProbe(probe)
+	c.storageReuseErr = err
+	c.storageReuseSet = true
+	c.mu.Unlock()
+}
+
+// SetDynamoPlatformStatus overrides GetDynamoPlatformStatus output in StubClient tests.
+func (c *StubClient) SetDynamoPlatformStatus(st DynamoPlatformStatus, err error) {
+	c.mu.Lock()
+	c.dynamoStatus = st
+	c.dynamoErr = err
+	c.dynamoSet = true
 	c.mu.Unlock()
 }
 
@@ -1123,6 +1168,11 @@ func boolPtr(v bool) *bool {
 }
 
 func (c *StubClient) GetDynamoPlatformStatus(_ context.Context, _ ClusterTarget) (DynamoPlatformStatus, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.dynamoSet {
+		return c.dynamoStatus, c.dynamoErr
+	}
 	return DynamoPlatformStatus{
 		Installed:  true,
 		Namespace:  "dynamo-system",
@@ -1902,6 +1952,68 @@ func (c *StubClient) ProbeMonitoringStack(_ context.Context, _ string) ([]Monito
 			Detail:      "deployment monitoring/grafana ready (1/1 available) (stub)",
 		},
 	}, []string{}, nil
+}
+
+func (c *StubClient) ProbeStorageReuse(_ context.Context, _ string, storageNamespace string) (StorageReuseProbe, error) {
+	ns := strings.TrimSpace(storageNamespace)
+	if ns == "" {
+		ns = defaultStorageNamespace
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.storageReuseSet {
+		probe := cloneStorageReuseProbe(c.storageReuseProbe)
+		if strings.TrimSpace(probe.Namespace) == "" {
+			probe.Namespace = ns
+		}
+		return probe, c.storageReuseErr
+	}
+	present := true
+	return StorageReuseProbe{
+		Namespace:            ns,
+		NamespaceExists:      true,
+		AccessLevel:          InventoryVerified,
+		HFTokenSecretPresent: &present,
+		HFTokenSecretName:    defaultHFSecretName,
+		PVCs: []ReusablePVCInfo{
+			{
+				Name:         "gpuvortex-model-cache",
+				Capacity:     "500Gi",
+				StorageClass: "standard-rwx",
+				Phase:        "Bound",
+				AccessModes:  []string{"ReadWriteMany"},
+			},
+		},
+		Warnings: []string{},
+	}, nil
+}
+
+func cloneStorageReuseProbe(in StorageReuseProbe) StorageReuseProbe {
+	out := in
+	if in.HFTokenSecretPresent != nil {
+		v := *in.HFTokenSecretPresent
+		out.HFTokenSecretPresent = &v
+	}
+	if len(in.PVCs) == 0 {
+		out.PVCs = []ReusablePVCInfo{}
+	} else {
+		out.PVCs = make([]ReusablePVCInfo, len(in.PVCs))
+		for i, pvc := range in.PVCs {
+			cp := pvc
+			if len(pvc.AccessModes) == 0 {
+				cp.AccessModes = []string{}
+			} else {
+				cp.AccessModes = cloneStrings(pvc.AccessModes)
+			}
+			out.PVCs[i] = cp
+		}
+	}
+	if len(in.Warnings) == 0 {
+		out.Warnings = []string{}
+	} else {
+		out.Warnings = cloneStrings(in.Warnings)
+	}
+	return out
 }
 
 // SetCreateRunnerPodHook overrides CreateRunnerPod behavior in StubClient tests.
