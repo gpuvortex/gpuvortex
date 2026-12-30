@@ -72,7 +72,7 @@ func TestRunMCPStdioCleanStdout(t *testing.T) {
 	if err := json.Unmarshal([]byte(infoResp.Result.Content[0].Text), &payload); err != nil {
 		t.Fatalf("unmarshal server_info payload: %v (%s)", err, infoResp.Result.Content[0].Text)
 	}
-	if payload.Product != "gpuvortex" || len(payload.Profiles) != 2 || payload.Profiles[0] != "core" || payload.Profiles[1] != "storage" {
+	if payload.Product != "gpuvortex" || payload.Version != "0.3.0" || len(payload.Profiles) != 2 || payload.Profiles[0] != "core" || payload.Profiles[1] != "storage" {
 		t.Fatalf("unexpected server_info payload: %+v", payload)
 	}
 }

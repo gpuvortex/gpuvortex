@@ -1,6 +1,6 @@
 BINARY := bin/gpuvortex
 DIST_DIR := dist
-VERSION ?= v0.2.0
+VERSION ?= v0.3.0
 LDFLAGS := -s -w
 MAX_BINARY_MB ?= 50
 WARN_LINUX_AMD64_BYTES ?= 51170508
@@ -152,7 +152,7 @@ check-mcp-stdio: build-api ## Verify MCP stdio JSON-RPC 2.0 handshake and profil
 		'print("  MCP stdio smoke OK: all 4 profiles (30 tools)")' \
 		| python3 - "./$(BINARY)" "$$tmpdir"
 
-release: vet test build release-build release-checksums check-size ## Run full checks and build v0.2.0 release artifacts
+release: vet test build release-build release-checksums check-size ## Run full checks and build v0.3.0 release artifacts
 
 clean: ## Remove build artifacts
 	rm -rf bin $(DIST_DIR) web/dist
