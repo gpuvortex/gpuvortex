@@ -484,7 +484,7 @@ func (h *Handler) CreateDeployment(ctx context.Context, req CreateDeploymentRequ
 	if req.GPUMemoryGiB > 0 {
 		gpuMemGiB = req.GPUMemoryGiB
 	}
-	capRes, err := EstimateCapacity(buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU))
+	capRes, err := EstimateCapacityWithCatalog(ctx, buildCapacityRequest(req, norm, gpuMemGiB, gpuSKU), h.store)
 	if err != nil {
 		return DeploymentCreateResponse{}, &APIError{
 			Status:  http.StatusBadRequest,

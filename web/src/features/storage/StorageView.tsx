@@ -3,7 +3,14 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Database, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
-import { api, type ClusterRecord, type ModelCacheRecord, type VolumeRecord } from '../../api/client';
+import {
+  api,
+  type CatalogModelPrefill,
+  type ClusterRecord,
+  type ModelCacheRecord,
+  type VolumeRecord,
+} from '../../api/client';
+import { ModelPickerModal } from '../catalog/ModelPickerModal';
 import {
   Badge,
   Button,
@@ -35,8 +42,14 @@ function formatScanTime(raw?: string): string {
   return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 }
 
-export function StorageView() {
+export interface StorageViewProps {
+  prefill?: CatalogModelPrefill | null;
+  onPrefillConsumed?: () => void;
+}
+
+export function StorageView({ prefill, onPrefillConsumed }: StorageViewProps = {}) {
   const [clusters, setClusters] = useState<ClusterRecord[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
   const [models, setModels] = useState<ModelCacheRecord[]>([]);
   const [clusterId, setClusterId] = useState('');
@@ -84,6 +97,12 @@ export function StorageView() {
     if (volumeId && clusterVolumes.some((v) => v.id === volumeId)) return;
     setVolumeId(clusterVolumes[0]?.id || '');
   }, [clusterVolumes, volumeId]);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setRepoId(prefill.repoId);
+    onPrefillConsumed?.();
+  }, [prefill, onPrefillConsumed]);
 
   const hasActiveJobs = useMemo(
     () => models.some((m) => m.status === 'pending' || m.status === 'downloading'),
@@ -285,7 +304,16 @@ export function StorageView() {
         >
           <form onSubmit={handleCacheModel} className="space-y-4">
             <div>
-              <FieldLabel htmlFor="cache-repo">HuggingFace Repository</FieldLabel>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <FieldLabel htmlFor="cache-repo" className="mb-0">HuggingFace Repository</FieldLabel>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(true)}
+                  className="text-xs font-semibold text-accent hover:underline"
+                >
+                  Browse Catalog
+                </button>
+              </div>
               <TextInput
                 id="cache-repo"
                 value={repoId}
@@ -453,6 +481,12 @@ export function StorageView() {
           </div>
         )}
       </Panel>
+
+      <ModelPickerModal
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        onSelect={(picked) => setRepoId(picked.repoId)}
+      />
     </div>
   );
 }

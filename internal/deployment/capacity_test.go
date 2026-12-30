@@ -4,8 +4,11 @@
 package deployment
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/gpuvortex/gpuvortex/internal/store"
 )
 
 func TestInferModelParamsBillions(t *testing.T) {
@@ -251,5 +254,80 @@ func TestEstimateCapacityMoEAndWideEP(t *testing.T) {
 		if !res.Valid || len(res.Warnings) == 0 {
 			t.Fatalf("expected warning-only non-blocking result for %q, got %+v", sku, res)
 		}
+	}
+}
+
+func TestEstimateCapacityCustomCatalogLookup(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+
+	if _, err := st.CreateModelCatalogEntry(ctx, store.ModelCatalogEntry{
+		ID:              "cat-titan",
+		Name:            "Internal Titan",
+		RepoID:          "acme/internal-titan",
+		ContextLength:   32768,
+		MaxOutputTokens: 4096,
+		ParametersB:     120,
+		InputTypes:      []string{"text"},
+		OutputTypes:     []string{"text"},
+	}); err != nil {
+		t.Fatalf("seed titan: %v", err)
+	}
+	if _, err := st.CreateModelCatalogEntry(ctx, store.ModelCatalogEntry{
+		ID:              "cat-misleading",
+		Name:            "Misleading Name",
+		RepoID:          "acme/mini-7b-actually-70b",
+		ContextLength:   16384,
+		MaxOutputTokens: 4096,
+		ParametersB:     70,
+		InputTypes:      []string{"text"},
+		OutputTypes:     []string{"text"},
+	}); err != nil {
+		t.Fatalf("seed misleading: %v", err)
+	}
+
+	// 1. Custom catalog overrides default 8B fallback.
+	res, err := EstimateCapacityWithCatalog(ctx, CapacityEstimateRequest{
+		Model:              "acme/internal-titan",
+		Quantization:       "bf16",
+		GPUMemoryGiB:       80,
+		TensorParallelSize: 1,
+	}, st)
+	if err != nil {
+		t.Fatalf("titan estimate error: %v", err)
+	}
+	if res.InferredParamsBillions != 120 || res.Valid {
+		t.Fatalf("expected 120B catalog params causing TP=1 OOM, got %+v", res)
+	}
+
+	// 2. Custom catalog overrides regex token inside repoId.
+	resRegex, err := EstimateCapacityWithCatalog(ctx, CapacityEstimateRequest{
+		Model:        "acme/mini-7b-actually-70b",
+		Quantization: "fp8",
+		GPUMemoryGiB: 80,
+	}, st)
+	if err != nil || resRegex.InferredParamsBillions != 70 {
+		t.Fatalf("expected catalog 70B over regex 7B, got %+v err=%v", resRegex, err)
+	}
+
+	// 3. Explicit ModelParamsBillions takes precedence over catalog entry.
+	explicit, err := EstimateCapacityWithCatalog(ctx, CapacityEstimateRequest{
+		Model:               "acme/internal-titan",
+		ModelParamsBillions: 16,
+		Quantization:        "bf16",
+		GPUMemoryGiB:        80,
+	}, st)
+	if err != nil || explicit.InferredParamsBillions != 16 {
+		t.Fatalf("expected explicit 16B to win, got %+v err=%v", explicit, err)
+	}
+
+	// 4. Nil lookup or unmatched model falls back to regex cleanly.
+	fallbackNil, err := EstimateCapacityWithCatalog(ctx, CapacityEstimateRequest{Model: "acme/internal-titan"}, nil)
+	if err != nil || fallbackNil.InferredParamsBillions != 8 {
+		t.Fatalf("expected nil-store fallback to 8B, got %+v err=%v", fallbackNil, err)
+	}
+	fallbackMiss, err := EstimateCapacityWithCatalog(ctx, CapacityEstimateRequest{Model: "Qwen/Qwen3-32B"}, st)
+	if err != nil || fallbackMiss.InferredParamsBillions != 32 {
+		t.Fatalf("expected miss fallback to 32B, got %+v err=%v", fallbackMiss, err)
 	}
 }

@@ -18,6 +18,7 @@ import {
 import {
   ApiError,
   api,
+  type CatalogModelPrefill,
   type ClusterRecord,
   type DeploymentRoles,
   type EstimateDeployPrefill,
@@ -54,6 +55,7 @@ import {
   TextInput,
   cx,
 } from '../../ui';
+import { ModelPickerModal } from '../catalog/ModelPickerModal';
 
 type EstimatorTab = 'support' | 'replay' | 'recommend';
 type LoadMode = 'concurrency' | 'rate';
@@ -727,10 +729,13 @@ function RunDetailDrawer({
 
 export interface EstimateViewProps {
   onApplyToDeploy: (prefill: EstimateDeployPrefill) => void;
+  prefill?: CatalogModelPrefill | null;
+  onPrefillConsumed?: () => void;
 }
 
-export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
+export function EstimateView({ onApplyToDeploy, prefill, onPrefillConsumed }: EstimateViewProps) {
   const [activeTab, setActiveTab] = useState<EstimatorTab>('support');
+  const [pickerTarget, setPickerTarget] = useState<EstimatorTab | null>(null);
   const [status, setStatus] = useState<EstimateStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
   const [statusError, setStatusError] = useState('');
@@ -852,6 +857,35 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
   useEffect(() => {
     void loadRuns(runFilterKind);
   }, [loadRuns, runFilterKind]);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setSupportModel(prefill.repoId);
+    setReplayModel(prefill.repoId);
+    setRecModel(prefill.repoId);
+    if (prefill.defaultEngine) {
+      setSupportEngine(prefill.defaultEngine);
+      setReplayEngine(prefill.defaultEngine);
+      setRecEngine(prefill.defaultEngine);
+    }
+    if (prefill.defaultPreset) {
+      setSupportPreset(prefill.defaultPreset);
+      setReplayPreset(prefill.defaultPreset);
+    }
+    if (
+      prefill.dtype === 'bf16' ||
+      prefill.dtype === 'fp16' ||
+      prefill.dtype === 'fp8' ||
+      prefill.dtype === 'int8' ||
+      prefill.dtype === 'int4' ||
+      prefill.dtype === 'fp32'
+    ) {
+      setSupportQuant(prefill.dtype);
+      setReplayQuant(prefill.dtype);
+      setRecQuant(prefill.dtype);
+    }
+    onPrefillConsumed?.();
+  }, [prefill, onPrefillConsumed]);
 
   async function handleSupportSubmit(e: FormEvent) {
     e.preventDefault();
@@ -1127,7 +1161,16 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
             <form onSubmit={handleSupportSubmit} className="space-y-4">
               <div className="grid gap-4 md:grid-cols-3">
                 <div>
-                  <FieldLabel htmlFor="est-support-model">Model</FieldLabel>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <FieldLabel htmlFor="est-support-model" className="mb-0">Model</FieldLabel>
+                    <button
+                      type="button"
+                      onClick={() => setPickerTarget('support')}
+                      className="text-xs font-semibold text-accent hover:underline"
+                    >
+                      Browse Catalog
+                    </button>
+                  </div>
                   <TextInput
                     id="est-support-model"
                     value={supportModel}
@@ -1281,7 +1324,16 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
             <form onSubmit={handleReplaySubmit} className="space-y-4">
               <div className="grid gap-4 md:grid-cols-3">
                 <div>
-                  <FieldLabel htmlFor="est-replay-model">Model</FieldLabel>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <FieldLabel htmlFor="est-replay-model" className="mb-0">Model</FieldLabel>
+                    <button
+                      type="button"
+                      onClick={() => setPickerTarget('replay')}
+                      className="text-xs font-semibold text-accent hover:underline"
+                    >
+                      Browse Catalog
+                    </button>
+                  </div>
                   <TextInput
                     id="est-replay-model"
                     value={replayModel}
@@ -1507,7 +1559,16 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
             <form onSubmit={handleRecommendSubmit} className="space-y-4">
               <div className="grid gap-4 md:grid-cols-4">
                 <div className="md:col-span-2">
-                  <FieldLabel htmlFor="est-rec-model">Model</FieldLabel>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <FieldLabel htmlFor="est-rec-model" className="mb-0">Model</FieldLabel>
+                    <button
+                      type="button"
+                      onClick={() => setPickerTarget('recommend')}
+                      className="text-xs font-semibold text-accent hover:underline"
+                    >
+                      Browse Catalog
+                    </button>
+                  </div>
                   <TextInput
                     id="est-rec-model"
                     value={recModel}
@@ -1972,6 +2033,37 @@ export function EstimateView({ onApplyToDeploy }: EstimateViewProps) {
           }}
         />
       )}
+
+      <ModelPickerModal
+        open={pickerTarget !== null}
+        onClose={() => setPickerTarget(null)}
+        onSelect={(picked) => {
+          const validQuant =
+            picked.dtype === 'bf16' ||
+            picked.dtype === 'fp16' ||
+            picked.dtype === 'fp8' ||
+            picked.dtype === 'int8' ||
+            picked.dtype === 'int4' ||
+            picked.dtype === 'fp32'
+              ? picked.dtype
+              : undefined;
+          if (pickerTarget === 'support') {
+            setSupportModel(picked.repoId);
+            if (picked.defaultEngine) setSupportEngine(picked.defaultEngine);
+            if (picked.defaultPreset) setSupportPreset(picked.defaultPreset);
+            if (validQuant) setSupportQuant(validQuant);
+          } else if (pickerTarget === 'replay') {
+            setReplayModel(picked.repoId);
+            if (picked.defaultEngine) setReplayEngine(picked.defaultEngine);
+            if (picked.defaultPreset) setReplayPreset(picked.defaultPreset);
+            if (validQuant) setReplayQuant(validQuant);
+          } else if (pickerTarget === 'recommend') {
+            setRecModel(picked.repoId);
+            if (picked.defaultEngine) setRecEngine(picked.defaultEngine);
+            if (validQuant) setRecQuant(validQuant);
+          }
+        }}
+      />
     </div>
   );
 }

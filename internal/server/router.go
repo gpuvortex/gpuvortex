@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gpuvortex/gpuvortex/internal/auth"
+	"github.com/gpuvortex/gpuvortex/internal/catalog"
 	"github.com/gpuvortex/gpuvortex/internal/cluster"
 	"github.com/gpuvortex/gpuvortex/internal/config"
 	"github.com/gpuvortex/gpuvortex/internal/deployment"
@@ -57,6 +58,7 @@ func NewRouterWithOptions(
 		authSvc = authSvc.WithStore(st)
 	}
 	storageHandler := storage.NewHandler(st, k8sClient, cfg.StorageNamespace)
+	catalogHandler := catalog.NewHandler(st)
 	clusters := cluster.NewHandlerWithOptions(st, k8sClient, cluster.Options{
 		StorageNamespace: cfg.StorageNamespace,
 		PrometheusURL:    cfg.PrometheusURL,
@@ -174,6 +176,11 @@ func NewRouterWithOptions(
 	protected.HandleFunc("GET /api/v1/storage/models", storageHandler.ListModels)
 	protected.HandleFunc("POST /api/v1/storage/models", storageHandler.CreateModel)
 	protected.HandleFunc("DELETE /api/v1/storage/models/{id}", storageHandler.DeleteModel)
+
+	protected.HandleFunc("GET /api/v1/catalog/models", catalogHandler.List)
+	protected.HandleFunc("POST /api/v1/catalog/models", catalogHandler.Create)
+	protected.HandleFunc("PUT /api/v1/catalog/models/{id}", catalogHandler.Update)
+	protected.HandleFunc("DELETE /api/v1/catalog/models/{id}", catalogHandler.Delete)
 
 	protected.HandleFunc("GET /api/v1/telemetry/overview", telemetryHandler.Overview)
 

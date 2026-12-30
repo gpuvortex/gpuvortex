@@ -18,3 +18,4 @@ export {
   type TextAreaProps,
 } from './FormFields';
 export { EmptyState } from './EmptyState';
+export { DualRangeSlider, type DualRangeSliderProps } from './DualRangeSlider';

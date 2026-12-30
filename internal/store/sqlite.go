@@ -319,6 +319,31 @@ var sqliteMigrations = []migration{
 			},
 		},
 	},
+	{
+		version: 9,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS model_catalog_entries (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				repo_id TEXT NOT NULL UNIQUE,
+				publisher TEXT NOT NULL DEFAULT '',
+				task TEXT NOT NULL DEFAULT '',
+				dtype TEXT NOT NULL DEFAULT '',
+				weight_gib REAL NOT NULL DEFAULT 0,
+				context_length INTEGER NOT NULL DEFAULT 0,
+				max_output_tokens INTEGER NOT NULL DEFAULT 0,
+				parameters_b REAL NOT NULL DEFAULT 0,
+				input_types_json TEXT NOT NULL DEFAULT '[]',
+				output_types_json TEXT NOT NULL DEFAULT '[]',
+				default_engine TEXT NOT NULL DEFAULT '',
+				default_preset TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_model_catalog_entries_repo_id ON model_catalog_entries(repo_id);`,
+			`CREATE INDEX IF NOT EXISTS idx_model_catalog_entries_created ON model_catalog_entries(created_at);`,
+		},
+	},
 }
 
 // NewSQLiteStore opens or creates a SQLite database at dbPath and runs pending migrations.
@@ -1346,6 +1371,181 @@ func (s *SQLiteStore) RevokeAPIToken(ctx context.Context, id string, revokedAt t
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+func (s *SQLiteStore) ListModelCatalogEntries(ctx context.Context) ([]ModelCatalogEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, repo_id, publisher, task, dtype, weight_gib, context_length, max_output_tokens, parameters_b, input_types_json, output_types_json, default_engine, default_preset, created_at, updated_at
+		FROM model_catalog_entries
+		ORDER BY created_at DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ModelCatalogEntry, 0)
+	for rows.Next() {
+		e, err := scanModelCatalogEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetModelCatalogEntry(ctx context.Context, id string) (ModelCatalogEntry, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, repo_id, publisher, task, dtype, weight_gib, context_length, max_output_tokens, parameters_b, input_types_json, output_types_json, default_engine, default_preset, created_at, updated_at
+		FROM model_catalog_entries
+		WHERE id = ?
+	`, id)
+	e, err := scanModelCatalogEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ModelCatalogEntry{}, false, nil
+	}
+	if err != nil {
+		return ModelCatalogEntry{}, false, err
+	}
+	return e, true, nil
+}
+
+func (s *SQLiteStore) GetModelCatalogEntryByRepoID(ctx context.Context, repoID string) (ModelCatalogEntry, bool, error) {
+	key := strings.TrimSpace(repoID)
+	if key == "" {
+		return ModelCatalogEntry{}, false, nil
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, repo_id, publisher, task, dtype, weight_gib, context_length, max_output_tokens, parameters_b, input_types_json, output_types_json, default_engine, default_preset, created_at, updated_at
+		FROM model_catalog_entries
+		WHERE repo_id = ?
+	`, key)
+	e, err := scanModelCatalogEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ModelCatalogEntry{}, false, nil
+	}
+	if err != nil {
+		return ModelCatalogEntry{}, false, err
+	}
+	return e, true, nil
+}
+
+func (s *SQLiteStore) CreateModelCatalogEntry(ctx context.Context, e ModelCatalogEntry) (ModelCatalogEntry, error) {
+	norm := cloneModelCatalogEntry(e)
+	inputJSON, err := json.Marshal(norm.InputTypes)
+	if err != nil {
+		return ModelCatalogEntry{}, fmt.Errorf("marshal input_types: %w", err)
+	}
+	outputJSON, err := json.Marshal(norm.OutputTypes)
+	if err != nil {
+		return ModelCatalogEntry{}, fmt.Errorf("marshal output_types: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO model_catalog_entries (
+			id, name, repo_id, publisher, task, dtype, weight_gib,
+			context_length, max_output_tokens, parameters_b,
+			input_types_json, output_types_json, default_engine, default_preset,
+			created_at, updated_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		norm.ID,
+		norm.Name,
+		norm.RepoID,
+		norm.Publisher,
+		norm.Task,
+		norm.Dtype,
+		norm.WeightGiB,
+		norm.ContextLength,
+		norm.MaxOutputTokens,
+		norm.ParametersB,
+		string(inputJSON),
+		string(outputJSON),
+		norm.DefaultEngine,
+		norm.DefaultPreset,
+		norm.CreatedAt.UTC().Format(sqlitePlanTimeLayout),
+		norm.UpdatedAt.UTC().Format(sqlitePlanTimeLayout),
+	)
+	if err != nil {
+		if isDuplicateRepoIDSQLiteErr(err) {
+			return ModelCatalogEntry{}, fmt.Errorf("%w: %s", ErrDuplicateRepoID, norm.RepoID)
+		}
+		return ModelCatalogEntry{}, err
+	}
+	return cloneModelCatalogEntry(norm), nil
+}
+
+func (s *SQLiteStore) UpdateModelCatalogEntry(ctx context.Context, e ModelCatalogEntry) (ModelCatalogEntry, bool, error) {
+	norm := cloneModelCatalogEntry(e)
+	if e.UpdatedAt.IsZero() {
+		norm.UpdatedAt = time.Now().UTC()
+	}
+	inputJSON, err := json.Marshal(norm.InputTypes)
+	if err != nil {
+		return ModelCatalogEntry{}, false, fmt.Errorf("marshal input_types: %w", err)
+	}
+	outputJSON, err := json.Marshal(norm.OutputTypes)
+	if err != nil {
+		return ModelCatalogEntry{}, false, fmt.Errorf("marshal output_types: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE model_catalog_entries
+		SET name = ?, repo_id = ?, publisher = ?, task = ?, dtype = ?, weight_gib = ?,
+		    context_length = ?, max_output_tokens = ?, parameters_b = ?,
+		    input_types_json = ?, output_types_json = ?, default_engine = ?, default_preset = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`,
+		norm.Name,
+		norm.RepoID,
+		norm.Publisher,
+		norm.Task,
+		norm.Dtype,
+		norm.WeightGiB,
+		norm.ContextLength,
+		norm.MaxOutputTokens,
+		norm.ParametersB,
+		string(inputJSON),
+		string(outputJSON),
+		norm.DefaultEngine,
+		norm.DefaultPreset,
+		norm.UpdatedAt.UTC().Format(sqlitePlanTimeLayout),
+		norm.ID,
+	)
+	if err != nil {
+		if isDuplicateRepoIDSQLiteErr(err) {
+			return ModelCatalogEntry{}, false, fmt.Errorf("%w: %s", ErrDuplicateRepoID, norm.RepoID)
+		}
+		return ModelCatalogEntry{}, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return ModelCatalogEntry{}, false, err
+	}
+	updated, ok, err := s.GetModelCatalogEntry(ctx, norm.ID)
+	if err != nil {
+		return ModelCatalogEntry{}, false, err
+	}
+	return updated, ok, nil
+}
+
+func (s *SQLiteStore) DeleteModelCatalogEntry(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM model_catalog_entries WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func isDuplicateRepoIDSQLiteErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") && strings.Contains(msg, "repo_id")
+}
+
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
@@ -1661,6 +1861,52 @@ func scanAPIToken(row rowScanner) (APIToken, error) {
 	}
 	tok.CreatedAt = createdAt
 	return cloneAPIToken(tok), nil
+}
+
+func scanModelCatalogEntry(row rowScanner) (ModelCatalogEntry, error) {
+	var e ModelCatalogEntry
+	var inputJSON, outputJSON, createdRaw, updatedRaw string
+	if err := row.Scan(
+		&e.ID,
+		&e.Name,
+		&e.RepoID,
+		&e.Publisher,
+		&e.Task,
+		&e.Dtype,
+		&e.WeightGiB,
+		&e.ContextLength,
+		&e.MaxOutputTokens,
+		&e.ParametersB,
+		&inputJSON,
+		&outputJSON,
+		&e.DefaultEngine,
+		&e.DefaultPreset,
+		&createdRaw,
+		&updatedRaw,
+	); err != nil {
+		return ModelCatalogEntry{}, err
+	}
+	if strings.TrimSpace(inputJSON) != "" {
+		if err := json.Unmarshal([]byte(inputJSON), &e.InputTypes); err != nil {
+			return ModelCatalogEntry{}, fmt.Errorf("unmarshal model_catalog_entries.input_types_json: %w", err)
+		}
+	}
+	if strings.TrimSpace(outputJSON) != "" {
+		if err := json.Unmarshal([]byte(outputJSON), &e.OutputTypes); err != nil {
+			return ModelCatalogEntry{}, fmt.Errorf("unmarshal model_catalog_entries.output_types_json: %w", err)
+		}
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, createdRaw)
+	if err != nil {
+		return ModelCatalogEntry{}, fmt.Errorf("parse model_catalog_entries.created_at: %w", err)
+	}
+	updatedAt, err := time.Parse(time.RFC3339Nano, updatedRaw)
+	if err != nil {
+		return ModelCatalogEntry{}, fmt.Errorf("parse model_catalog_entries.updated_at: %w", err)
+	}
+	e.CreatedAt = createdAt
+	e.UpdatedAt = updatedAt
+	return cloneModelCatalogEntry(e), nil
 }
 
 func formatOptionalTime(t *time.Time) string {

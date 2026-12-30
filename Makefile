@@ -100,7 +100,7 @@ check-mcp-stdio: build-api ## Verify MCP stdio JSON-RPC 2.0 handshake and profil
 		'core_required = {"server_info", "cluster_list", "cluster_readiness_probe", "deployment_list", "deployment_plan_list", "deployment_plan_get"}' \
 		'non_core = {' \
 		'    "storage_volume_list", "storage_volume_create", "storage_volume_scan",' \
-		'    "model_cache_create", "model_cache_delete",' \
+		'    "model_cache_create", "model_cache_delete", "catalog_model_list",' \
 		'    "estimate_support", "estimate_replay", "estimate_recommend",' \
 		'    "trace_list", "simulation_start", "simulation_get", "simulation_stop",' \
 		'    "evaluation_compare",' \
@@ -143,13 +143,13 @@ check-mcp-stdio: build-api ## Verify MCP stdio JSON-RPC 2.0 handshake and profil
 		'if not core_names.isdisjoint(non_core):' \
 		'    raise SystemExit(f"default core: unexpected non-core tools: {sorted(core_names & non_core)}")' \
 		'print("  MCP stdio smoke OK: default core (16 tools)")' \
-		'all_names = run_case("all 4 profiles", "core,storage,estimate,simulation", 29)' \
+		'all_names = run_case("all 4 profiles", "core,storage,estimate,simulation", 30)' \
 		'expected_subset = core_required | non_core' \
 		'if not expected_subset.issubset(all_names):' \
 		'    raise SystemExit(f"all 4 profiles: missing expected tools: {sorted(expected_subset - all_names)}")' \
 		'if not (core_names < all_names):' \
 		'    raise SystemExit("all 4 profiles: expected strict superset of default core tools")' \
-		'print("  MCP stdio smoke OK: all 4 profiles (29 tools)")' \
+		'print("  MCP stdio smoke OK: all 4 profiles (30 tools)")' \
 		| python3 - "./$(BINARY)" "$$tmpdir"
 
 release: vet test build release-build release-checksums check-size ## Run full checks and build v0.2.0 release artifacts
