@@ -1,7 +1,7 @@
 // Copyright 2026 GPUVortex Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -20,6 +20,12 @@ import {
   type SimulationRun,
   type TraceDataset,
 } from '../../api/client';
+import {
+  estimateConcurrencyFromWorkload,
+  formatWorkloadSummary,
+  sharedWorkloadToSimulationSloForm,
+  type SimulationWorkloadPrefill,
+} from '../../lib/simulationWorkloadDefaults';
 import {
   Badge,
   Button,
@@ -51,6 +57,8 @@ interface SimulationLaunchPanelProps {
   selectedCompareIds: string[];
   sloForm: SLOFormState;
   onSloFormChange: (next: SLOFormState) => void;
+  workloadPrefill?: SimulationWorkloadPrefill | null;
+  onWorkloadPrefillConsumed?: () => void;
   onLaunch: (payload: CreateSimulationRequest) => Promise<void>;
   onStopRun: (runId: string) => Promise<void>;
   onDeleteRun: (runId: string) => Promise<void>;
@@ -69,6 +77,8 @@ export function SimulationLaunchPanel({
   selectedCompareIds,
   sloForm,
   onSloFormChange,
+  workloadPrefill,
+  onWorkloadPrefillConsumed,
   onLaunch,
   onStopRun,
   onDeleteRun,
@@ -92,6 +102,29 @@ export function SimulationLaunchPanel({
   const [launchError, setLaunchError] = useState<string>('');
   const [gateError, setGateError] = useState<{ code: string; message: string } | null>(null);
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [inheritedBanner, setInheritedBanner] = useState<{ sourceLabel: string; summary: string } | null>(null);
+  const prefillAppliedRef = useRef(false);
+
+  useEffect(() => {
+    if (!workloadPrefill) return;
+    prefillAppliedRef.current = true;
+    setInputTokens(String(workloadPrefill.workload.inputTokens));
+    setOutputTokens(String(workloadPrefill.workload.outputTokens));
+    setConcurrency(String(estimateConcurrencyFromWorkload(workloadPrefill.workload)));
+    if (workloadPrefill.deploymentId) {
+      setDeploymentId(workloadPrefill.deploymentId);
+    }
+    const mappedSlo = sharedWorkloadToSimulationSloForm(workloadPrefill.workload.sla);
+    if (Object.keys(mappedSlo).length > 0) {
+      onSloFormChange({ ...sloForm, ...mappedSlo });
+      setShowSloFields(true);
+    }
+    setInheritedBanner({
+      sourceLabel: workloadPrefill.sourceLabel,
+      summary: formatWorkloadSummary(workloadPrefill.workload),
+    });
+    onWorkloadPrefillConsumed?.();
+  }, [workloadPrefill, onWorkloadPrefillConsumed, onSloFormChange, sloForm]);
 
   useEffect(() => {
     if (!deploymentId && deployments.length > 0) {
@@ -106,11 +139,13 @@ export function SimulationLaunchPanel({
     if (!traceId && traces.length > 0) {
       const first = traces[0];
       setTraceId(first.id);
-      setConcurrency(String(first.defaultConcurrency));
-      setRequestCount(String(first.defaultRequestCount));
-      setInputTokens(String(first.inputTokensMean));
-      setOutputTokens(String(first.outputTokensMean));
-      setStreaming(first.streamingRecommended);
+      if (!prefillAppliedRef.current) {
+        setConcurrency(String(first.defaultConcurrency));
+        setRequestCount(String(first.defaultRequestCount));
+        setInputTokens(String(first.inputTokensMean));
+        setOutputTokens(String(first.outputTokensMean));
+        setStreaming(first.streamingRecommended);
+      }
     }
   }, [traces, traceId]);
 
@@ -242,6 +277,27 @@ export function SimulationLaunchPanel({
         subtitle="Execute a deterministic workload trace against a fixed-replica DynamoGraphDeployment."
       >
         <form onSubmit={handleSubmit} className="space-y-4">
+          {inheritedBanner && (
+            <div
+              role="status"
+              data-testid="sim-inherited-workload-banner"
+              className="rounded-lg border border-accent/30 bg-accent-tint px-4 py-2.5 text-xs text-accent flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="space-y-0.5">
+                <div className="font-semibold">Inherited workload from {inheritedBanner.sourceLabel}</div>
+                <div className="font-mono text-theme-text">{inheritedBanner.summary}</div>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setInheritedBanner(null)}
+              >
+                Dismiss
+              </Button>
+            </div>
+          )}
+
           <div className="grid gap-4 md:grid-cols-2">
             <div>
               <FieldLabel htmlFor="sim-deployment">Target Deployment</FieldLabel>

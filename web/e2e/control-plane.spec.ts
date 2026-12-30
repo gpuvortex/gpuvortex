@@ -1005,7 +1005,6 @@ test('model catalog browse, filters drawer, custom model CRUD validation, capaci
   const tracker = attachRuntimeTracker(page);
 
   await signIn(page);
-
   // 1. Open Model Catalog and verify built-in cards render with inline SVG logos (zero external img URLs).
   await page.getByRole('button', { name: 'Model Catalog' }).click();
   await expect(page.getByRole('heading', { name: 'Model Catalog' })).toBeVisible();
@@ -1168,6 +1167,200 @@ test('model catalog browse, filters drawer, custom model CRUD validation, capaci
   await page.getByRole('button', { name: 'Model Catalog' }).click();
   await customCard.getByRole('button', { name: 'Delete custom model Acme Custom 30B' }).click();
   await expect(customCard).toHaveCount(0);
+
+  assertCleanRuntime(tracker);
+});
+
+test('joint candidate cards, parent-child KV optimization grouping, estimateOrigin protection, and saved plans reload', async ({
+  page,
+}) => {
+  const tracker = attachRuntimeTracker(page);
+
+  await signIn(page);
+
+  // 1. Register a cluster (8 healthy GPUs) and create a storage volume.
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.locator('#cluster-name').fill('plan-ui-h100');
+  await page.getByRole('button', { name: 'Register Cluster' }).click();
+  await expect(page.getByText('plan-ui-h100', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.locator('#vol-name').fill('plan-cache-vol');
+  await page.getByRole('button', { name: 'Create Volume' }).click();
+  const volumesPanel = page
+    .locator('main div.rounded-lg.border.bg-theme-card')
+    .filter({ has: page.getByRole('heading', { name: 'Storage Volumes' }) });
+  await expect(volumesPanel.getByText('plan-cache-vol', { exact: true })).toBeVisible();
+
+  // 2. Open Estimator -> Topology Recommend and verify canonical synthetic defaults & capped GPU placeholder.
+  await page.getByRole('button', { name: 'Estimator' }).click();
+  await page.getByRole('tab', { name: 'Topology Recommend' }).click();
+
+  await expect(page.locator('#est-rec-input-tokens')).toHaveValue('1024');
+  await expect(page.locator('#est-rec-output-tokens')).toHaveValue('128');
+  await expect(page.locator('#est-rec-cached-prefix')).toHaveValue('0');
+  await expect(page.locator('#est-rec-concurrency')).toHaveValue('10');
+  await expect(page.getByTestId('est-rec-synthetic-defaults-notice')).toContainText(
+    'Synthetic defaults — not measured traffic',
+  );
+
+  await page.locator('#est-rec-cluster').selectOption({ label: 'plan-ui-h100' });
+  await expect(page.locator('#est-rec-max-gpus')).toHaveAttribute('placeholder', '8');
+  await expect(page.locator('#est-rec-joint-search')).toBeChecked();
+
+  await page.getByRole('button', { name: 'Recommend Topologies' }).click();
+  const recResult = page.getByTestId('estimate-recommend-result');
+  await expect(recResult).toBeVisible();
+  await expect(recResult.getByTestId('synthetic-defaults-notice')).toContainText(
+    'Synthetic defaults — not measured traffic',
+  );
+  await expect(recResult.getByTestId('candidate-card-1')).toBeVisible();
+  await expect(recResult.getByTestId('candidate-card-2')).toBeVisible();
+  await expect(recResult.getByTestId('candidate-score-1')).toHaveText(/^Score \d+\.\d$/);
+  await expect(recResult.getByTestId('candidate-selection-reason-1')).toBeVisible();
+  await expect(recResult.getByTestId('candidate-alternative-reason-2')).toBeVisible();
+
+  // Verify parent-child KV grouping on a dynamo-disagg card and single-parent count badge.
+  const disaggCard = recResult
+    .locator('[data-testid^="candidate-card-"][data-preset="dynamo-disagg"]')
+    .first();
+  await expect(disaggCard).toBeVisible();
+  await expect(
+    disaggCard.locator('tr[data-optimization-id="disaggregated_prefill_decode"][data-optimization-level="parent"]'),
+  ).toContainText('P/D Disaggregation (dynamo-disagg)');
+  await expect(
+    disaggCard.locator(
+      'tr[data-optimization-id="nixl_kv_transport"][data-parent-id="disaggregated_prefill_decode"][data-optimization-level="child"]',
+    ),
+  ).toContainText('NIXL KV Transport');
+
+  const disaggBadge = disaggCard.locator('[data-testid$="-opt-count-badge"]');
+  const disaggEnabledParents = Number(await disaggBadge.getAttribute('data-enabled-parent-count'));
+  const disaggParentRows = await disaggCard
+    .locator('tr[data-optimization-level="parent"][data-optimization-state="enabled"]')
+    .count();
+  const disaggAllEnabledRows = await disaggCard
+    .locator('tr[data-optimization-state="enabled"]')
+    .count();
+  expect(disaggEnabledParents).toBe(disaggParentRows);
+  expect(disaggEnabledParents).toBeLessThan(disaggAllEnabledRows);
+
+  // Verify parent-child KV grouping on a CPU KV Cache Offload candidate card.
+  const offloadCard = recResult
+    .locator('[data-testid^="candidate-card-"]')
+    .filter({ has: page.locator('tr[data-optimization-id="cpu_kv_offload"]') })
+    .first();
+  await expect(offloadCard).toBeVisible();
+  await expect(
+    offloadCard.locator('tr[data-optimization-id="cpu_kv_offload"][data-optimization-level="parent"]'),
+  ).toContainText('CPU KV Cache Offload');
+  await expect(
+    offloadCard.locator(
+      'tr[data-optimization-id="cpu_kv_offload_connector"][data-parent-id="cpu_kv_offload"][data-optimization-level="child"]',
+    ),
+  ).toContainText('CPU KV Offload Connector');
+
+  const offloadBadge = offloadCard.locator('[data-testid$="-opt-count-badge"]');
+  const offloadEnabledParents = Number(await offloadBadge.getAttribute('data-enabled-parent-count'));
+  const offloadParentRows = await offloadCard
+    .locator('tr[data-optimization-level="parent"][data-optimization-state="enabled"]')
+    .count();
+  const offloadAllEnabledRows = await offloadCard
+    .locator('tr[data-optimization-state="enabled"]')
+    .count();
+  expect(offloadEnabledParents).toBe(offloadParentRows);
+  expect(offloadEnabledParents).toBeLessThan(offloadAllEnabledRows);
+
+  // 3. Select a dynamo-agg candidate via radio button and carry it + workload into DeploymentsView.
+  const aggCard = recResult
+    .locator('[data-testid^="candidate-card-"][data-preset="dynamo-agg"]')
+    .first();
+  await expect(aggCard).toBeVisible();
+  await aggCard.locator('input[type="radio"]').check();
+  await expect(aggCard).toHaveAttribute('data-selected', 'true');
+  await recResult.getByTestId('apply-selected-candidate-btn').click();
+
+  await expect(page.getByRole('heading', { name: 'NVIDIA Dynamo Deployments' })).toBeVisible();
+  await expect(page.getByTestId('deploy-estimate-origin-card')).toBeVisible();
+  await expect(page.getByTestId('deploy-inherited-workload')).toContainText('1024 in / 128 out');
+  await expect(page.getByTestId('deploy-inherited-workload')).toContainText('C=10');
+
+  // 4. Customize non-topology fields and switch topology dynamo-agg -> dynamo-disagg.
+  await page.locator('#dep-name').fill('origin-guard-demo');
+  await page.locator('#dep-volume').selectOption({ label: 'plan-cache-vol (200Gi · local-disk)' });
+  await page.locator('#dep-tp').fill('2');
+  await page.locator('#dep-preset').selectOption('dynamo-disagg');
+
+  await expect(page.locator('#dep-name')).toHaveValue('origin-guard-demo');
+  const selectedVolumeText = await page.locator('#dep-volume option:checked').innerText();
+  expect(selectedVolumeText).toContain('plan-cache-vol');
+  await expect(page.locator('#dep-prefill-tp')).toHaveValue('2');
+  await expect(page.locator('#dep-decode-tp')).toHaveValue('2');
+  await page.locator('#dep-prefill-replicas').fill('1');
+  await page.locator('#dep-decode-replicas').fill('2');
+
+  const staleOrigin = page.getByTestId('deploy-estimate-origin-stale');
+  await expect(staleOrigin).toBeVisible();
+  await expect(staleOrigin).toContainText('Stale — Re-estimate Required');
+  await expect(staleOrigin).toContainText('preset dynamo-agg → dynamo-disagg');
+
+  // Jump back to Estimator via Re-estimate and confirm bidirectional handoff.
+  await page.getByTestId('deploy-reestimate-btn').click();
+  await expect(page.getByTestId('estimate-reestimate-banner')).toBeVisible();
+  await expect(page.locator('#est-replay-preset')).toHaveValue('dynamo-disagg');
+  await expect(page.locator('#est-replay-input-tokens')).toHaveValue('1024');
+  await expect(page.locator('#est-replay-output-tokens')).toHaveValue('128');
+  await expect(page.locator('#est-replay-concurrency')).toHaveValue('10');
+  await expect(page.locator('#est-replay-prefill-tp')).toHaveValue('2');
+  await expect(page.locator('#est-replay-decode-tp')).toHaveValue('2');
+
+  await page.getByRole('button', { name: 'Run Fixed Replay' }).click();
+  const replayResult = page.getByTestId('estimate-replay-result');
+  await expect(replayResult).toBeVisible();
+  await replayResult.getByRole('button', { name: 'Apply to Dynamo Deploy' }).click();
+
+  // 5. Generate a saved plan, reload the page, restore it, deploy it, and verify projected terminal states.
+  await expect(page.getByTestId('deploy-estimate-origin-card')).toBeVisible();
+  await page.locator('#dep-name').fill('saved-plan-demo');
+  await page.locator('#dep-volume').selectOption({ label: 'plan-cache-vol (200Gi · local-disk)' });
+  await page.getByRole('button', { name: 'Generate Deployment Plan' }).click();
+  await expect(page.getByText('Frozen Deployment Plan', { exact: true })).toBeVisible();
+  const planIdText = (await page.getByText(/^pln-[a-f0-9]+$/).first().innerText()).trim();
+  expect(planIdText).toMatch(/^pln-[a-f0-9]+$/);
+
+  const savedPlansPanel = page.getByTestId('saved-plans-panel');
+  await expect(savedPlansPanel.getByTestId(`saved-plan-row-${planIdText}`)).toBeVisible();
+  await expect(savedPlansPanel.getByTestId(`saved-plan-status-${planIdText}`)).toHaveText('Planned');
+
+  // Reload and confirm saved plan persistence.
+  await page.reload();
+  await page.getByRole('button', { name: 'Dynamo Deployments' }).click();
+  const savedPlansAfterReload = page.getByTestId('saved-plans-panel');
+  await expect(savedPlansAfterReload.getByTestId(`saved-plan-row-${planIdText}`)).toBeVisible();
+  await expect(savedPlansAfterReload.getByTestId(`saved-plan-status-${planIdText}`)).toHaveText('Planned');
+
+  // Restore saved plan into the workbench and deploy it.
+  await savedPlansAfterReload.getByRole('button', { name: `Restore plan ${planIdText}` }).click();
+  await expect(page.locator('#dep-name')).toHaveValue('saved-plan-demo');
+  await expect(page.locator('#dep-preset')).toHaveValue('dynamo-disagg');
+  await expect(page.getByText('Frozen Deployment Plan', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Deploy Dynamo Graph' }).click();
+  await expect(page.getByText('saved-plan-demo', { exact: true })).toBeVisible();
+  await expect(savedPlansAfterReload.getByTestId(`saved-plan-status-${planIdText}`)).toHaveText('Succeeded');
+
+  // Delete deployment and confirm projected terminal state updates to Deleted.
+  await page.getByRole('button', { name: 'Delete deployment saved-plan-demo' }).click();
+  await expect(page.getByText('No deployments running yet')).toBeVisible();
+  await expect(savedPlansAfterReload.getByTestId(`saved-plan-status-${planIdText}`)).toHaveText('Deleted');
+
+  // 6. Clean teardown.
+  await page.getByRole('button', { name: 'Storage & Cache' }).click();
+  await page.getByRole('button', { name: 'Delete volume plan-cache-vol' }).click();
+  await expect(volumesPanel.getByText('No storage volumes yet')).toBeVisible();
+  await page.getByRole('button', { name: 'Clusters' }).click();
+  await page.getByRole('button', { name: 'Delete cluster plan-ui-h100' }).click();
+  await expect(page.getByText('No clusters registered yet')).toBeVisible();
 
   assertCleanRuntime(tracker);
 });

@@ -265,11 +265,66 @@ export interface DeploymentPlanResponse {
   planDigest: string;
   clusterId: string;
   namespace: string;
+  name?: string;
+  status?: string;
+  estimateRunId?: string;
+  selectedCandidateId?: string;
+  createdAt?: string;
   expiresAt: string;
   capacity: CapacityEstimateResponse;
   preflight?: PlacementPreflightResult;
   manifest: string;
   warnings?: string[];
+}
+
+export type SavedPlanStatus =
+  | 'planned'
+  | 'deploying'
+  | 'succeeded'
+  | 'failed'
+  | 'deleting'
+  | 'delete_failed'
+  | 'deleted'
+  | 'expired'
+  | string;
+
+export interface DeploymentPlanSummary {
+  id: string;
+  name?: string;
+  clusterId: string;
+  digest: string;
+  status: SavedPlanStatus;
+  storedStatus?: string;
+  deploymentId?: string;
+  deploymentStatus?: string;
+  isTerminal: boolean;
+  estimateRunId?: string;
+  selectedCandidateId?: string;
+  model?: string;
+  preset?: EstimatePreset | string;
+  engine?: EstimateEngine | string;
+  createdAt: string;
+  expiresAt: string;
+  updatedAt?: string;
+}
+
+export interface DeploymentPlanDetail extends DeploymentPlanSummary {
+  requestJson: string;
+  manifest?: string;
+  preflightJson: string;
+  capacityJson: string;
+  workloadJson?: string;
+  candidatesJson?: string;
+  request?: DeploymentMutationPayload;
+  preflight?: PlacementPreflightResult;
+  capacity?: CapacityEstimateResponse;
+  workload?: Record<string, unknown>;
+  candidates?: EstimateRecommendationCandidate[];
+}
+
+export interface ListDeploymentPlansParams {
+  clusterId?: string;
+  limit?: number;
 }
 
 export interface DeploymentMutationPayload {
@@ -284,10 +339,17 @@ export interface DeploymentMutationPayload {
   autoscaling?: AutoscalingConfig;
   modelCacheVolumeId?: string;
   quantization?: string;
+  gpuSku?: string;
+  gpuMemoryGiB?: number;
+  modelParamsBillions?: number;
   evaluationMode?: boolean;
   planId?: string;
   expectedDigest?: string;
   runtimeClassName?: string;
+  estimateRunId?: string;
+  workload?: Record<string, unknown>;
+  candidates?: EstimateRecommendationCandidate[];
+  selectedCandidateId?: string;
 }
 
 export interface DeploymentRecord {
@@ -595,7 +657,7 @@ export type EstimatePreset = 'dynamo-agg' | 'dynamo-kv-router' | 'dynamo-disagg'
 export type EstimateEngine = 'vllm' | 'sglang' | 'trtllm';
 export type EstimateQuantization = 'fp32' | 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
 export type EstimateObjective = 'find_configuration' | 'find_capacity';
-export type EstimateStrategy = 'pareto' | 'min_gpus';
+export type EstimateStrategy = 'pareto' | 'min_gpus' | 'throughput_per_gpu' | 'e2e_latency' | 'throughput';
 export type EstimateRunKind = 'support' | 'replay' | 'recommend';
 export type EstimateRunStatus = 'succeeded' | 'failed' | 'canceled';
 
@@ -756,6 +818,8 @@ export interface EstimateRecommendRequest {
   offload?: EstimateOffloadConfig;
   searchSpace?: EstimateSearchSpaceConfig;
   maxCandidates?: number;
+  jointSearch?: boolean;
+  validateAdaptations?: boolean;
 }
 
 export interface EstimateFeasibleCapacity {
@@ -776,7 +840,21 @@ export interface EstimateRecommendationCandidate {
   predictedMetrics: EstimatePredictedMetrics;
   slaMet: boolean;
   feasibleCapacity: EstimateFeasibleCapacity;
+  offload?: EstimateOffloadConfig;
+  score?: number;
+  scoreSource?: string;
+  establishedOptimizations?: string[];
+  selectionReason?: string;
+  alternativeReason?: string;
+  capacityAdapted?: boolean;
   notes?: string[];
+}
+
+export interface EstimateExcludedCandidateSummary {
+  preset: string;
+  engine: string;
+  totalGpus: number;
+  reason: string;
 }
 
 export interface EstimateRecommendResponse {
@@ -787,6 +865,8 @@ export interface EstimateRecommendResponse {
   objective: EstimateObjective;
   strategy: EstimateStrategy;
   candidates: EstimateRecommendationCandidate[];
+  excludedCandidates?: EstimateExcludedCandidateSummary[];
+  defaultsApplied?: string[];
   warnings: string[];
 }
 
@@ -819,7 +899,17 @@ export interface EstimateDeployPrefill {
   preset: EstimatePreset;
   engine: EstimateEngine;
   quantization?: 'bf16' | 'fp16' | 'fp8' | 'int8' | 'int4';
+  gpuSku?: string;
   roles: DeploymentRoles;
+  workload?: EstimateWorkloadConfig;
+  sla?: EstimateSLAConfig;
+  offload?: EstimateOffloadConfig;
+  predictedMetrics?: EstimatePredictedMetrics;
+  totalGpus?: number;
+  score?: number;
+  establishedOptimizations?: string[];
+  candidates?: EstimateRecommendationCandidate[];
+  selectedCandidateId?: string;
   summary?: string;
 }
 
@@ -1334,6 +1424,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listDeploymentPlans: (params: ListDeploymentPlansParams = {}) => {
+    const query = new URLSearchParams();
+    if (params.clusterId) query.set('clusterId', params.clusterId);
+    if (params.limit !== undefined && params.limit > 0) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return request<{ items: DeploymentPlanSummary[] }>(`/api/v1/deployments/plans${qs ? `?${qs}` : ''}`);
+  },
+  getDeploymentPlan: (id: string) =>
+    request<DeploymentPlanDetail>(`/api/v1/deployments/plans/${encodeURIComponent(id)}`),
   createDeployment: (payload: DeploymentMutationPayload & { clusterId: string }) =>
     request<
       DeploymentRecord & {

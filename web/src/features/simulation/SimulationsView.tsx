@@ -10,6 +10,7 @@ import {
   type SimulationRun,
   type TraceDataset,
 } from '../../api/client';
+import type { SimulationWorkloadPrefill } from '../../lib/simulationWorkloadDefaults';
 import { Button, FormError, StatCard } from '../../ui';
 import { LiveMonitorPanel } from './LiveMonitorPanel';
 import { PostRunWorkspace } from './PostRunWorkspace';
@@ -24,7 +25,15 @@ import {
 
 const ACTIVE_RUN_POLL_MS = 2000;
 
-export function SimulationsView() {
+export interface SimulationsViewProps {
+  workloadPrefill?: SimulationWorkloadPrefill | null;
+  onWorkloadPrefillConsumed?: () => void;
+}
+
+export function SimulationsView({
+  workloadPrefill,
+  onWorkloadPrefillConsumed,
+}: SimulationsViewProps = {}) {
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
   const [traces, setTraces] = useState<TraceDataset[]>([]);
   const [runs, setRuns] = useState<SimulationRun[]>([]);
@@ -203,6 +212,8 @@ export function SimulationsView() {
         selectedCompareIds={selectedCompareIds}
         sloForm={sloForm}
         onSloFormChange={setSloForm}
+        workloadPrefill={workloadPrefill}
+        onWorkloadPrefillConsumed={onWorkloadPrefillConsumed}
         onLaunch={handleLaunch}
         onStopRun={handleStopRun}
         onDeleteRun={handleDeleteRun}
