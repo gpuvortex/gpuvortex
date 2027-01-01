@@ -67,7 +67,7 @@ type Server struct {
 func NewServer(opts Options) *Server {
 	info := opts.BuildInfo
 	if strings.TrimSpace(info.Version) == "" {
-		info.Version = "0.2.0"
+		info.Version = "0.3.0"
 	}
 	if strings.TrimSpace(info.Commit) == "" {
 		info.Commit = "dev"

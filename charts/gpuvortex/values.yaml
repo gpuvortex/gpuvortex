@@ -8,7 +8,7 @@ fullnameOverride: ""
 
 image:
   repository: ghcr.io/gpuvortex/gpuvortex
-  # Overrides the default image tag, which is v<Chart.AppVersion> (v0.2.0).
+  # Overrides the default image tag, which is v<Chart.AppVersion> (v0.3.0).
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -59,7 +59,7 @@ aisimulateSidecar:
   enabled: false
   image:
     repository: ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge
-    # Overrides the default image tag, which is v<Chart.AppVersion> (v0.2.0).
+    # Overrides the default image tag, which is v<Chart.AppVersion> (v0.3.0).
     tag: ""
     pullPolicy: IfNotPresent
   port: 8090

@@ -20,7 +20,7 @@ func newTestServer(profiles ...string) *Server {
 	return NewServer(Options{
 		Profiles: profiles,
 		BuildInfo: BuildInfo{
-			Version: "0.2.0-test",
+			Version: "0.3.0-test",
 			Commit:  "abc1234",
 		},
 	})
@@ -41,7 +41,7 @@ func TestInitializePingListAndServerInfo(t *testing.T) {
 		t.Fatalf("unexpected initialize response: %+v", initResp)
 	}
 	initRes := initResp.Result.(InitializeResult)
-	if initRes.ProtocolVersion != "2025-06-18" || initRes.ServerInfo.Name != "gpuvortex" || initRes.ServerInfo.Version != "0.2.0-test" {
+	if initRes.ProtocolVersion != "2025-06-18" || initRes.ServerInfo.Name != "gpuvortex" || initRes.ServerInfo.Version != "0.3.0-test" {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 
@@ -115,8 +115,11 @@ func TestInitializePingListAndServerInfo(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &payload); err != nil {
 		t.Fatalf("unmarshal server_info text: %v", err)
 	}
-	if payload["product"] != "gpuvortex" || payload["version"] != "0.2.0-test" || payload["commit"] != "abc1234" {
+	if payload["product"] != "gpuvortex" || payload["version"] != "0.3.0-test" || payload["commit"] != "abc1234" {
 		t.Fatalf("unexpected server_info payload: %+v", payload)
+	}
+	if defaultSrv := NewServer(Options{}); defaultSrv.buildInfo.Version != "0.3.0" {
+		t.Fatalf("expected default MCP version 0.3.0, got %q", defaultSrv.buildInfo.Version)
 	}
 }
 
@@ -331,7 +334,7 @@ func TestHTTPHandler(t *testing.T) {
 	if err := json.Unmarshal([]byte(httpResp.Result.Content[0].Text), &info); err != nil {
 		t.Fatalf("unmarshal server_info payload: %v", err)
 	}
-	if info["product"] != "gpuvortex" || info["version"] != "0.2.0-test" || info["commit"] != "abc1234" {
+	if info["product"] != "gpuvortex" || info["version"] != "0.3.0-test" || info["commit"] != "abc1234" {
 		t.Fatalf("unexpected server_info payload: %+v", info)
 	}
 }
@@ -408,7 +411,7 @@ func TestServeStdioPipeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdioInfoResp.Result.Content[0].Text), &stdioInfo); err != nil {
 		t.Fatalf("unmarshal stdio server_info payload: %v", err)
 	}
-	if stdioInfo["product"] != "gpuvortex" || stdioInfo["version"] != "0.2.0-test" || stdioInfo["commit"] != "abc1234" {
+	if stdioInfo["product"] != "gpuvortex" || stdioInfo["version"] != "0.3.0-test" || stdioInfo["commit"] != "abc1234" {
 		t.Fatalf("unexpected server_info line payload: %+v", stdioInfo)
 	}
 	if !strings.Contains(lines[4], ErrCodeSecretInArgument) {

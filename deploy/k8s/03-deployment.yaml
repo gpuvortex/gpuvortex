@@ -25,7 +25,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: gpuvortex
-          image: ghcr.io/gpuvortex/gpuvortex:v0.2.0
+          image: ghcr.io/gpuvortex/gpuvortex:v0.3.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080

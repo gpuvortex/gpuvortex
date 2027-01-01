@@ -8,7 +8,7 @@ Reusable Helm v3 chart for deploying the GPUVortex control plane on Kubernetes. 
 - Helm 3.12+
 - A default `StorageClass` if `persistence.enabled=true` and `persistence.storageClassName` is unset
 
-Image tags default to `v<appVersion>` (`v0.2.0`) to match the published GHCR container tags (`ghcr.io/gpuvortex/gpuvortex:v0.2.0` and `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:v0.2.0`).
+Image tags default to `v<appVersion>` (`v0.3.0`) to match the GHCR container tags (`ghcr.io/gpuvortex/gpuvortex:v0.3.0` and `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge:v0.3.0`). Note that `:v0.3.0` GHCR image tags are published by `.github/workflows/release-images.yml` when the `v0.3.0` git tag is pushed (organization owners should verify package visibility is set to **Public** in GitHub Packages).
 
 ## Install Examples
 
@@ -88,7 +88,7 @@ Note: Kubernetes retains the `PersistentVolumeClaim` created by the chart unless
 | `nameOverride` | string | `""` | Overrides the chart name in resource labels and names. |
 | `fullnameOverride` | string | `""` | Overrides the full generated resource name. |
 | `image.repository` | string | `ghcr.io/gpuvortex/gpuvortex` | Control-plane container image repository. |
-| `image.tag` | string | `""` | Control-plane image tag. Defaults to `v<Chart.AppVersion>` (`v0.2.0`). |
+| `image.tag` | string | `""` | Control-plane image tag. Defaults to `v<Chart.AppVersion>` (`v0.3.0`). |
 | `image.pullPolicy` | string | `IfNotPresent` | Control-plane image pull policy. |
 | `imagePullSecrets` | list | `[]` | Image pull secrets for private registries. |
 | `serviceAccount.create` | bool | `true` | Create a dedicated `ServiceAccount`. |
@@ -109,7 +109,7 @@ Note: Kubernetes retains the `PersistentVolumeClaim` created by the chart unless
 | `persistence.mountPath` | string | `"/var/lib/gpuvortex"` | Container mount path; `GPUVORTEX_SQLITE_PATH` is set to `<mountPath>/gpuvortex.db`. |
 | `aisimulateSidecar.enabled` | bool | `false` | Run the `aisimulate-bridge` sidecar container on pod loopback. |
 | `aisimulateSidecar.image.repository` | string | `ghcr.io/gpuvortex/gpuvortex-aisimulate-bridge` | Sidecar container image repository. |
-| `aisimulateSidecar.image.tag` | string | `""` | Sidecar image tag. Defaults to `v<Chart.AppVersion>` (`v0.2.0`). |
+| `aisimulateSidecar.image.tag` | string | `""` | Sidecar image tag. Defaults to `v<Chart.AppVersion>` (`v0.3.0`). |
 | `aisimulateSidecar.image.pullPolicy` | string | `IfNotPresent` | Sidecar image pull policy. |
 | `aisimulateSidecar.port` | int | `8090` | Loopback port for the sidecar HTTP server. |
 | `aisimulateSidecar.tokenSecret.name` | string | `""` | Optional Secret name providing `GPUVORTEX_AISIMULATE_TOKEN` and `AISIMULATE_BRIDGE_TOKEN`. |
